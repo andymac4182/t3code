@@ -1,4 +1,5 @@
 import * as NodeModule from "node:module";
+import { CONNECT_MOBILE_SIGN_IN_REDIRECT_URI } from "@t3tools/shared/connectAuth";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { NavigationState } from "@react-navigation/native";
@@ -27,6 +28,10 @@ describe("shouldHandleAppLink", () => {
 
   it.each(["t3code://expo-sharing/anything"])("ignores lifecycle URL %s", (url) => {
     expect(shouldHandleAppLink(url, true)).toBe(false);
+  });
+
+  it("leaves the answer of a T3 Connect sign-in to the screen that asked for it", () => {
+    expect(shouldHandleAppLink(`${CONNECT_MOBILE_SIGN_IN_REDIRECT_URI}?code=x`, true)).toBe(false);
   });
 });
 

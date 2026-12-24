@@ -52,6 +52,13 @@ function parseLoopbackPort(value: string): number | null {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
+/**
+ * Where a T3 Connect server the user named returns the mobile app's sign-in. Servers accept this
+ * exact address. It is not the app's own scheme, which other builds of the app share.
+ */
+export const CONNECT_MOBILE_SIGN_IN_SCHEME = "dev.agentuplink.t3code";
+export const CONNECT_MOBILE_SIGN_IN_REDIRECT_URI = `${CONNECT_MOBILE_SIGN_IN_SCHEME}:/oauth/callback`;
+
 /** Must match the loopback redirect URI registered on the Clerk CLI OAuth app. */
 export function connectLoopbackRedirectUri(port: number): string {
   return `http://127.0.0.1:${port}${CONNECT_LOOPBACK_CALLBACK_PATH}`;

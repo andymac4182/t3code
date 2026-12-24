@@ -32,6 +32,8 @@ vi.mock("expo-constants", () => ({
   },
 }));
 
+vi.mock("./connectServerRecord", () => ({ launchConnectServerRecord: null }));
+
 vi.mock("expo-device", () => ({
   deviceType: 1,
   DeviceType: {

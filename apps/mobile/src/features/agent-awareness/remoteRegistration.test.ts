@@ -183,6 +183,8 @@ vi.mock("react-native", () => ({
   },
 }));
 
+vi.mock("../cloud/connectServerRecord", () => ({ launchConnectServerRecord: null }));
+
 vi.mock("../../lib/runtime", () => ({
   runtime: {
     runPromiseExit: (operation: unknown) =>

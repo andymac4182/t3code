@@ -1,6 +1,6 @@
 # T3 Connect
 
-T3 Connect uses Clerk for cloud identity. The relay manages environment links, bootstrap
+T3 Connect uses Clerk for cloud identity, except on [another server](#servers-other-than-t3s). The relay manages environment links, bootstrap
 credentials, and managed tunnel allocations. Regular HTTP and WebSocket traffic goes directly from
 clients to the environment's tunnel hostname—the relay Worker is not in the data path.
 
@@ -147,6 +147,24 @@ T3 Chat uses WorkOS rather than Clerk, so accounts link by user consent via a sh
 owns the link and plan state; the relay stores no copy and queries T3 Chat only when an account hits
 its default cap for a new environment, failing closed to the default cap without disrupting existing
 slots.
+
+## Servers other than T3's
+
+A client can use a T3 Connect server the user names. That server signs people in itself, over OpenID
+Connect ([`connectServer.ts`](../../packages/client-runtime/src/relay/connectServer.ts)), and Clerk is
+not involved.
+
+- **One origin is everything.** The typed address is the relay URL, the OAuth issuer and the token
+  audience. Every endpoint must stay on it and no redirect is followed, so the host the user reads
+  before signing in is the only one that ever sees their tokens. The server's own name is not proof
+  of anything: show it beside the host, never in its place.
+- **The choice is settled at launch.** The relay client, Clerk and push registration all take their
+  server when they start, so changing server saves one record and reloads the app. The server and
+  its tokens are that one record, which is why a token can never be read for another server.
+- **An account ID includes its server.** Two servers can both know a `user_1`; without the origin in
+  the ID, moving between them would look like the same account and keep the other one's environments.
+- **Only the user's typing changes the server.** No link, pairing code or environment can, because a
+  changed server is asked for every credential from then on.
 
 ## OAuth traps
 

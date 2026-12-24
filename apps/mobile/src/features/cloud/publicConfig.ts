@@ -3,6 +3,8 @@ import { relayClerkTokenOptions } from "@t3tools/shared/relayAuth";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
+import { launchConnectServerRecord } from "./connectServerRecord";
+
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
   {
@@ -28,6 +30,8 @@ export interface CloudPublicConfig {
     readonly tracesToken: string | null;
   };
 }
+
+const NO_CLERK = { publishableKey: null, jwtTemplate: null };
 
 type UntrustedSection<T> = {
   readonly [Key in keyof T]?: unknown;
@@ -56,7 +60,7 @@ function normalizeSecureUrl(value: unknown): string | null {
   }
 }
 
-export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
+function resolveBuildConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   return {
     clerk: {
       publishableKey: trimNonEmpty(extra?.clerk?.publishableKey),
@@ -73,9 +77,33 @@ export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig
   } satisfies CloudPublicConfig;
 }
 
-export function hasCloudPublicConfig(): boolean {
-  const config = resolveCloudPublicConfig();
+/** The build's own config, or the server the user chose instead of it, which has no Clerk. */
+export function resolveCloudPublicConfig(): CloudPublicConfig {
+  const buildConfig = resolveBuildConfig();
+  if (launchConnectServerRecord === null) {
+    return buildHasConnectServer() ? buildConfig : { ...buildConfig, clerk: NO_CLERK };
+  }
+  return {
+    clerk: NO_CLERK,
+    relay: {
+      url: launchConnectServerRecord === "unreadable" ? null : launchConnectServerRecord.server.url,
+    },
+    observability: { tracesUrl: null, tracesDataset: null, tracesToken: null },
+  };
+}
+
+/** Whether the build came with a server, so there is one to go back to. */
+export function buildHasConnectServer(): boolean {
+  const config = resolveBuildConfig();
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
+}
+
+/**
+ * Whether an account can sign in. Every build offers that, because the user can name a server.
+ * Only a launch before the first unlock cannot, while it does not know which server is in use.
+ */
+export function hasCloudPublicConfig(): boolean {
+  return launchConnectServerRecord !== "unreadable";
 }
 
 type Configured<T> = {
