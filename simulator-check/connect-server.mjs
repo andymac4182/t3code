@@ -9,7 +9,8 @@ const [origin, certFile, keyFile, logFile] = process.argv.slice(2);
 const NAME = "Simulator test server";
 const CLIENTS = {
   "t3-mobile": (uri) => uri === "dev.agentuplink.t3code:/oauth/callback",
-  "t3-web": (uri) => /^http:\/\/(127\.0\.0\.1|localhost):\d+\/(oauth|connect)\/callback$/.test(uri),
+  "t3-desktop": (uri) => /^http:\/\/127\.0\.0\.1:\d+\/callback$/.test(uri),
+  "t3-web": (uri) => /^http:\/\/(127\.0\.0\.1|localhost):\d+\/connect\/callback$/.test(uri),
 };
 const EMAIL = "tester@example.test";
 const codes = new Map();
