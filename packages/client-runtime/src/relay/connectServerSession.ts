@@ -26,6 +26,9 @@ export const ConnectServerRecord = Schema.Struct({
 });
 export type ConnectServerRecord = typeof ConnectServerRecord.Type;
 
+const isFresh = (account: ConnectServerAccount): boolean =>
+  account.grant.expiresAtMillis - REFRESH_EARLY_MS > Date.now();
+
 /** Server and subject together: two servers may both know a "user_1". */
 export const connectServerAccountId = (
   server: Pick<ConnectServer, "url">,
@@ -42,6 +45,8 @@ export interface ConnectServerSession extends CloudAccountSource {
    */
   readonly readToken: () => Promise<string | null>;
   readonly signIn: (account: ConnectServerAccount) => Promise<void>;
+  /** Takes over what another window saved for this server. */
+  readonly adopt: (account: ConnectServerAccount | null) => void;
   readonly signOut: () => Promise<void>;
   /** Revokes the tokens of the account that signed out. */
   readonly finishSignOut: () => Promise<void>;
@@ -52,6 +57,13 @@ export function createConnectServerSession(options: {
   readonly record: ConnectServerRecord;
   readonly clientId: string;
   readonly save: (record: ConnectServerRecord) => Promise<void>;
+  /**
+   * For windows that share the record: lets one refresh at a time, starting from the saved account.
+   * A refresh token works once, so two windows using the same one would end the sign-in.
+   */
+  readonly exclusively?: <A>(
+    refresh: (saved: ConnectServerAccount | null) => Promise<A>,
+  ) => Promise<A>;
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) => Promise<A>;
 }): ConnectServerSession {
   const { clientId } = options;
@@ -74,11 +86,16 @@ export function createConnectServerSession(options: {
     return run;
   };
 
+  const adopt = (next: ConnectServerAccount | null) => {
+    account = next;
+    for (const listener of accountListeners) listener({ client: { id: server.url }, user: user() });
+    for (const listener of changeListeners) listener();
+  };
+
   const setAccount = (next: ConnectServerAccount | null) => {
     account = next;
     const saved = save();
-    for (const listener of accountListeners) listener({ client: { id: server.url }, user: user() });
-    for (const listener of changeListeners) listener();
+    adopt(next);
     return saved;
   };
 
@@ -106,6 +123,19 @@ export function createConnectServerSession(options: {
     }
   };
 
+  const refreshCurrent = (): Promise<string | null> => {
+    const current = account ?? signedOutAccount;
+    if (current === null) return Promise.resolve(null);
+    if (options.exclusively === undefined || current === signedOutAccount) return refresh(current);
+    return options.exclusively(async (saved) => {
+      if (account !== current) return account?.grant.accessToken ?? null;
+      if (saved?.grant.refreshToken === current.grant.refreshToken) return await refresh(current);
+      adopt(saved);
+      if (saved === null) return null;
+      return isFresh(saved) ? saved.grant.accessToken : await refresh(saved);
+    });
+  };
+
   return {
     server,
     getAccount: () => account,
@@ -128,15 +158,14 @@ export function createConnectServerSession(options: {
       if (refreshing !== null) return await refreshing;
       const current = account ?? signedOutAccount;
       if (current === null) return null;
-      if (current.grant.expiresAtMillis - REFRESH_EARLY_MS > Date.now()) {
-        return current.grant.accessToken;
-      }
-      refreshing = refresh(current).finally(() => {
+      if (isFresh(current)) return current.grant.accessToken;
+      refreshing = refreshCurrent().finally(() => {
         refreshing = null;
       });
       return await refreshing;
     },
     signIn: setAccount,
+    adopt,
     signOut: async () => {
       signedOutAccount = account;
       await setAccount(null);

@@ -6,6 +6,7 @@ import "@fontsource-variable/inter";
 import "./index.css";
 
 import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
+import { launchConnectServerRecord } from "./cloud/connectServerRecord";
 import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./cloud/publicConfig";
 import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
@@ -23,12 +24,17 @@ const { clerkPublishableKey } = cloudConfig;
 
 const app = <AppRoot router={router} />;
 
+if (launchConnectServerRecord !== null) {
+  void import("./cloud/managedAuth").then((module) => module.attachConnectServerSession());
+}
+
 // Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
-const managedAuthShellModule = hasCloudPublicConfig(cloudConfig)
-  ? isElectron
-    ? import("./components/clerk/ElectronManagedAuthShell")
-    : import("./components/clerk/BrowserManagedAuthShell")
-  : null;
+const managedAuthShellModule =
+  clerkPublishableKey && hasCloudPublicConfig(cloudConfig)
+    ? isElectron
+      ? import("./components/clerk/ElectronManagedAuthShell")
+      : import("./components/clerk/BrowserManagedAuthShell")
+    : null;
 
 const initialRouteLoad = router.load();
 if (isElectron) {

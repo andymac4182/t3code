@@ -1,5 +1,6 @@
 import { useClerk } from "@clerk/react";
 import {
+  type CloudAccountSource,
   createCloudAccountService,
   ManagedRelay,
   setManagedRelaySession,
@@ -8,6 +9,7 @@ import {
   reportAtomCommandResult,
   runAtomCommand,
   settleAsyncResult,
+  settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
@@ -16,6 +18,7 @@ import { useEffect, type ReactNode } from "react";
 import { environmentCatalog } from "../connection/catalog";
 import { runtime } from "../lib/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { connectServerSession } from "./connectServerSession";
 import { resolveRelayClerkTokenOptions } from "./publicConfig";
 
 export function deactivateManagedRelayAuthentication(): void {
@@ -32,15 +35,27 @@ export function activateManagedRelayAuthentication(
   });
 }
 
-type ClerkInstance = ReturnType<typeof useClerk>;
+/** An account source that also gives the relay its bearer token. */
+interface CloudAccountSession extends CloudAccountSource {
+  readonly readToken: () => Promise<string | null>;
+  /** Runs once the account that signed out has nothing left on this device. */
+  readonly finishSignOut?: () => Promise<void>;
+}
 
-function clerkTokenReader(clerk: ClerkInstance): () => Promise<string | null> {
-  return async () =>
-    clerk.session ? await clerk.session.getToken(resolveRelayClerkTokenOptions()) : null;
+function clerkAccountSession(clerk: ReturnType<typeof useClerk>): CloudAccountSession {
+  return {
+    addListener: (listener) => clerk.addListener(listener),
+    readToken: async () =>
+      clerk.session ? await clerk.session.getToken(resolveRelayClerkTokenOptions()) : null,
+  };
 }
 
 // A failed route removal fails the switch, so the next account never activates over the old routes.
-async function cleanUpManagedRelayAccount(): Promise<void> {
+async function cleanUpManagedRelayAccount({
+  source,
+}: {
+  readonly source: CloudAccountSession;
+}): Promise<void> {
   const [removal, tokenReset] = await Promise.all([
     runAtomCommand(appAtomRegistry, environmentCatalog.removeRelayEnvironments, undefined, {
       reportFailure: false,
@@ -53,15 +68,20 @@ async function cleanUpManagedRelayAccount(): Promise<void> {
     ),
   ]);
   reportAtomCommandResult(tokenReset, { label: "cloud account cleanup" });
+  if (source.finishSignOut) {
+    reportAtomCommandResult(await settlePromise(source.finishSignOut), {
+      label: "cloud account token revocation",
+    });
+  }
   if (removal._tag !== "Success") throw squashAtomCommandFailure(removal);
 }
 
-const managedRelayAccountService = createCloudAccountService<ClerkInstance>({
+const managedRelayAccountService = createCloudAccountService<CloudAccountSession>({
   deactivate: deactivateManagedRelayAuthentication,
   detach: deactivateManagedRelayAuthentication,
   cleanUp: cleanUpManagedRelayAccount,
   activate: ({ source, accountId }) =>
-    activateManagedRelayAuthentication(accountId, clerkTokenReader(source)),
+    activateManagedRelayAuthentication(accountId, source.readToken),
 });
 
 export function ManagedRelayAuthProvider({ children }: { readonly children: ReactNode }) {
@@ -69,6 +89,11 @@ export function ManagedRelayAuthProvider({ children }: { readonly children: Reac
   // account service observes it for as long as this provider is mounted.
   const clerk = useClerk();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches the Clerk instance to the managed relay account service for the provider's lifetime
-  useEffect(() => managedRelayAccountService.attach(clerk), [clerk]);
+  useEffect(() => managedRelayAccountService.attach(clerkAccountSession(clerk)), [clerk]);
   return children;
+}
+
+/** The same for the user's own server, whose session lives as long as the page. */
+export function attachConnectServerSession(): void {
+  if (connectServerSession) managedRelayAccountService.attach(connectServerSession);
 }

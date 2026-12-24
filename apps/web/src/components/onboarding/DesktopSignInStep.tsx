@@ -7,6 +7,7 @@ import { T, useGT } from "gt-react";
 import { FingerprintPatternIcon, MailIcon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
+import { connectServerSession, supportsConnectServers } from "../../cloud/connectServerSession";
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
 import { isElectron } from "../../env";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
@@ -14,6 +15,7 @@ import { useClientSettings, useClientSettingsHydrationStatus } from "../../hooks
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { usePrimaryManagedPolicy } from "../../state/managedPolicy";
 import { resolveClerkSignInProps } from "../clerk/authRedirect";
+import { openConnectServerDialog } from "../cloud/connectServerDialogStore";
 import { GitHubIcon, GoogleIcon } from "../Icons";
 import { Button, InlineButton } from "../ui/button";
 import { SidebarInset } from "../ui/sidebar";
@@ -95,6 +97,8 @@ export function DesktopSignInStep({
     !enabled ||
     !isElectron ||
     !hasCloudPublicConfig() ||
+    // The user already chose where to sign in, and it is not with Clerk.
+    connectServerSession !== null ||
     !hydrated ||
     onboardingDone ||
     connectDenied ||
@@ -294,7 +298,7 @@ function SignInPage({
                 );
               })}
             </div>
-            <div className="mt-2 flex justify-center text-sm [@media(max-height:30rem)]:mt-0.5">
+            <div className="mt-2 flex flex-wrap justify-center text-sm [@media(max-height:30rem)]:mt-0.5">
               <InlineButton
                 tone="muted"
                 onClick={() => {
@@ -307,6 +311,20 @@ function SignInPage({
                   {gt`Skip for now`}
                 </span>
               </InlineButton>
+              {supportsConnectServers ? (
+                <InlineButton
+                  tone="muted"
+                  onClick={() => {
+                    attemptRef.current += 1;
+                    setBusy(false);
+                    openConnectServerDialog("sign-in");
+                  }}
+                >
+                  <span className="flex min-h-11 items-center px-3 underline decoration-current/50 underline-offset-2 [@media(max-height:30rem)]:min-h-9">
+                    {gt`Use your own T3 Connect server`}
+                  </span>
+                </InlineButton>
+              ) : null}
             </div>
           </div>
         </div>

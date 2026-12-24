@@ -187,6 +187,7 @@ describe("createConnectServerSession", () => {
   const open = Effect.fnUntraced(function* (
     record: Partial<ConnectServerRecord>,
     handler: Handler,
+    savedElsewhere?: () => ConnectServerAccount | null,
   ) {
     const runPromise = yield* FiberSet.makeRuntimePromise();
     const saved: ConnectServerRecord[] = [];
@@ -197,6 +198,7 @@ describe("createConnectServerSession", () => {
       save: async (next) => {
         saved.push(next);
       },
+      ...(savedElsewhere && { exclusively: (refresh) => refresh(savedElsewhere()) }),
       runPromise: (effect) => runPromise(Effect.provide(effect, layerServer(handler))),
     });
     session.addListener(({ user }) => users.push(user?.id ?? null));
@@ -263,6 +265,27 @@ describe("createConnectServerSession", () => {
       yield* Effect.promise(session.finishSignOut);
       expect(revoked).toEqual(["refresh-1"]);
       expect(yield* Effect.promise(session.readToken)).toBeNull();
+    }),
+  );
+
+  it.effect("uses the tokens another window saved instead of a spent refresh token", () =>
+    Effect.gen(function* () {
+      let saved: ConnectServerAccount | null = {
+        ...account(Number.MAX_SAFE_INTEGER),
+        grant: {
+          accessToken: "access-2",
+          refreshToken: "refresh-2",
+          expiresAtMillis: Number.MAX_SAFE_INTEGER,
+        },
+      };
+      const refused = () => Response.json({ error: "invalid_grant" }, { status: 400 });
+      const { session } = yield* open({ account: account(0) }, refused, () => saved);
+      expect(yield* Effect.promise(session.readToken)).toBe("access-2");
+
+      saved = null;
+      const signedOut = yield* open({ account: account(0) }, refused, () => saved);
+      expect(yield* Effect.promise(signedOut.session.readToken)).toBeNull();
+      expect(signedOut.users).toEqual([`${URL_UNDER_TEST}#user_1`, null]);
     }),
   );
 

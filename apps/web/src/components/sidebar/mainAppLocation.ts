@@ -1,3 +1,4 @@
+import { CONNECT_WEB_SIGN_IN_CALLBACK_PATH } from "@t3tools/shared/connectAuth";
 import { useNavigate, useRouter, type AnyRouter } from "@tanstack/react-router";
 
 import { GUEST_PAGE_PATH } from "../../guestPage";
@@ -26,6 +27,7 @@ export function isSidebarUtilityPage(pathname: string) {
 const SHELL_LESS_PATHS = new Set([
   "/pair",
   "/connect",
+  CONNECT_WEB_SIGN_IN_CALLBACK_PATH,
   "/connect-agent",
   "/approve-agent",
   GUEST_PAGE_PATH,

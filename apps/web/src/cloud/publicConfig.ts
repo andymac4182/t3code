@@ -8,6 +8,7 @@ import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 import { isHostedStaticApp } from "../hostedPairing";
+import { launchConnectServerRecord } from "./connectServerRecord";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
@@ -57,7 +58,16 @@ function resolveConnectConfig() {
   return { clerkPublishableKey, clerkJwtTemplate, relayUrl };
 }
 
+/** The build's own config, or the server the user chose instead of it, which has no Clerk. */
 export function resolveCloudPublicConfig(): CloudPublicConfig {
+  if (launchConnectServerRecord !== null) {
+    return {
+      clerkPublishableKey: null,
+      clerkJwtTemplate: null,
+      relayUrl: launchConnectServerRecord.server.url,
+      relayTracing: { tracesUrl: null, tracesDataset: null, tracesToken: null },
+    };
+  }
   const { clerkPublishableKey, clerkJwtTemplate, relayUrl } = resolveConnectConfig();
   return {
     clerkPublishableKey,
@@ -133,7 +143,9 @@ export function resolveRelayTracingConfig() {
     : null;
 }
 
+/** Whether this page has a T3 Connect server: the user's own, or the build's if it works here. */
 export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boolean {
+  if (launchConnectServerRecord !== null) return true;
   if (!config.clerkPublishableKey || !config.clerkJwtTemplate || !config.relayUrl) {
     return false;
   }

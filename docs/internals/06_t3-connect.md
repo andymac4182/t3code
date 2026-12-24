@@ -165,6 +165,13 @@ not involved.
   the ID, moving between them would look like the same account and keep the other one's environments.
 - **Only the user's typing changes the server.** No link, pairing code or environment can, because a
   changed server is asked for every credential from then on.
+- **Windows and tabs share one sign-in.** A refresh token works once, so the web and desktop apps
+  refresh under a browser lock and first read what another window saved. A server change in one
+  window reloads the others.
+- **Each app gets its answer differently.** The phone has its own scheme, the web app a page at
+  `/connect/callback` (a T3 Code server answers `/oauth` itself), and the desktop app a loopback
+  listener, because the user's own browser signs in there. Only the desktop app and the phone keep
+  the tokens encrypted; a browser tab has `localStorage`, as with any site.
 
 ## OAuth traps
 

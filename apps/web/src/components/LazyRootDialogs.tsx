@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { lazy, Suspense, useEffect } from "react";
 
+import { connectServerDialogAtom } from "./cloud/connectServerDialogStore";
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
 import { DialogWindow } from "./DialogWindow";
 import { mcpAppDialogRequestAtom } from "./mcp/useInAnotherAppDialogStore";
@@ -11,6 +12,11 @@ const LazyCustomSnoozeDialog = lazy(() =>
 const LazyUseInAnotherAppDialog = lazy(() =>
   import("./mcp/UseInAnotherAppDialog").then((module) => ({
     default: module.UseInAnotherAppDialog,
+  })),
+);
+const LazyConnectServerDialog = lazy(() =>
+  import("./cloud/ConnectServerDialog").then((module) => ({
+    default: module.ConnectServerDialog,
   })),
 );
 
@@ -35,6 +41,16 @@ export function UseInAnotherAppDialogHost() {
   return (
     <Suspense fallback={null}>
       <LazyUseInAnotherAppDialog requested={request.environmentId} />
+    </Suspense>
+  );
+}
+
+export function ConnectServerDialogHost() {
+  const view = useAtomValue(connectServerDialogAtom);
+  if (view === null) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyConnectServerDialog view={view} />
     </Suspense>
   );
 }

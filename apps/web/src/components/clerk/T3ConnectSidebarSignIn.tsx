@@ -1,23 +1,65 @@
 import { UserButton, useAuth } from "@clerk/react";
 import { T, useMessages } from "gt-react";
-import { LogInIcon, RotateCwIcon } from "lucide-react";
+import { LogInIcon, RotateCwIcon, ServerIcon } from "lucide-react";
 
+import { connectServerHost } from "@t3tools/client-runtime/relay";
+import { useCloudAccount } from "../../cloud/cloudAccount";
+import { connectServerSession, supportsConnectServers } from "../../cloud/connectServerSession";
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
+import { openConnectServerDialog } from "../cloud/connectServerDialogStore";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { retryClerkLoad, useClerkLoadFailed } from "./clerkLoadFailure";
 import { T3_CONNECT_ACCOUNT_PAGES } from "./T3ConnectAccountPages";
 import { useT3ConnectAuthPrompt } from "./useT3ConnectAuthPrompt";
 
 export function T3ConnectSidebarSignIn() {
-  if (!hasCloudPublicConfig()) return null;
+  if (!hasCloudPublicConfig()) {
+    return supportsConnectServers ? (
+      <SidebarMenu>
+        <ConnectServerMenuItem />
+      </SidebarMenu>
+    ) : null;
+  }
 
   return <ConfiguredT3ConnectSidebarSignIn />;
+}
+
+function ConnectServerMenuItem() {
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton onClick={() => openConnectServerDialog("sign-in")}>
+        <ServerIcon />
+        <span>
+          <T>Use your own server</T>
+        </span>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  );
 }
 
 export function T3ConnectSidebarAvatar() {
   if (!hasCloudPublicConfig()) return null;
 
-  return <ConfiguredT3ConnectSidebarAvatar />;
+  return connectServerSession ? (
+    <ConnectServerSidebarAccount host={connectServerHost(connectServerSession.server)} />
+  ) : (
+    <ConfiguredT3ConnectSidebarAvatar />
+  );
+}
+
+function ConnectServerSidebarAccount({ host }: { readonly host: string }) {
+  const { isSignedIn } = useCloudAccount();
+  if (!isSignedIn) return null;
+  return (
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <SidebarMenuButton onClick={() => openConnectServerDialog("account")}>
+          <ServerIcon />
+          <span>{host}</span>
+        </SidebarMenuButton>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
 }
 
 function ConfiguredT3ConnectSidebarAvatar() {
@@ -51,7 +93,7 @@ function ConfiguredT3ConnectSidebarAvatar() {
 }
 
 function ConfiguredT3ConnectSidebarSignIn() {
-  const { isLoaded, isSignedIn } = useAuth();
+  const { isLoaded, isSignedIn } = useCloudAccount();
   const loadFailed = useClerkLoadFailed();
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
 
@@ -81,6 +123,7 @@ function ConfiguredT3ConnectSidebarSignIn() {
           </span>
         </SidebarMenuButton>
       </SidebarMenuItem>
+      {supportsConnectServers && !connectServerSession ? <ConnectServerMenuItem /> : null}
     </SidebarMenu>
   );
 }
