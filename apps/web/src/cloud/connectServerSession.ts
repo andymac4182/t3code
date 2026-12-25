@@ -55,7 +55,7 @@ export const connectServerSession =
         // Web Locks need a secure context, which signing in needs too.
         exclusively: (refresh) =>
           navigator.locks.request("t3code:connect-server", () =>
-            refresh(readConnectServerRecord()?.account ?? null),
+            refresh(readConnectServerRecord()),
           ),
         runPromise: runtime.runPromise,
       });

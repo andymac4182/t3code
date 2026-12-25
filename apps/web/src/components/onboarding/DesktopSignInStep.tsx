@@ -321,7 +321,7 @@ function SignInPage({
                   }}
                 >
                   <span className="flex min-h-11 items-center px-3 underline decoration-current/50 underline-offset-2 [@media(max-height:30rem)]:min-h-9">
-                    {gt`Use your own T3 Connect server`}
+                    {gt`Use your own server`}
                   </span>
                 </InlineButton>
               ) : null}

@@ -58,11 +58,11 @@ export function createConnectServerSession(options: {
   readonly clientId: string;
   readonly save: (record: ConnectServerRecord) => Promise<void>;
   /**
-   * For windows that share the record: lets one refresh at a time, starting from the saved account.
+   * For windows that share the record: lets one refresh at a time, starting from the saved record.
    * A refresh token works once, so two windows using the same one would end the sign-in.
    */
   readonly exclusively?: <A>(
-    refresh: (saved: ConnectServerAccount | null) => Promise<A>,
+    refresh: (saved: ConnectServerRecord | null) => Promise<A>,
   ) => Promise<A>;
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) => Promise<A>;
 }): ConnectServerSession {
@@ -127,7 +127,9 @@ export function createConnectServerSession(options: {
     const current = account ?? signedOutAccount;
     if (current === null) return Promise.resolve(null);
     if (options.exclusively === undefined || current === signedOutAccount) return refresh(current);
-    return options.exclusively(async (saved) => {
+    return options.exclusively(async (record) => {
+      // Another window may have moved to another server, whose tokens must not reach this one.
+      const saved = record?.server.url === server.url ? record.account : null;
       if (account !== current) return account?.grant.accessToken ?? null;
       if (saved?.grant.refreshToken === current.grant.refreshToken) return await refresh(current);
       adopt(saved);

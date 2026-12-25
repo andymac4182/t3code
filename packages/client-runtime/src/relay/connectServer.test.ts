@@ -188,6 +188,7 @@ describe("createConnectServerSession", () => {
     record: Partial<ConnectServerRecord>,
     handler: Handler,
     savedElsewhere?: () => ConnectServerAccount | null,
+    savedServer = SERVER,
   ) {
     const runPromise = yield* FiberSet.makeRuntimePromise();
     const saved: ConnectServerRecord[] = [];
@@ -198,7 +199,9 @@ describe("createConnectServerSession", () => {
       save: async (next) => {
         saved.push(next);
       },
-      ...(savedElsewhere && { exclusively: (refresh) => refresh(savedElsewhere()) }),
+      ...(savedElsewhere && {
+        exclusively: (refresh) => refresh({ server: savedServer, account: savedElsewhere() }),
+      }),
       runPromise: (effect) => runPromise(Effect.provide(effect, layerServer(handler))),
     });
     session.addListener(({ user }) => users.push(user?.id ?? null));
@@ -286,6 +289,30 @@ describe("createConnectServerSession", () => {
       const signedOut = yield* open({ account: account(0) }, refused, () => saved);
       expect(yield* Effect.promise(signedOut.session.readToken)).toBeNull();
       expect(signedOut.users).toEqual([`${URL_UNDER_TEST}#user_1`, null]);
+    }),
+  );
+
+  it.effect("never uses tokens another window saved for another server", () =>
+    Effect.gen(function* () {
+      const asked: string[] = [];
+      const { session } = yield* open(
+        { account: account(0) },
+        (_form, url) => {
+          asked.push(url);
+          return new Response(null, { status: 503 });
+        },
+        () => ({
+          ...account(Number.MAX_SAFE_INTEGER),
+          grant: {
+            accessToken: "other-access",
+            refreshToken: "other-refresh",
+            expiresAtMillis: Number.MAX_SAFE_INTEGER,
+          },
+        }),
+        { ...SERVER, url: "https://other.t3.example.test" },
+      );
+      expect(yield* Effect.promise(session.readToken)).toBeNull();
+      expect(asked).toEqual([]);
     }),
   );
 
