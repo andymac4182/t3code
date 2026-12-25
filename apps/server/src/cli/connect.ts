@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/contracts/relayClient";
 import { RelayOkResponse } from "@t3tools/contracts/relay";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import * as Cause from "effect/Cause";
@@ -46,6 +47,7 @@ import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
 import { formatReachabilityFailure, PUBLICATION_WAIT } from "../cloud/ConnectReachability.ts";
+import * as RelayConnector from "../cloud/RelayConnector.ts";
 import { filterRelayResponse } from "../cloud/relayResponse.ts";
 import {
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
@@ -296,7 +298,7 @@ export const acquireRelayClientForLink = Effect.fn("cloud.cli.acquire_relay_clie
     confirmInstall: (version: string) => Effect.Effect<boolean, ConfirmError, ConfirmContext>,
     reportProgress: (event: RelayClientInstallProgressEvent) => Effect.Effect<void>,
   ) {
-    const executable = yield* relayClient.resolve;
+    const executable = yield* RelayConnector.relayClientForLink(relayClient.resolve);
     if (executable.status === "available") {
       return Option.some(executable);
     }
@@ -589,8 +591,8 @@ export const requireConnectAllowed = Effect.gen(function* () {
 
 const connectedAs = (identity: string | null): string => (identity ? ` as ${identity}` : "");
 
-function formatRelayClientReady(version: string): string {
-  return `✓ Relay client ready · cloudflared ${version}`;
+function formatRelayClientReady(version: string, connectorPath: string | null): string {
+  return `✓ Relay client ready · ${connectorPath ?? `cloudflared ${version}`}`;
 }
 
 const linkEnvironmentForConnect = Effect.fn("cloud.cli.link_environment")(function* (options: {
@@ -617,7 +619,8 @@ const linkEnvironmentForConnect = Effect.fn("cloud.cli.link_environment")(functi
       return null;
     }
     if (options.installRelayClient !== true) {
-      yield* Console.log(formatRelayClientReady(installed.value.version));
+      const connectorPath = RelayConnector.configuredPath(yield* HostProcess.Environment);
+      yield* Console.log(formatRelayClientReady(installed.value.version, connectorPath));
     }
   }
 
@@ -802,7 +805,7 @@ const connectStatusCommand = Command.make("status", {
             secrets.get(RELAY_URL_SECRET),
             secrets.get(PUBLISH_AGENT_ACTIVITY_SECRET),
             secrets.get(CLOUD_LINK_REVOKED),
-            relayClient.resolve,
+            RelayConnector.relayClientForLink(relayClient.resolve),
             CliState.readCliDesiredLinkMode,
           ],
           { concurrency: "unbounded" },

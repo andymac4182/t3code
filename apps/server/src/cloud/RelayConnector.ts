@@ -1,5 +1,6 @@
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { RelayClientStatus } from "@t3tools/shared/relayClient";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -55,13 +56,35 @@ export interface ConnectorReport {
 
 export const emptyReport: ConnectorReport = { connected: null, hostname: null, origin: null };
 
+/** The connector this machine was told to use, or `null`. It may not exist. */
+export const configuredPath = (env: NodeJS.ProcessEnv): string | null =>
+  env[PATH_VARIABLE]?.trim() || null;
+
+/**
+ * The relay client a link needs, checked before the relay has said which kind of tunnel it runs.
+ * A machine set up with a connector must not be asked to download cloudflared; a path that does
+ * not exist is reported when the tunnel starts.
+ */
+export const relayClientForLink = Effect.fn("RelayConnector.relayClientForLink")(function* (
+  cloudflared: Effect.Effect<RelayClientStatus>,
+) {
+  const executablePath = configuredPath(yield* HostProcess.Environment);
+  if (executablePath === null) return yield* cloudflared;
+  return {
+    status: "available",
+    executablePath,
+    source: "override",
+    version: "unknown",
+  } satisfies RelayClientStatus;
+});
+
 /** The connector's path, or `null` when this machine has none. */
 export const resolveExecutable = Effect.fn("RelayConnector.resolveExecutable")(function* (
   env: NodeJS.ProcessEnv,
 ) {
   const platform = yield* HostProcess.Platform;
   const resolve = yield* SpawnExecutableResolution;
-  const command = env[PATH_VARIABLE]?.trim() || EXECUTABLE_NAME;
+  const command = configuredPath(env) ?? EXECUTABLE_NAME;
   return (yield* Effect.promise(async () => resolve(command, platform, env))) ?? null;
 });
 

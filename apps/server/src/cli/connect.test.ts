@@ -3,6 +3,7 @@ import * as NodeHttp from "node:http";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { assert, it } from "@effect/vitest";
@@ -57,6 +58,29 @@ it.effect("does not install the relay client when the user declines the managed 
 
     assert.isTrue(Option.isNone(result));
     assert.equal(installCalls, 0);
+  }),
+);
+
+it.effect("asks for no cloudflared download when a relay connector is configured", () =>
+  Effect.gen(function* () {
+    const prompts: Array<string> = [];
+    const result = yield* acquireRelayClientForLink(
+      {
+        resolve: Effect.succeed({ status: "missing", version: RelayClient.CLOUDFLARED_VERSION }),
+        install: Effect.succeed(managedExecutable),
+        installWithProgress: () => Effect.succeed(managedExecutable),
+        pruneManagedVersions: Effect.void,
+      },
+      (version) => Effect.sync(() => prompts.push(version)).pipe(Effect.as(true)),
+      () => Effect.void,
+    ).pipe(
+      Effect.provideService(HostProcess.Environment, {
+        T3CODE_RELAY_CONNECTOR_PATH: "/opt/tunnel-exit-node",
+      }),
+    );
+
+    assert.equal(Option.getOrThrow(result).executablePath, "/opt/tunnel-exit-node");
+    assert.deepEqual(prompts, []);
   }),
 );
 
