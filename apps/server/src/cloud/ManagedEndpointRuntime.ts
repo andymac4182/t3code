@@ -1389,7 +1389,7 @@ export const make = Effect.gen(function* () {
     const active = yield* Ref.get(activeRef);
     if (!active || Number(active.child.pid) !== pid || !(yield* stillDead)) return false;
     yield* Effect.logWarning(
-      "Cloudflare has no live connection from the relay client; restarting it",
+      "The tunnel's edge has no live connection from the relay client; restarting it",
       { pid, tunnelId: active.config.tunnelId, tunnelName: active.config.tunnelName },
     );
     // The supervisor starts the replacement with its usual crash-loop backoff.

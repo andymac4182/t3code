@@ -70,6 +70,7 @@ describe("classifyReachability", () => {
 
 interface ServedResponse {
   readonly status: number;
+  readonly headers?: Record<string, string>;
   readonly body: string | { readonly cloudflareError: number };
 }
 
@@ -129,14 +130,14 @@ const reachabilityLayer = (
             HttpClient.HttpClient,
             HttpClient.make((request) =>
               (Effect.isEffect(respond) ? respond : respond(request)).pipe(
-                Effect.map(({ status, body }) =>
+                Effect.map(({ status, body, headers = {} }) =>
                   HttpClientResponse.fromWeb(
                     request,
                     new Response(
                       typeof body === "object" && "cloudflareError" in body
                         ? cloudflareErrorPage(request, body.cloudflareError)
                         : body,
-                      { status },
+                      { status, headers },
                     ),
                   ),
                 ),
@@ -457,6 +458,50 @@ describe("ConnectReachability endpoint probe", () => {
       );
       expect(redirectModes).toEqual(["manual"]);
       expect(result.status).not.toBe("reachable");
+    }),
+  );
+});
+
+describe("ConnectReachability with a t3_relay tunnel", () => {
+  it.effect("reads why the edge answered instead of this server from its header", () =>
+    Effect.gen(function* () {
+      for (const [status, code, cause] of [
+        [503, "device_offline", "no_connector"],
+        [502, "service_unreachable", "origin_unreachable"],
+        [504, "device_timeout", "unexpected_response"],
+      ] as const) {
+        const result = yield* ConnectReachability.ConnectReachability.use(
+          (reachability) => reachability.check,
+        ).pipe(
+          Effect.provide(
+            reachabilityLayer(
+              Effect.succeed({ status, body: "", headers: { "agent-uplink-error": code } }),
+              () => Effect.succeed(false),
+              { connector: { ...connected, providerKind: "t3_relay" } },
+            ),
+          ),
+        );
+        expect(result).toMatchObject({ cause });
+      }
+    }),
+  );
+
+  it.effect("does not blame Cloudflare's edge when the connector is offline", () =>
+    Effect.gen(function* () {
+      const result = yield* ConnectReachability.ConnectReachability.use(
+        (reachability) => reachability.check,
+      ).pipe(
+        Effect.provide(
+          reachabilityLayer(Effect.die("unused"), () => Effect.succeed(false), {
+            connector: { ...notConnected, providerKind: "t3_relay" },
+            edgeReachable: false,
+          }),
+        ),
+      );
+      expect(result).toMatchObject({
+        cause: "connector_not_ready",
+        reason: "The tunnel client has not connected to the relay yet.",
+      });
     }),
   );
 });

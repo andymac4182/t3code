@@ -193,8 +193,14 @@ function isForwarded(request: HttpServerRequest.HttpServerRequest): boolean {
 }
 
 export function isDirectRouteRequest(request: HttpServerRequest.HttpServerRequest): boolean {
-  // Cloudflare tunnels can look like loopback even with no forwarded address.
-  if (request.headers["cf-ray"] !== undefined) return false;
+  // Public tunnels can look like loopback even with no forwarded address. Each edge marks every
+  // request it carries: Cloudflare with one header, a `t3_relay` tunnel with the other.
+  if (
+    request.headers["cf-ray"] !== undefined ||
+    request.headers["x-agent-uplink-request"] !== undefined
+  ) {
+    return false;
+  }
   const address = resolveClientIpAddress(request);
   if (address === undefined || NodeNet.isIP(address) === 0) return false;
   // A proxy can carry public traffic even on loopback. Tailscale Serve forwards a tailnet IP.
