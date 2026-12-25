@@ -56,9 +56,21 @@ describe("cloudChangeReplacesLink", () => {
       publish: false,
       expected: false,
     },
-  ])("$name → $expected", ({ state, tunnel, publish, expected }) => {
+    {
+      name: "toggling publish on a tunnel the relay runs itself",
+      state: { linked: true, tunnel: true },
+      relayProviderKind: "t3_relay",
+      tunnel: true,
+      publish: false,
+      expected: false,
+    },
+  ] as const)("$name → $expected", ({ state, tunnel, publish, expected, ...row }) => {
     expect(
-      cloudChangeReplacesLink(linkState(state), undefined, { managedTunnel: tunnel, publish }),
+      cloudChangeReplacesLink(
+        linkState(state),
+        "relayProviderKind" in row ? row.relayProviderKind : undefined,
+        { managedTunnel: tunnel, publish },
+      ),
     ).toBe(expected);
   });
 });

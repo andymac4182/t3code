@@ -11,9 +11,10 @@ import {
   EnvironmentCloudEndpointUnavailableError,
   type EnvironmentCloudLinkStateResult,
 } from "@t3tools/contracts/environmentHttp";
-import type {
-  RelayEnvironmentLinkResponse,
-  RelayManagedEndpointProviderKind,
+import {
+  isManagedTunnelProvider,
+  type RelayEnvironmentLinkResponse,
+  type RelayManagedEndpointProviderKind,
 } from "@t3tools/contracts/relay";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
@@ -172,7 +173,7 @@ const MANAGED_ENDPOINT_PROVIDER_KIND =
 function ensureLinkedEnvironmentMatches(
   input: {
     readonly expectedEnvironmentId: string;
-    readonly expectedProviderKind: RelayManagedEndpointProviderKind;
+    readonly managedTunnel: boolean;
     readonly link: RelayEnvironmentLinkResponse;
   },
   m: M,
@@ -182,7 +183,7 @@ function ensureLinkedEnvironmentMatches(
       message: m(msg("Relay returned credentials for a different environment.")),
     });
   }
-  if (input.link.endpoint.providerKind !== input.expectedProviderKind) {
+  if (isManagedTunnelProvider(input.link.endpoint.providerKind) !== input.managedTunnel) {
     return new CloudEnvironmentLinkError({
       message: m(msg("Relay returned credentials for a different endpoint provider.")),
     });
@@ -414,7 +415,7 @@ const linkEnvironmentToCloud = Effect.fn("linkEnvironment.linkEnvironmentToCloud
   yield* ensureLinkedEnvironmentMatches(
     {
       expectedEnvironmentId: input.target.environmentId,
-      expectedProviderKind: providerKind,
+      managedTunnel: managedTunnelsEnabled,
       link,
     },
     m,
