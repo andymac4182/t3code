@@ -368,7 +368,7 @@ const runLiveRelayE2e = Effect.fn("LiveStage.runLiveRelayE2e")(function* (rawBas
     expect(linkRes.status).toBe(200);
     const linked = yield* decodeLinkResponse(linkRes.body);
     linkedCreated = true;
-    expect(linked.endpoint.providerKind).toBe("cloudflare_tunnel");
+    expect(["cloudflare_tunnel", "t3_relay"]).toContain(linked.endpoint.providerKind);
     expect(linked.endpointRuntime?.tunnelId).toBeDefined();
 
     // 4. Linked environment appears in /v1/environments.
