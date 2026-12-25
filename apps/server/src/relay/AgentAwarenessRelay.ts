@@ -57,6 +57,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as SealedAlerts from "./SealedAlerts.ts";
 
 export class AgentAwarenessRelay extends Context.Service<
   AgentAwarenessRelay,
@@ -467,6 +468,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const random = yield* SecureRandom.SecureRandom;
   const signingKey = yield* EnvironmentSigningKey;
+  const sealedAlerts = yield* SealedAlerts.SealedAlerts;
   const scope = yield* Effect.scope;
   const startedAt = (yield* DateTime.now).epochMilliseconds;
   const catchUpRequests = yield* Queue.dropping<void>(1);
@@ -553,6 +555,9 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
 
   let cachedRelayClient: Effect.Success<ReturnType<typeof makeRelayClient>> | undefined;
   let publishedRelayConfig: NonNullable<Effect.Success<typeof readRelayConfig>> | undefined;
+  // Following threads for sealed alerts alone tells the relay nothing, so turning publishing on
+  // starts from an empty record.
+  let publishedActivity = false;
 
   // Confirm through the same worker so tombstones cannot race live updates; recovery clears the deadline.
   const publishConfirmDeadlines = new Map<ThreadId, number>();
@@ -639,7 +644,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
 
   const publishThreadUnsafe = Effect.fn("publishThreadUnsafe")(function* (threadId: ThreadId) {
     const publishAgentActivity = yield* readPublishAgentActivityEnabled;
-    if (!publishAgentActivity) {
+    if (!publishAgentActivity && !(yield* sealedAlerts.wanted)) {
       yield* cancelPublishRetries;
       yield* resetPublishedConnection;
       yield* Effect.logDebug("agent activity publish skipped; publication disabled", {
@@ -664,12 +669,14 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       return;
     }
     if (
+      publishedActivity !== publishAgentActivity ||
       publishedRelayConfig?.url !== relayConfig.url ||
       publishedRelayConfig.issuer !== relayConfig.issuer ||
       publishedRelayConfig.environmentCredential !== relayConfig.environmentCredential
     ) {
       yield* resetPublishedConnection;
       publishedRelayConfig = relayConfig;
+      publishedActivity = publishAgentActivity;
     }
     const environmentId = yield* serverEnvironment.getEnvironmentId;
 
@@ -677,7 +684,10 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       readonly projectId: string | null;
       readonly state: RelayAgentActivityState | null;
       readonly reason: string;
+      readonly eventId: string | null;
     }) {
+      yield* sealedAlerts.observe({ threadId, state: input.state, eventId: input.eventId });
+      if (!publishAgentActivity) return;
       if (cachedRelayClient === undefined) {
         cachedRelayClient = yield* makeRelayClient(relayConfig);
       }
@@ -849,6 +859,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
           projectId: unsettled.projectId,
           state: completion,
           reason: unsettled.reason,
+          eventId: threadShell?.latestRunId ?? null,
         }).pipe(withRelayClientTracing);
         heldCompletions.delete(threadId);
         publishedWaitByThread.delete(threadId);
@@ -904,6 +915,9 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       projectId: snapshot.projectId,
       state,
       reason: snapshot.reason,
+      eventId: isWaitingPhase(state?.phase)
+        ? snapshot.waitRequestId
+        : (threadShell?.latestRunId ?? null),
     }).pipe(withRelayClientTracing);
     if (state !== null && childWait !== null) {
       childWait.child.alert = { requestId: childWait.requestId, updatedAt: state.updatedAt };
@@ -1091,7 +1105,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
     const publishAgentActivity = yield* readPublishAgentActivityEnabled.pipe(
       Effect.orElseSucceed(() => false),
     );
-    if (!publishAgentActivity) {
+    if (!publishAgentActivity && !(yield* sealedAlerts.wanted)) {
       yield* Effect.logDebug("agent activity snapshot skipped; publication disabled");
       return "disabled" as const;
     }
@@ -1116,14 +1130,14 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
     ]);
     if (activeThreadIds.size === 0) {
       yield* Effect.logDebug("agent activity snapshot has no publishable threads");
-      return "published" as const;
+      return publishAgentActivity ? ("published" as const) : ("following" as const);
     }
     yield* Effect.logInfo("publishing active agent activity snapshot", {
       count: activeThreadIds.size,
     });
     yield* Effect.forEach(activeThreadIds, enqueueThreadPublish, { discard: true });
     yield* worker.drain;
-    return "published" as const;
+    return publishAgentActivity ? ("published" as const) : ("following" as const);
   });
 
   // Many environments never link, so while unlinked the retry backs off from 5
@@ -1155,6 +1169,18 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
         logEnabledWhenReady = false;
         unlinkedRetryDelayMs = 5_000;
         yield* Queue.take(catchUpRequests);
+        continue;
+      }
+      // Followed only for sealed alerts: one pass is enough until publishing turns on.
+      if (result === "following") {
+        yield* Effect.race(
+          Queue.take(catchUpRequests),
+          Effect.sleep(5_000).pipe(
+            Effect.andThen(readPublishAgentActivityEnabled),
+            Effect.orElseSucceed(() => false),
+            Effect.repeat({ until: (enabled) => enabled }),
+          ),
+        );
         continue;
       }
       const retryDelayMs = result === "unlinked" ? unlinkedRetryDelayMs : 5_000;

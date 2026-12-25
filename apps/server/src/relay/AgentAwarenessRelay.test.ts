@@ -44,6 +44,7 @@ import {
 } from "../cloud/config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AgentAwarenessRelay from "./AgentAwarenessRelay.ts";
+import * as SealedAlerts from "./SealedAlerts.ts";
 
 const THREAD_ID = ThreadId.make("relay-thread");
 const SECOND_THREAD_ID = ThreadId.make("relay-thread-2");
@@ -171,6 +172,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly sealedAlertsWanted?: boolean;
     readonly sharedSecrets?: ServerSecretStore.ServerSecretStore["Service"];
   } = {},
 ) {
@@ -275,6 +277,13 @@ const makeTestRelay = Effect.fnUntraced(function* (
     ),
     getById: () => Ref.get(currentProject).pipe(Effect.asSome),
   };
+  const observed: Array<{ readonly phase: string | null; readonly eventId: string | null }> = [];
+  const layerSealedAlerts = Layer.succeed(SealedAlerts.SealedAlerts, {
+    wanted: Effect.succeed(options.sealedAlertsWanted === true),
+    setPhone: () => Effect.void,
+    observe: ({ state, eventId }) =>
+      Effect.sync(() => void observed.push({ phase: state?.phase ?? null, eventId })),
+  });
   const layerSecrets = Layer.succeed(ServerSecretStore.ServerSecretStore, secrets);
   const relay = yield* AgentAwarenessRelay.makeWithSource({ threads, projects }).pipe(
     Effect.provide(
@@ -282,6 +291,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
         EnvironmentKeys.layer,
         ServerEnvironment.layerIdentity,
         FetchHttpClient.layer,
+        layerSealedAlerts,
       ).pipe(
         Layer.provideMerge(layerSecrets),
         Layer.provide(layerConfig),
@@ -299,6 +309,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     currentProject,
     shellReads,
     publications,
+    observed,
     catchUp,
   };
 });
@@ -650,6 +661,28 @@ describe("AgentAwarenessRelay", () => {
         { threadId: THREAD_ID, revision: 2 },
       ]);
     }),
+  );
+
+  it.effect("follows threads for sealed alerts without telling the relay about them", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { relay, secrets, observed, publications } = yield* makeTestRelay({
+          sealedAlertsWanted: true,
+        });
+        yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("false"));
+        yield* relay.publishThread(THREAD_ID);
+        assert.deepEqual(
+          observed.map(({ phase }) => phase),
+          ["running"],
+        );
+        assert.lengthOf(publications, 0);
+
+        // Turned on later, the relay still gets the thread it was never told about.
+        yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true"));
+        yield* relay.publishThread(THREAD_ID);
+        assert.lengthOf(publications, 1);
+      }),
+    ),
   );
 
   it.effect("deduplicates state and republishes title changes", () =>

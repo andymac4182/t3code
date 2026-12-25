@@ -42,6 +42,7 @@ import type * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
+import * as SealedAlerts from "../src/relay/SealedAlerts.ts";
 import * as EnvironmentAuth from "../src/auth/EnvironmentAuth.ts";
 import * as PairingGrantStore from "../src/auth/PairingGrantStore.ts";
 import * as ServerSecretStore from "../src/auth/ServerSecretStore.ts";
@@ -233,6 +234,7 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
     T3ProjectFileLoader.layer,
     McpProviderSessions.layer,
     EventLoopMonitor.layer,
+    Layer.mock(SealedAlerts.SealedAlerts)({}),
     ServerLifecycleEvents.layer,
     ThreadViewers.layer,
     CommandOutputHub.layer,
