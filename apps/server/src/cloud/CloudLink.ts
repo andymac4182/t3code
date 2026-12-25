@@ -22,6 +22,7 @@ import {
   type RelayManagedEndpointRecoveryProofPayload,
   RelayManagedEndpointRecoveryRegistrationResponse,
   RelayManagedEndpointRecoveryResponse,
+  isManagedTunnelProvider,
   type RelayManagedEndpointRuntimeConfig,
   RelayOkResponse,
 } from "@t3tools/contracts/relay";
@@ -772,7 +773,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         ]);
         if (Option.isNone(runtimeBytes)) return false;
         const config = Option.getOrNull(decodeRuntimeConfig(bytesToString(runtimeBytes.value)));
-        if (config === null || config.providerKind !== "cloudflare_tunnel") return false;
+        if (config === null || !isManagedTunnelProvider(config.providerKind)) return false;
         // The tunnel's ingress targets the origin the relay confirmed, and another process can
         // hold any other port, so only a confirmed match for this config and listener starts it.
         if (Option.isNone(markerBytes)) return false;
@@ -811,7 +812,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       // Reject unsupported runtimes before they can stop a healthy tunnel.
       if (
         payload.endpointRuntime !== null &&
-        payload.endpointRuntime.providerKind !== "cloudflare_tunnel"
+        !isManagedTunnelProvider(payload.endpointRuntime.providerKind)
       ) {
         return yield* new CloudLinkEndpointUnavailableError({
           reason: "runtime-not-started",
@@ -1149,7 +1150,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
     }
 
     const config = Option.getOrNull(decodeRuntimeConfig(bytesToString(runtimeConfig.value)));
-    if (config?.providerKind !== "cloudflare_tunnel") {
+    if (config === null || !isManagedTunnelProvider(config.providerKind)) {
       return { status: "not_linked" as const };
     }
 
@@ -1304,7 +1305,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         error.rejection === "unauthorized" ? markLinkRevoked(credential, error) : Effect.void,
       ),
     );
-    if (recovered.endpointRuntime.providerKind !== "cloudflare_tunnel") {
+    if (!isManagedTunnelProvider(recovered.endpointRuntime.providerKind)) {
       return yield* new CloudLinkInternalError({ operation: "unsupported-recovered-tunnel" });
     }
 
@@ -1348,7 +1349,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
   const applyRelayConfig = Effect.fn("environment.cloud.relayConfig")(
     function* (payload: RelayEnvironmentConfigRequest) {
       const result = yield* applyCloudRelayConfig(payload, { replaceRevokedLink: true });
-      if (payload.endpointRuntime?.providerKind === "cloudflare_tunnel") {
+      if (isManagedTunnelProvider(payload.endpointRuntime?.providerKind)) {
         const address = httpServer.address;
         if (typeof address === "string" || !("port" in address)) {
           return yield* new CloudLinkInternalError({ operation: "resolve-server-origin" });

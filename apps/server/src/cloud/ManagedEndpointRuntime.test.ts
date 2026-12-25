@@ -1413,4 +1413,149 @@ describe("CloudManagedEndpointRuntime", () => {
       expect(yield* runtime.applyConfig(config)).toMatchObject({ status: "running", pid: 6 });
     }),
   );
+
+  describe("with a t3_relay connector", () => {
+    const relayConfig = {
+      providerKind: "t3_relay" as const,
+      connectorToken: "secret-connector-token",
+      tunnelId: "tunnel-1",
+    };
+    const buildRelayRuntime = (
+      spawner: ReturnType<typeof ChildProcessSpawner.make>,
+      connectorPath = process.execPath,
+      relayClientLayer = layerRelayClientAvailable,
+    ) =>
+      buildCloudManagedEndpointRuntime(
+        spawner,
+        relayClientLayer,
+        unusedHttpClient,
+        emptySecretStoreLayer,
+        { T3CODE_RELAY_CONNECTOR_PATH: connectorPath },
+      );
+    const events = (...entries: ReadonlyArray<object>) =>
+      entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+    const connected = {
+      event: "connected",
+      hostname: "env.example.test",
+      origin: "http://127.0.0.1:3773",
+    };
+
+    it.effect("follows the connector's events and asks for recovery on any rejection", () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeTransportSpawner();
+        const runtime = yield* buildRelayRuntime(fixture.spawner);
+        expect(yield* runtime.applyConfig(relayConfig)).toMatchObject({
+          status: "running",
+          providerKind: "t3_relay",
+          pid: 800,
+        });
+        const [command] = fixture.spawned;
+        expect(command).toMatchObject({
+          command: process.execPath,
+          args: ["connector"],
+          options: { env: { RELAY_CONNECTOR_TOKEN: "secret-connector-token" } },
+        });
+        expect(command?.options.env?.RELAY_CONNECTOR_STATE_DIR).toMatch(/relay-connector$/);
+
+        yield* fixture.emit(
+          0,
+          events(
+            { event: "started", protocol: 1, version: "0.1.0" },
+            { event: "added-later", detail: true },
+          ) +
+            "not json\n" +
+            events({ ...connected, addedLater: 1 }),
+        );
+        yield* Stream.runHead(runtime.tunnelConnected);
+        expect(yield* runtime.inspectConnector).toMatchObject({
+          providerKind: "t3_relay",
+          readyConnections: 1,
+          hostname: "env.example.test",
+          origin: "http://127.0.0.1:3773",
+        });
+
+        yield* fixture.emit(
+          0,
+          events(
+            { event: "origin", origin: "http://127.0.0.1:4000" },
+            { event: "disconnected", code: "session_ended", retryInMs: 1000 },
+            { event: "rejected", code: "a-code-from-a-later-version" },
+          ),
+        );
+        expect(Option.getOrNull(yield* Stream.runHead(runtime.recoveryRequests))).toMatchObject({
+          config: relayConfig,
+          tunnelRejected: true,
+        });
+        expect(yield* runtime.inspectConnector).toMatchObject({
+          readyConnections: 0,
+          origin: "http://127.0.0.1:4000",
+        });
+        // The connector keeps running until recovery brings a new token.
+        expect(fixture.killed).toEqual([]);
+        yield* runtime.applyConfig({ ...relayConfig, connectorToken: "new-token" });
+        expect(fixture.killed).toEqual([800]);
+        expect(fixture.spawned[1]?.options.env?.RELAY_CONNECTOR_TOKEN).toBe("new-token");
+      }),
+    );
+
+    it.effect("restarts a connector that misses three heartbeats in a row", () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeTransportSpawner();
+        const runtime = yield* buildRelayRuntime(fixture.spawner);
+        yield* runtime.applyConfig(relayConfig);
+        yield* fixture.emit(0, events(connected));
+        yield* Stream.runHead(runtime.tunnelConnected);
+
+        yield* TestClock.adjust(Duration.seconds(44));
+        yield* fixture.emit(0, events({ event: "heartbeat", connected: true }));
+        yield* TestClock.adjust(Duration.seconds(44));
+        expect(fixture.killed).toEqual([]);
+
+        yield* TestClock.adjust(Duration.seconds(1));
+        expect(yield* Queue.take(fixture.started)).toBe(0);
+        expect(yield* Queue.take(fixture.started)).toBe(1);
+        expect(fixture.killed).toContain(800);
+        yield* fixture.emit(1, events(connected));
+        yield* Stream.runHead(runtime.tunnelConnected);
+        expect(yield* runtime.inspectConnector).toMatchObject({ pid: 801, readyConnections: 1 });
+      }),
+    );
+
+    it.effect("names the variable when the connector is missing, and downloads nothing", () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeTransportSpawner();
+        const downloads: Array<string> = [];
+        const layerCloudflaredMissing = RelayClient.layerCloudflared({ baseDir: "/missing" }).pipe(
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) => {
+                downloads.push(request.url);
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
+                );
+              }),
+            ),
+          ),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const runtime = yield* buildRelayRuntime(
+          fixture.spawner,
+          "/missing/tunnel-exit-node",
+          layerCloudflaredMissing,
+        );
+        const status = yield* runtime.applyConfig(relayConfig);
+        expect(status).toMatchObject({
+          status: "failed",
+          providerKind: "t3_relay",
+          failure: "not-installed",
+          reason: expect.stringContaining("T3CODE_RELAY_CONNECTOR_PATH"),
+        });
+        expect(ManagedEndpointRuntime.isRetryableManagedEndpointRuntimeStatus(status)).toBe(true);
+        yield* TestClock.adjust(Duration.minutes(30));
+        expect(fixture.spawned).toEqual([]);
+        expect(downloads).toEqual([]);
+      }),
+    );
+  });
 });

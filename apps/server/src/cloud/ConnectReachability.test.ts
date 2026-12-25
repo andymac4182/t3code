@@ -30,6 +30,7 @@ import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 
 const checkedAt = "2026-10-19T00:00:00.000Z";
 const connected = {
+  providerKind: "cloudflare_tunnel" as const,
   pid: 1,
   readyConnections: 4,
   hostname: "env.example.test",
@@ -38,6 +39,7 @@ const connected = {
   connectedOrConfiguredAt: Effect.succeed(0),
 };
 const notConnected = {
+  providerKind: "cloudflare_tunnel" as const,
   pid: 1,
   readyConnections: 0,
   hostname: null,
