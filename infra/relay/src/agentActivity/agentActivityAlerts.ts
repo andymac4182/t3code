@@ -3,22 +3,13 @@ import type {
   RelayAgentActivityAggregateState,
   RelayAgentAwarenessPreferences,
 } from "@t3tools/contracts/relay";
-import * as DateTime from "effect/DateTime";
-import * as Option from "effect/Option";
-
-export interface AgentActivityAlert {
-  readonly title: string;
-  readonly body: string;
-}
-
-const TERMINAL_NOTIFICATION_FRESHNESS_MS = 2 * 60 * 1_000;
-
-function isFreshTerminalNotification(updatedAt: string, nowMs: number): boolean {
-  const timestamp = Option.getOrNull(DateTime.make(updatedAt));
-  return (
-    timestamp !== null && nowMs - timestamp.epochMilliseconds <= TERMINAL_NOTIFICATION_FRESHNESS_MS
-  );
-}
+import {
+  type AgentActivityAlert,
+  alertAllowedForPhase,
+  alertForActivityRows,
+  isAttentionPhase,
+  isFreshTerminalNotification,
+} from "@t3tools/shared/agentAlerts";
 
 type TransitionInput = {
   readonly previousAggregate: Pick<RelayAgentActivityAggregateState, "activities"> | null;
@@ -39,29 +30,6 @@ export function rowPhasesChanged(
     previousAggregate.activities.map((row) => [rowKey(row), row.phase]),
   );
   return nextAggregate.activities.some((row) => previousPhases.get(rowKey(row)) !== row.phase);
-}
-
-function isAttentionPhase(phase: string): boolean {
-  return phase === "waiting_for_approval" || phase === "waiting_for_input";
-}
-
-function alertAllowedForPhase(
-  preferences: RelayAgentAwarenessPreferences | null,
-  phase: string,
-): boolean {
-  if (preferences === null) return true;
-  switch (phase) {
-    case "waiting_for_approval":
-      return preferences.notifyOnApproval;
-    case "waiting_for_input":
-      return preferences.notifyOnInput;
-    case "completed":
-      return preferences.notifyOnCompletion;
-    case "failed":
-      return preferences.notifyOnFailure;
-    default:
-      return false;
-  }
 }
 
 // A missing baseline is a replay, not a transition that should buzz the phone.
@@ -111,20 +79,6 @@ export function terminalTransitionRows(
       isFreshTerminalNotification(row.updatedAt, input.nowMs)
     );
   });
-}
-
-export function alertForActivityRows(
-  rows: ReadonlyArray<RelayAgentActivityAggregateRow>,
-): AgentActivityAlert | null {
-  const first = rows[0];
-  if (!first) return null;
-  if (rows.length === 1) {
-    return { title: first.threadTitle, body: `${first.status}: ${first.projectTitle}` };
-  }
-  return {
-    title: `${rows.length} agents ${isAttentionPhase(first.phase) ? "need attention" : "finished"}`,
-    body: rows.map((row) => row.threadTitle).join(", "),
-  };
 }
 
 export function alertForAttentionTransition(input: TransitionInput): AgentActivityAlert | null {

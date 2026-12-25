@@ -2,6 +2,7 @@ import type {
   RelayAgentActivityAggregateState,
   RelayAgentActivityState,
 } from "@t3tools/contracts/relay";
+import { statusForPhase } from "@t3tools/shared/agentAlerts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import {
@@ -11,26 +12,6 @@ import {
   MAX_ACTIVITY_ROWS,
   sanitizeAgentActivityAggregateState,
 } from "./agentActivityPayloads.ts";
-
-export function statusForPhase(phase: RelayAgentActivityState["phase"]): string {
-  switch (phase) {
-    case "waiting_for_approval":
-      return "Approval";
-    case "waiting_for_input":
-      return "Input";
-    case "completed":
-      return "Done";
-    case "failed":
-      return "Failed";
-    case "starting":
-      // Match the web sidebar's wording in Sidebar.logic.ts.
-      return "Connecting";
-    case "running":
-      return "Working";
-    case "stale":
-      return "Waiting";
-  }
-}
 
 function aggregateRowForState(state: RelayAgentActivityState) {
   return {
