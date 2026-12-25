@@ -22,6 +22,8 @@ The relay currently owns:
 - Listing linked environments and registered mobile devices for an account.
 - Registering mobile notification preferences and APNs or FCM tokens.
 - Receiving published agent activity and delivering notifications or Live Activity updates.
+- Delivering [sealed alerts](../../docs/internals/06_t3-connect.md#sealed-alerts) it cannot read, for phones signed in to
+  someone else's T3 Connect server.
 - Persisting relay state and exposing relay-specific traces for diagnostics.
 
 The environment server and relay have separate credentials and trust boundaries. Read
@@ -38,6 +40,7 @@ credential, or authorization behavior.
   provisioning, and connection flows.
 - [`src/agentActivity`](./src/agentActivity) contains mobile device registration, activity state,
   APNs and FCM delivery, and queue processing.
+- [`src/sealedPush`](./src/sealedPush) contains the addresses and delivery of sealed alerts.
 - [`src/auth`](./src/auth) contains relay token and DPoP proof handling.
 - [`src/persistence/schema.ts`](./src/persistence/schema.ts) defines persisted relay state. Keep
   schema and migration changes together.

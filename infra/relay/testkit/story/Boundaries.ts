@@ -56,6 +56,7 @@ import * as HookInboxStore from "../../src/hooks/HookInboxStore.ts";
 import * as Upstream from "../../src/hooks/upstream.ts";
 import * as CloudMintSigner from "../../src/auth/CloudMintSigner.ts";
 import { refreshDeliveryProof } from "../../src/hooks/deliveryProof.ts";
+import * as SealedPushes from "../../src/sealedPush/SealedPushes.ts";
 import * as MobileTelemetry from "../../src/mobileTelemetry/MobileTelemetry.ts";
 import * as RelayRuntime from "../../src/runtime.ts";
 import * as PGliteRelayDb from "../PGliteRelayDb.ts";
@@ -941,6 +942,8 @@ export const makeRelayTestContext = Effect.fn("RelayStory.makeContext")(function
     allowHostRequestCreate: (_key: string) => true,
     allowAgentActivityPublish: (_key: string) => true,
     allowMobileTelemetry: (_key: string) => true,
+    allowSealedPushAddress: (_key: string) => true,
+    allowSealedPushSend: (_key: string) => true,
   };
 
   const layerAccountEmails = AccountEmails.layer({
@@ -1038,6 +1041,10 @@ export const makeRelayTestContext = Effect.fn("RelayStory.makeContext")(function
     }),
     Layer.succeed(AgentActivityPublisher.AgentActivityPublishRateLimiter, {
       allow: (key) => Effect.sync(() => rateLimits.allowAgentActivityPublish(key)),
+    }),
+    Layer.succeed(SealedPushes.SealedPushRateLimiter, {
+      allowAddress: (key) => Effect.sync(() => rateLimits.allowSealedPushAddress(key)),
+      allowSend: (key) => Effect.sync(() => rateLimits.allowSealedPushSend(key)),
     }),
     Layer.succeed(HookForwarder.HookRateLimiter, {
       allowHook: (key) => Effect.sync(() => rateLimits.allowHook(key)),

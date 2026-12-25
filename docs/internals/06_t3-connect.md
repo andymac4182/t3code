@@ -197,6 +197,28 @@ not involved.
   listener, because the user's own browser signs in there. Only the desktop app and the phone keep
   the tokens encrypted; a browser tab has `localStorage`, as with any site.
 
+## Sealed alerts
+
+Only the holder of an app's Apple and Firebase credentials can push to it, so another T3 Connect
+server cannot alert T3's app by itself. The relay delivers for it without learning what the alert
+says. Only the relay's part exists so far: no machine seals an alert and no phone opens one yet.
+
+```text
+machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed --> Apple/Google --> phone
+```
+
+- **Only the two ends can read one.** The phone makes a key pair and gives a machine the public half
+  over the connection they already have. The machine encrypts with it
+  ([`sealedPush.ts`](../../packages/shared/src/sealedPush.ts), Web Push's RFC 8291). Every alert is
+  padded to one size. A server in between still sees when one is sent and to which address.
+- **An address stands in for the push token.** The phone gets one from the relay for each server it
+  signs in to, and can cancel it. Holding it allows sealed alerts to that phone and nothing else.
+  The relay keeps only its hash, with the push token and no account.
+- **An address is a secret.** It travels in request bodies, never in a URL, where traces would keep it.
+- **`410` is final.** Whoever sent the alert forgets the address. `429` and `500` can be retried.
+- **The relay writes the visible text**, "An agent needs your attention". iOS shows it when the app
+  cannot open the alert, so it must never depend on the sealed part.
+
 ## OAuth traps
 
 - Interactive clients use Clerk session-template JWTs; the headless CLI uses a public PKCE OAuth

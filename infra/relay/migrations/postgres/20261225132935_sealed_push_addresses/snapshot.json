@@ -1,0 +1,236 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "90f2d7a1-4e2b-4325-b91d-8f48bf5c8efe",
+  "prevIds": ["d6bfc09f-e879-4d70-8adc-6969ed1bfa7f"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "relay_sealed_push_addresses"],
+      "writes": [
+        "s|tbl|public.relay_sealed_push_addresses",
+        "n|tbl|public.relay_sealed_push_addresses",
+        "e|tbl|public.relay_sealed_push_addresses",
+        "n|rel|public.relay_sealed_push_addresses",
+        "n|type|public.relay_sealed_push_addresses",
+        "n|rel|public.relay_sealed_push_addresses_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "relay_sealed_push_addresses",
+        "idx_relay_sealed_push_addresses_token"
+      ],
+      "writes": [
+        "s|idx|public.idx_relay_sealed_push_addresses_token",
+        "n|idx|public.idx_relay_sealed_push_addresses_token",
+        "e|idx|public.idx_relay_sealed_push_addresses_token",
+        "n|rel|public.idx_relay_sealed_push_addresses_token"
+      ],
+      "reads": [
+        "n|tbl|public.relay_sealed_push_addresses",
+        "n|sch|public",
+        "n|col|public.relay_sealed_push_addresses.push_token",
+        "n|col|public.relay_sealed_push_addresses.expires_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "relay_sealed_push_addresses",
+        "idx_relay_sealed_push_addresses_expires"
+      ],
+      "writes": [
+        "s|idx|public.idx_relay_sealed_push_addresses_expires",
+        "n|idx|public.idx_relay_sealed_push_addresses_expires",
+        "e|idx|public.idx_relay_sealed_push_addresses_expires",
+        "n|rel|public.idx_relay_sealed_push_addresses_expires"
+      ],
+      "reads": [
+        "n|tbl|public.relay_sealed_push_addresses",
+        "n|sch|public",
+        "n|col|public.relay_sealed_push_addresses.expires_at"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "relay_sealed_push_addresses",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "address_hash",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "platform",
+        "type": "varchar(16)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "bundle_id",
+        "type": "varchar(255)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "aps_environment",
+        "type": "varchar(16)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "push_token",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "expires_at",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "idx_relay_sealed_push_addresses_token",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "push_token",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "expires_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "idx_relay_sealed_push_addresses_expires",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "expires_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_sealed_push_addresses",
+        "name": "relay_sealed_push_addresses_pkey",
+        "columns": ["address_hash"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    }
+  ]
+}

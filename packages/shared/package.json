@@ -89,6 +89,7 @@
     "./relayAuth": "./src/relayAuth.ts",
     "./relayUrl": "./src/relayUrl.ts",
     "./relayJwt": "./src/relayJwt.ts",
+    "./sealedPush": "./src/sealedPush.ts",
     "./oauthScope": "./src/oauthScope.ts",
     "./searchRanking": "./src/searchRanking.ts",
     "./qrCode": "./src/qrCode.ts",
