@@ -4,8 +4,9 @@ import { LogInIcon, RotateCwIcon, ServerIcon } from "lucide-react";
 
 import { connectServerHost } from "@t3tools/client-runtime/relay";
 import { useCloudAccount } from "../../cloud/cloudAccount";
-import { connectServerSession, supportsConnectServers } from "../../cloud/connectServerSession";
-import { hasCloudPublicConfig } from "../../cloud/publicConfig";
+import { supportsConnectServers } from "../../cloud/connectServerRecord";
+import { connectServerSession } from "../../cloud/connectServerSession";
+import { usesClerk } from "../../cloud/publicConfig";
 import { openConnectServerDialog } from "../cloud/connectServerDialogStore";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { retryClerkLoad, useClerkLoadFailed } from "./clerkLoadFailure";
@@ -13,8 +14,8 @@ import { T3_CONNECT_ACCOUNT_PAGES } from "./T3ConnectAccountPages";
 import { useT3ConnectAuthPrompt } from "./useT3ConnectAuthPrompt";
 
 export function T3ConnectSidebarSignIn() {
-  if (!hasCloudPublicConfig()) {
-    return supportsConnectServers ? (
+  if (!usesClerk && !connectServerSession) {
+    return supportsConnectServers() ? (
       <SidebarMenu>
         <ConnectServerMenuItem />
       </SidebarMenu>
@@ -38,13 +39,10 @@ function ConnectServerMenuItem() {
 }
 
 export function T3ConnectSidebarAvatar() {
-  if (!hasCloudPublicConfig()) return null;
-
-  return connectServerSession ? (
-    <ConnectServerSidebarAccount host={connectServerHost(connectServerSession.server)} />
-  ) : (
-    <ConfiguredT3ConnectSidebarAvatar />
-  );
+  if (connectServerSession) {
+    return <ConnectServerSidebarAccount host={connectServerHost(connectServerSession.server)} />;
+  }
+  return usesClerk ? <ConfiguredT3ConnectSidebarAvatar /> : null;
 }
 
 function ConnectServerSidebarAccount({ host }: { readonly host: string }) {
@@ -123,7 +121,7 @@ function ConfiguredT3ConnectSidebarSignIn() {
           </span>
         </SidebarMenuButton>
       </SidebarMenuItem>
-      {supportsConnectServers && !connectServerSession ? <ConnectServerMenuItem /> : null}
+      {supportsConnectServers() && !connectServerSession ? <ConnectServerMenuItem /> : null}
     </SidebarMenu>
   );
 }

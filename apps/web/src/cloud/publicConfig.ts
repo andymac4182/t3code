@@ -8,7 +8,7 @@ import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 import { isHostedStaticApp } from "../hostedPairing";
-import { launchConnectServerRecord } from "./connectServerRecord";
+import { launchConnectServerRecord, supportsConnectServers } from "./connectServerRecord";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
@@ -143,9 +143,14 @@ export function resolveRelayTracingConfig() {
     : null;
 }
 
-/** Whether this page has a T3 Connect server: the user's own, or the build's if it works here. */
-export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boolean {
-  if (launchConnectServerRecord !== null) return true;
+/** Whether an account can sign in here: at the build's server, or at one the user names. */
+export function hasCloudPublicConfig(): boolean {
+  return launchConnectServerRecord !== null || hasClerkConfig() || supportsConnectServers();
+}
+
+/** Whether this page signs in with Clerk: the build came with a server, it works here and is in use. */
+export function hasClerkConfig(): boolean {
+  const config = resolveCloudPublicConfig();
   if (!config.clerkPublishableKey || !config.clerkJwtTemplate || !config.relayUrl) {
     return false;
   }
@@ -175,6 +180,9 @@ export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boole
     return false;
   }
 }
+
+/** Settled at launch, like Clerk's provider: its hooks throw on a page where this is false. */
+export const usesClerk = hasClerkConfig();
 
 export function resolveRelayClerkTokenOptions() {
   const { clerkJwtTemplate } = resolveCloudPublicConfig();

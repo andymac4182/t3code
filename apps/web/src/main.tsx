@@ -7,7 +7,7 @@ import "./index.css";
 
 import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
 import { launchConnectServerRecord } from "./cloud/connectServerRecord";
-import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./cloud/publicConfig";
+import { resolveCloudPublicConfig, usesClerk } from "./cloud/publicConfig";
 import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
@@ -19,8 +19,7 @@ import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 const router = startAppServices();
 
-const cloudConfig = resolveCloudPublicConfig();
-const { clerkPublishableKey } = cloudConfig;
+const { clerkPublishableKey } = resolveCloudPublicConfig();
 
 const app = <AppRoot router={router} />;
 
@@ -30,7 +29,7 @@ if (launchConnectServerRecord !== null) {
 
 // Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
 const managedAuthShellModule =
-  clerkPublishableKey && hasCloudPublicConfig(cloudConfig)
+  clerkPublishableKey && usesClerk
     ? isElectron
       ? import("./components/clerk/ElectronManagedAuthShell")
       : import("./components/clerk/BrowserManagedAuthShell")

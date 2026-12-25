@@ -93,6 +93,7 @@ vi.mock(import("./cloudLinkState"), async (original) => ({
 }));
 vi.mock(import("./publicConfig"), async (original) => ({
   ...(await original()),
+  usesClerk: true,
   resolveRelayClerkTokenOptions: () => ({}) as never,
 }));
 

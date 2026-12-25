@@ -1,9 +1,8 @@
 import { useAuth } from "@clerk/react";
 import { useSyncExternalStore } from "react";
 
-import { launchConnectServerRecord } from "./connectServerRecord";
 import { connectServerSession } from "./connectServerSession";
-import { resolveRelayClerkTokenOptions } from "./publicConfig";
+import { resolveRelayClerkTokenOptions, usesClerk } from "./publicConfig";
 
 /** The T3 Connect account, whichever server it is on. `isSignedIn` is undefined until it loads. */
 export interface CloudAccount {
@@ -43,7 +42,6 @@ function useConnectServerCloudAccount(): CloudAccount {
   };
 }
 
-// Clerk's hooks throw without its provider, which only mounts for the server the build came with.
-// That is settled at launch, so a component calls the same hooks for as long as it lives.
-export const useCloudAccount =
-  launchConnectServerRecord === null ? useClerkAccount : useConnectServerCloudAccount;
+// Settled at launch, so a component calls the same hooks for as long as it lives. A build without
+// a server of its own is signed out until the user names one.
+export const useCloudAccount = usesClerk ? useClerkAccount : useConnectServerCloudAccount;

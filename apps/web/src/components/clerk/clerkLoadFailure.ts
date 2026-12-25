@@ -1,11 +1,8 @@
 import { useClerk } from "@clerk/react";
 
-import { connectServerSession } from "../../cloud/connectServerSession";
+import { usesClerk } from "../../cloud/publicConfig";
 
-// The user's own server has no Clerk, and no provider for its hook. Settled at launch.
-export const useClerkLoadFailed = connectServerSession
-  ? () => false
-  : () => useClerk().status === "error";
+export const useClerkLoadFailed = usesClerk ? () => useClerk().status === "error" : () => false;
 
 export function retryClerkLoad() {
   // Clerk caches its failed script load for the life of the page and never

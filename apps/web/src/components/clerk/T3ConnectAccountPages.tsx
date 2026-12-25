@@ -5,7 +5,7 @@ import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useCloudAccount } from "../../cloud/cloudAccount";
-import { connectServerSession } from "../../cloud/connectServerSession";
+import { usesClerk } from "../../cloud/publicConfig";
 import { openConnectServerDialog } from "../cloud/connectServerDialogStore";
 import { MobileClientsUserProfilePage } from "./MobileClientsUserProfilePage";
 import { T3ChatUserProfilePage } from "./T3ChatUserProfilePage";
@@ -81,7 +81,6 @@ function useConnectServerAccountPage(): T3ConnectAccountPage {
   return { open: isSignedIn ? () => openConnectServerDialog("account") : null, portals: null };
 }
 
-// Settled at launch: Clerk's hooks throw while the user's own server is in use.
-export const useT3ConnectAccountPage = connectServerSession
-  ? useConnectServerAccountPage
-  : useClerkAccountPage;
+export const useT3ConnectAccountPage = usesClerk
+  ? useClerkAccountPage
+  : useConnectServerAccountPage;

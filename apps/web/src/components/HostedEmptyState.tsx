@@ -6,13 +6,16 @@ import { type ReactNode, useState } from "react";
 
 import { APP_DISPLAY_NAME, DESKTOP_DOWNLOAD_URL } from "~/branding";
 import { useCloudAccount } from "~/cloud/cloudAccount";
-import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { supportsConnectServers } from "~/cloud/connectServerRecord";
+import { connectServerSession } from "~/cloud/connectServerSession";
+import { usesClerk } from "~/cloud/publicConfig";
 import { isElectron } from "../env";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { InstallT3Commands } from "./InstallT3Commands";
 import { retryClerkLoad, useClerkLoadFailed } from "./clerk/clerkLoadFailure";
 import { useT3ConnectAuthPrompt } from "./clerk/useT3ConnectAuthPrompt";
 import { CloudEnvironmentConnectRows } from "./cloud/CloudEnvironmentConnectList";
+import { openConnectServerDialog } from "./cloud/connectServerDialogStore";
 import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
@@ -20,7 +23,8 @@ import { WorkspacePageHeader } from "./WorkspacePageHeader";
 
 /** Home screen for the hosted app before any computer is added. */
 export function HostedEmptyState() {
-  const cloudEnabled = hasCloudPublicConfig();
+  // Without a server yet, pairing is the shorter way, and naming a server is offered below it.
+  const cloudEnabled = usesClerk || connectServerSession !== null;
   const localEnvironmentOff = isLocalEnvironmentDisabled();
 
   return (
@@ -133,6 +137,13 @@ function PairingSteps() {
           <T>Add pairing link</T>
         </Button>
       </SetupStep>
+      {supportsConnectServers() ? (
+        <li>
+          <Button size="sm" variant="link" onClick={() => openConnectServerDialog("sign-in")}>
+            <T>Use your own server</T>
+          </Button>
+        </li>
+      ) : null}
     </>
   );
 }

@@ -69,12 +69,6 @@ connectServerChanges?.addEventListener("message", () => {
   }
 });
 
-/** An older desktop app cannot receive the browser's answer. */
-export const supportsConnectServers =
-  typeof window !== "undefined" &&
-  (window.desktopBridge === undefined ||
-    window.desktopBridge.receiveConnectServerCallback !== undefined);
-
 class ConnectServerBrowserError extends Schema.TaggedError<ConnectServerBrowserError>()(
   "ConnectServerBrowserError",
   { cause: Schema.Defect() },

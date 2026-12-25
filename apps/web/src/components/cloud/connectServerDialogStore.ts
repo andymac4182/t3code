@@ -2,7 +2,7 @@ import * as Atom from "effect/reactivity/Atom";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
-export type ConnectServerDialogView = "sign-in" | "account";
+export type ConnectServerDialogView = "choose" | "sign-in" | "account";
 
 export const connectServerDialogAtom = Atom.make<ConnectServerDialogView | null>(null).pipe(
   Atom.keepAlive,

@@ -31,6 +31,17 @@ export function readConnectServerRecord(): ConnectServerRecord | null {
  */
 export const launchConnectServerRecord = readConnectServerRecord();
 
+/**
+ * Whether signing in to a server the user names can work here. An older desktop app cannot receive
+ * the browser's answer, and a page without a secure context has no Web Crypto to ask with.
+ */
+export function supportsConnectServers(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.desktopBridge === undefined
+    ? window.isSecureContext
+    : window.desktopBridge.receiveConnectServerCallback !== undefined;
+}
+
 export async function saveConnectServerRecord(record: ConnectServerRecord | null): Promise<void> {
   const encoded = record === null ? null : encodeRecord(record);
   const saveDesktopRecord = window.desktopBridge?.setConnectServerRecord;

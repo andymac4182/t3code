@@ -4,11 +4,12 @@ import { useAuth, useClerk } from "@clerk/react";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
-import { FingerprintPatternIcon, MailIcon } from "lucide-react";
+import { FingerprintPatternIcon, MailIcon, ServerIcon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
-import { connectServerSession, supportsConnectServers } from "../../cloud/connectServerSession";
-import { hasCloudPublicConfig } from "../../cloud/publicConfig";
+import { supportsConnectServers } from "../../cloud/connectServerRecord";
+import { connectServerSession } from "../../cloud/connectServerSession";
+import { hasCloudPublicConfig, usesClerk } from "../../cloud/publicConfig";
 import { isElectron } from "../../env";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useClientSettings, useClientSettingsHydrationStatus } from "../../hooks/useSettings";
@@ -76,7 +77,7 @@ function isCancelled(error: unknown) {
 
 /**
  * The first step of desktop setup: an optional T3 Connect sign-in before agent setup. It shows
- * only while a fresh desktop install is signed out of a configured, allowed Connect. In every
+ * only while a fresh desktop install is signed out and Connect is allowed. In every
  * other case, and after Skip or a sign-in, it renders `children` (agent setup).
  */
 export function DesktopSignInStep({
@@ -107,19 +108,31 @@ export function DesktopSignInStep({
   ) {
     return children;
   }
-  return (
-    <SignedOutGate
-      onSkip={() => {
-        setSkippedNow(true);
-        setSkipped(true);
-      }}
-    >
-      {children}
-    </SignedOutGate>
+  const skip = () => {
+    setSkippedNow(true);
+    setSkipped(true);
+  };
+  return usesClerk ? (
+    <SignedOutGate onSkip={skip}>{children}</SignedOutGate>
+  ) : (
+    <OwnServerPage onSkip={skip} />
   );
 }
 
-// Clerk hooks need the provider, which exists only when Connect is configured.
+/** A build without a T3 Connect server of its own: the user names one. */
+function OwnServerPage({ onSkip }: { readonly onSkip: () => void }) {
+  return (
+    <SignInLayout busy={false} links={<PageLink onClick={onSkip} label={<T>Skip for now</T>} />}>
+      <Button variant="outline" size="lg" onClick={() => openConnectServerDialog("sign-in")}>
+        <ServerIcon aria-hidden className="mr-1" />
+        <span className="flex-1 text-start">
+          <T>Use your own server</T>
+        </span>
+      </Button>
+    </SignInLayout>
+  );
+}
+
 function SignedOutGate({
   onSkip,
   children,
@@ -261,6 +274,60 @@ function SignInPage({
   } satisfies Record<SignInMethod, unknown>;
 
   return (
+    <SignInLayout
+      busy={methods === undefined || busy}
+      links={
+        <>
+          <PageLink
+            onClick={() => {
+              attemptRef.current += 1;
+              onSkip();
+            }}
+            label={<T>Skip for now</T>}
+          />
+          {supportsConnectServers() ? (
+            <PageLink
+              onClick={() => {
+                attemptRef.current += 1;
+                setBusy(false);
+                openConnectServerDialog("sign-in");
+              }}
+              label={<T>Use your own server</T>}
+            />
+          ) : null}
+        </>
+      }
+    >
+      {(methods ?? likelyMethods()).map((method) => {
+        const { label, icon: Icon } = buttons[method];
+        return (
+          <Button
+            key={method}
+            variant="outline"
+            size="lg"
+            disabled={methods === undefined || busy}
+            onClick={() => signInWith(method)}
+          >
+            <Icon aria-hidden className="mr-1" />
+            <span className="flex-1 text-start">{label}</span>
+          </Button>
+        );
+      })}
+    </SignInLayout>
+  );
+}
+
+function SignInLayout({
+  busy,
+  links,
+  children,
+}: {
+  readonly busy: boolean;
+  readonly links: ReactNode;
+  readonly children: ReactNode;
+}) {
+  const gt = useGT();
+  return (
     <SidebarInset
       {...workspaceAreaProps("home", 1, gt`Welcome`)}
       role="main"
@@ -280,55 +347,27 @@ function SignInPage({
             </p>
             <div
               className="mt-6 grid gap-2 [@media(max-height:30rem)]:mt-3 [@media(max-height:30rem)]:gap-1.5"
-              aria-busy={methods === undefined || busy}
+              aria-busy={busy}
             >
-              {(methods ?? likelyMethods()).map((method) => {
-                const { label, icon: Icon } = buttons[method];
-                return (
-                  <Button
-                    key={method}
-                    variant="outline"
-                    size="lg"
-                    disabled={methods === undefined || busy}
-                    onClick={() => signInWith(method)}
-                  >
-                    <Icon aria-hidden className="mr-1" />
-                    <span className="flex-1 text-start">{label}</span>
-                  </Button>
-                );
-              })}
+              {children}
             </div>
             <div className="mt-2 flex flex-wrap justify-center text-sm [@media(max-height:30rem)]:mt-0.5">
-              <InlineButton
-                tone="muted"
-                onClick={() => {
-                  attemptRef.current += 1;
-                  onSkip();
-                }}
-              >
-                {/* Always underlined; the span also gives Skip its 44px target. */}
-                <span className="flex min-h-11 items-center px-3 underline decoration-current/50 underline-offset-2 [@media(max-height:30rem)]:min-h-9">
-                  {gt`Skip for now`}
-                </span>
-              </InlineButton>
-              {supportsConnectServers ? (
-                <InlineButton
-                  tone="muted"
-                  onClick={() => {
-                    attemptRef.current += 1;
-                    setBusy(false);
-                    openConnectServerDialog("sign-in");
-                  }}
-                >
-                  <span className="flex min-h-11 items-center px-3 underline decoration-current/50 underline-offset-2 [@media(max-height:30rem)]:min-h-9">
-                    {gt`Use your own server`}
-                  </span>
-                </InlineButton>
-              ) : null}
+              {links}
             </div>
           </div>
         </div>
       </div>
     </SidebarInset>
+  );
+}
+
+function PageLink({ label, onClick }: { readonly label: ReactNode; readonly onClick: () => void }) {
+  return (
+    <InlineButton tone="muted" onClick={onClick}>
+      {/* Always underlined; the span also gives the link its 44px target. */}
+      <span className="flex min-h-11 items-center px-3 underline decoration-current/50 underline-offset-2 [@media(max-height:30rem)]:min-h-9">
+        {label}
+      </span>
+    </InlineButton>
   );
 }

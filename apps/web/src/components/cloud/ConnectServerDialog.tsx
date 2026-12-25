@@ -25,6 +25,7 @@ import {
 } from "../../cloud/connectServerSession";
 import { isElectron } from "../../env";
 import { T3ConnectUserProfilePage } from "../clerk/T3ConnectUserProfilePage";
+import { useClerkAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -37,7 +38,11 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
-import { closeConnectServerDialog, type ConnectServerDialogView } from "./connectServerDialogStore";
+import {
+  closeConnectServerDialog,
+  type ConnectServerDialogView,
+  openConnectServerDialog,
+} from "./connectServerDialogStore";
 
 /** Sign-in to a T3 Connect server the user names, and their account there once signed in. */
 export function ConnectServerDialog({ view }: { readonly view: ConnectServerDialogView }) {
@@ -51,13 +56,46 @@ export function ConnectServerDialog({ view }: { readonly view: ConnectServerDial
       }}
     >
       <DialogPopup className={view === "account" ? "max-w-2xl" : "max-w-md"}>
-        {view === "account" && connectServerSession ? (
+        {view === "choose" ? (
+          <ChooseView />
+        ) : view === "account" && connectServerSession ? (
           <AccountView session={connectServerSession} onClose={() => setOpen(false)} />
         ) : (
           <SignInView onClose={() => setOpen(false)} />
         )}
       </DialogPopup>
     </Dialog>
+  );
+}
+
+/** Only for a page with Clerk: everywhere else the user's own server is the one way to sign in. */
+function ChooseView() {
+  const { openAuthPrompt } = useClerkAuthPrompt();
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>
+          <T>Sign in to T3 Connect</T>
+        </DialogTitle>
+        <DialogDescription>
+          <T>Use your T3 account, or a server that you or your organization runs.</T>
+        </DialogDescription>
+      </DialogHeader>
+      <DialogFooter>
+        <Button variant="outline" onClick={() => openConnectServerDialog("sign-in")}>
+          <T>Use your own server</T>
+        </Button>
+        {/* Clerk's sign-in is its own modal, so this dialog closes first. */}
+        <Button
+          onClick={() => {
+            closeConnectServerDialog();
+            openAuthPrompt();
+          }}
+        >
+          <T>Continue with T3</T>
+        </Button>
+      </DialogFooter>
+    </>
   );
 }
 

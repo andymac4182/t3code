@@ -1,12 +1,14 @@
 import { useClerk } from "@clerk/react";
 
-import { connectServerSession } from "../../cloud/connectServerSession";
+import { supportsConnectServers } from "../../cloud/connectServerRecord";
+import { usesClerk } from "../../cloud/publicConfig";
 import { isElectron } from "../../env";
 import { openConnectServerDialog } from "../cloud/connectServerDialogStore";
 import { resolveClerkSignInProps } from "./authRedirect";
 import { retryClerkLoad } from "./clerkLoadFailure";
 
-function useClerkAuthPrompt() {
+/** Sign-in at the server the build came with. */
+export function useClerkAuthPrompt() {
   const clerk = useClerk();
   const openAuthPrompt = () => {
     if (clerk.status === "error") {
@@ -19,8 +21,11 @@ function useClerkAuthPrompt() {
 }
 
 const connectServerAuthPrompt = { openAuthPrompt: () => openConnectServerDialog("sign-in") };
+const chooseServerAuthPrompt = { openAuthPrompt: () => openConnectServerDialog("choose") };
 
-// Settled at launch: Clerk's hook throws while the user's own server is in use.
-export const useT3ConnectAuthPrompt = connectServerSession
+/** What every T3 Connect sign-in button opens. The user picks where, if there is a choice. */
+export const useT3ConnectAuthPrompt = !usesClerk
   ? () => connectServerAuthPrompt
-  : useClerkAuthPrompt;
+  : supportsConnectServers()
+    ? () => chooseServerAuthPrompt
+    : useClerkAuthPrompt;
