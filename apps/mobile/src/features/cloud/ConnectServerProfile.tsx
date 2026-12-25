@@ -42,7 +42,7 @@ export function ConnectServerProfile(props: {
       />
       <T3ConnectProfilePage />
       <View
-        className="items-center border-t border-border-subtle bg-clerk-page pt-2"
+        className="flex-row justify-center border-t border-border-subtle bg-clerk-page pt-2"
         style={{ paddingBottom: Math.max(insets.bottom, 8) }}
       >
         <Button tone="text" size="compact" label={gt`Sign out`} onPress={signOut} />

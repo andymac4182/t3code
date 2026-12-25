@@ -12,10 +12,15 @@ import * as Schema from "effect/Schema";
 import { reloadAppAsync } from "expo";
 import * as WebBrowser from "expo-web-browser";
 import { msg } from "gt-react-native";
+import { Platform } from "react-native";
 
 import { markedTextEnglish, type MarkedText } from "@t3tools/client-runtime/errors";
 import { runtime } from "../../lib/runtime";
 import { launchConnectServerRecord, saveConnectServerRecord } from "./connectServerRecord";
+
+// iOS answers while its sign-in browser is still sliding away, and says nothing when it is gone.
+// A reload in that time cannot dismiss Welcome, which then stays frozen over the new app.
+const BROWSER_DISMISSAL = "1 second";
 
 /** The user's own server and its account, or null while the app uses the server it was built with. */
 export const connectServerSession =
@@ -65,6 +70,7 @@ const signIn = Effect.fn("mobile.connectServer.signIn")(function* (server: Conne
     return true;
   }
   yield* Effect.promise(() => saveConnectServerRecord({ server, account, replacedServer: true }));
+  if (Platform.OS === "ios") yield* Effect.sleep(BROWSER_DISMISSAL);
   yield* Effect.promise(() => reloadAppAsync("T3 Connect server changed"));
   return true;
 });

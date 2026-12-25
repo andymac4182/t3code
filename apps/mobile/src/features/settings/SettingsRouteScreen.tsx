@@ -134,6 +134,8 @@ function ConfiguredSettingsRouteScreen() {
             ? connectServerHost(connectServerSession.server)
             : gt`T3 Account`,
           value: accountLabel,
+          // A server's name is as long as its owner made it, so it gets the row's full width.
+          ...(connectServerSession ? { valuePosition: "below" as const } : {}),
           disabled: !isLoaded,
           onPress: openAccount,
         },
