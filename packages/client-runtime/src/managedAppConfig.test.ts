@@ -16,6 +16,7 @@ describe("readManagedAppConfig", () => {
     ["no configuration", null],
     ["settings left empty", { organization: "", connectServerUrl: " ", allowPairing: null }],
     ["only values device management adds itself", { IntuneMAMUPN: "user@example.com" }],
+    ["the Android schema's defaults", { organization: "", supportUrl: "", allowPairing: true }],
   ])("leaves the app unmanaged with %s", (_, raw) => {
     const state = readManagedAppConfig(raw);
     expect(state).toEqual({ status: "none" });
@@ -51,6 +52,7 @@ describe("readManagedAppConfig", () => {
     ["connectServerUrl", { ...VALID, connectServerUrl: "http://t3.example.com" }],
     ["connectServerUrl", { ...VALID, connectServerUrl: 5 }],
     ["allowPairing", { ...VALID, allowPairing: "sometimes" }],
+    ["organization", { allowPairing: false }],
     ["supportUrl", { ...VALID, supportUrl: "it.example.com" }],
     ["enrollmentToken", { organization: "Example Corp", enrollmentToken: "t3md_token" }],
   ])("blocks every connection and names %s when it cannot be applied", (setting, raw) => {

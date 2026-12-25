@@ -67,7 +67,10 @@ export function readManagedAppConfig(
 ): ManagedAppConfigState {
   const set = Object.entries(raw ?? {}).filter(([, value]) => !isUnset(value));
   // Device management adds values of its own, so unknown names alone do not manage the app.
-  if (!set.some(([name]) => isKey(name))) return { status: "none" };
+  // Nor do the Android schema's defaults, which some consoles send: they restrict nothing.
+  const manages = ([name, value]: [string, unknown]) =>
+    isKey(name) && !(name === "allowPairing" && readBoolean(value) === true);
+  if (!set.some(manages)) return { status: "none" };
   const values = new Map(set);
 
   const problems: Array<MarkedText[number]> = [];
