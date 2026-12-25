@@ -201,7 +201,7 @@ not involved.
 
 Only the holder of an app's Apple and Firebase credentials can push to it, so another T3 Connect
 server cannot alert T3's app by itself. The relay delivers for it without learning what the alert
-says. The relay and the machine have their parts; no phone opens one yet.
+says. The iPhone app opens them. The Android app and `apps/mobile-nitro` do not yet.
 
 ```text
 machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed --> Apple/Google --> phone
@@ -211,6 +211,13 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
   over the connection they already have. The machine encrypts with it
   ([`sealedPush.ts`](../../packages/shared/src/sealedPush.ts), Web Push's RFC 8291). Every alert is
   padded to one size. A server in between still sees when one is sent and to which address.
+- **The iPhone app opens it in a notification service extension.** The private key is in the keychain
+  group that [`modules/t3-sealed-alerts`](../../apps/mobile/modules/t3-sealed-alerts) shares with it.
+  [`withSealedAlertsExtension.cjs`](../../apps/mobile/plugins/withSealedAlertsExtension.cjs) adds the
+  target, and [`sealedAlertsSetup.ts`](../../apps/mobile/src/features/agent-awareness/sealedAlertsSetup.ts)
+  gets the address and tells each machine.
+- **The user's server names the relay** as `t3_connect.sealed_push_gateway` in its discovery document.
+  The phone uses it only when it is the relay the app was built with, since no other can push to it.
 - **An address stands in for the push token.** The phone gets one from the relay for each server it
   signs in to, and can cancel it. Holding it allows sealed alerts to that phone and nothing else.
   The relay keeps only its hash, with the push token and no account.

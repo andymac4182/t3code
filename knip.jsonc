@@ -138,6 +138,8 @@
         "fingerprint.config.js",
         "plugins/*.cjs",
         "scripts/generate-device-stream.mts",
+        // Run by run-ios.sh beside it, against the Swift code.
+        "modules/t3-sealed-alerts/tests/interop.mts",
         "src/features/devices/device-stream.browser.ts!",
         "src/features/browser/preview-stream.browser.ts!",
       ],

@@ -45,6 +45,7 @@ import {
   getAgentLiveActivities,
   startAgentLiveActivity,
 } from "./agentLiveActivity";
+import { checkSealedAlerts, startSealedAlerts, stopSealedAlerts } from "./sealedAlerts";
 import { connectServerSendsPushes, resolveCloudPublicConfig } from "../cloud/publicConfig";
 import { supportsAgentAwarenessPush } from "./capabilities";
 import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
@@ -235,6 +236,7 @@ export function setAgentAwarenessRelayTokenProvider(
     endLocalLiveActivities("live activity cleanup after cloud sign-out failed");
     publishWidget({ kind: "signed-out" });
     setRegistrationStatus("unknown");
+    stopSealedAlerts();
     void clearAgentAwarenessRegistrationRecord().catch((error: unknown) => {
       logRegistrationError("clear registration record on sign-out failed", error);
     });
@@ -761,34 +763,42 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
           preferences.liveActivitiesEnabled !== false,
         );
       }
-      yield* registerDeviceWithRelay(
-        makeRelayDeviceRegistrationRequest({
-          deviceId,
-          label:
-            Constants.deviceName?.trim() ||
-            // oxlint-disable-next-line t3code/no-untranslated-copy -- device label stored on the relay and shown to every client
-            (Platform.OS === "android" ? "Android device" : "iOS device"),
-          ...(Platform.OS === "android"
-            ? {
-                platform: "android" as const,
-                androidApiLevel: Number(Platform.Version),
-                notificationPermissionGranted: pushTokenRegistration.notificationPermissionGranted,
-              }
-            : { platform: "ios" as const, iosMajorVersion: iosMajorVersion() }),
-          appVersion: Constants.expoConfig?.version,
-          ...(bundleId ? { bundleId } : {}),
-          ...(Platform.OS === "ios"
-            ? { apsEnvironment: resolveApsEnvironment(Constants.expoConfig?.extra?.appVariant) }
-            : {}),
-          ...(pushTokenRegistration.pushToken
-            ? { pushToken: pushTokenRegistration.pushToken }
-            : {}),
-          notificationsEnabled: pushTokenRegistration.notificationsEnabled,
-          preferences,
-        }),
-        expectedGeneration,
-        input.force,
-      );
+      const registration = makeRelayDeviceRegistrationRequest({
+        deviceId,
+        label:
+          Constants.deviceName?.trim() ||
+          // oxlint-disable-next-line t3code/no-untranslated-copy -- device label stored on the relay and shown to every client
+          (Platform.OS === "android" ? "Android device" : "iOS device"),
+        ...(Platform.OS === "android"
+          ? {
+              platform: "android" as const,
+              androidApiLevel: Number(Platform.Version),
+              notificationPermissionGranted: pushTokenRegistration.notificationPermissionGranted,
+            }
+          : { platform: "ios" as const, iosMajorVersion: iosMajorVersion() }),
+        appVersion: Constants.expoConfig?.version,
+        ...(bundleId ? { bundleId } : {}),
+        ...(Platform.OS === "ios"
+          ? { apsEnvironment: resolveApsEnvironment(Constants.expoConfig?.extra?.appVariant) }
+          : {}),
+        ...(pushTokenRegistration.pushToken ? { pushToken: pushTokenRegistration.pushToken } : {}),
+        notificationsEnabled: pushTokenRegistration.notificationsEnabled,
+        preferences,
+      });
+      if (relayTokenProvider && registration.pushToken) {
+        startSealedAlerts({
+          phone: {
+            platform: registration.platform,
+            pushToken: registration.pushToken,
+            ...(bundleId ? { bundleId } : {}),
+            ...(registration.apsEnvironment ? { apsEnvironment: registration.apsEnvironment } : {}),
+          },
+          preferences: registration.preferences,
+        });
+      } else if (relayTokenProvider) {
+        checkSealedAlerts();
+      }
+      yield* registerDeviceWithRelay(registration, expectedGeneration, input.force);
     }),
   );
 });

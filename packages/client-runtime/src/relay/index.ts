@@ -4,6 +4,7 @@ export * from "./cloudAccountService.ts";
 export * from "./connectServer.ts";
 export * from "./connectServerSession.ts";
 export * from "./errorPresentation.ts";
+export * from "./sealedPush.ts";
 export * as ManagedRelay from "./managedRelay.ts";
 export * from "./managedRelayState.ts";
 export * from "./hostRequestNotice.ts";

@@ -1524,6 +1524,8 @@
   "63b1d0d5fac389c6": "Live Activities indisponibles",
   "afe11ecd36dac56f": "Impossible d’activer les mises à jour de l’activité des agents.",
   "d54834c9ff78cc32": "Impossible de désactiver les mises à jour de l’activité des agents.",
+  "5b13131d13993647": ["Les notifications de vos machines sont chiffrées, et seul cet appareil peut les lire. ", ["host"], " n’envoie pas de mises à jour d’activité."],
+  "e5276cce24cbb705": ["Impossible de configurer les notifications via ", ["host"], ". Vérifiez votre connexion. L’app réessaie à chaque ouverture."],
   "f1ad7f72bb9d6345": [["host"], " n’envoie ni notifications ni mises à jour d’activité, ces réglages n’ont donc pas encore d’effet."],
   "8550992440d452e9": "Live Updates des agents",
   "6d63f6013a39f986": "Activité en cours des agents",

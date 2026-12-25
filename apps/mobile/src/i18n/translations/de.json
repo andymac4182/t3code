@@ -1552,6 +1552,8 @@
   "63b1d0d5fac389c6": "Live-Aktivitäten nicht verfügbar",
   "afe11ecd36dac56f": "Updates zur Agentenaktivität konnten nicht aktiviert werden.",
   "d54834c9ff78cc32": "Updates zur Agentenaktivität konnten nicht deaktiviert werden.",
+  "5b13131d13993647": ["Benachrichtigungen von deinen Rechnern sind verschlüsselt, und nur dieses Gerät kann sie lesen. ", ["host"], " sendet keine Aktivitäts-Updates."],
+  "e5276cce24cbb705": ["Benachrichtigungen über ", ["host"], " konnten nicht eingerichtet werden. Prüfe deine Verbindung. Die App versucht es bei jedem Öffnen erneut."],
   "f1ad7f72bb9d6345": [["host"], " sendet weder Benachrichtigungen noch Aktivitäts-Updates, daher haben diese Einstellungen noch keine Wirkung."],
   "8550992440d452e9": "Live-Updates der Agenten",
   "6d63f6013a39f986": "Laufende Agentenaktivität",

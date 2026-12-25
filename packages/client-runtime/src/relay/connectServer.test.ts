@@ -75,6 +75,27 @@ describe("discoverConnectServer", () => {
   );
 
   it.effect.each([
+    ["https://push.example.test/", "https://push.example.test"],
+    ["http://push.example.test", undefined],
+  ])("reads the gateway %s for sealed alerts", ([gateway, expected]) =>
+    Effect.gen(function* () {
+      expect(yield* discoverConnectServer(URL_UNDER_TEST)).toEqual({
+        ...SERVER,
+        ...(expected ? { sealedPushGateway: expected } : {}),
+      });
+    }).pipe(
+      Effect.provide(
+        layerServer(() =>
+          Response.json({
+            ...DOCUMENT,
+            t3_connect: { ...DOCUMENT.t3_connect, sealed_push_gateway: gateway },
+          }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
     ["another issuer", { ...DOCUMENT, issuer: "https://other.example.test" }],
     [
       "a token endpoint elsewhere",

@@ -1524,6 +1524,8 @@
   "63b1d0d5fac389c6": "Live Activities unavailable",
   "afe11ecd36dac56f": "Could not enable agent activity updates.",
   "d54834c9ff78cc32": "Could not turn off agent activity updates.",
+  "5b13131d13993647": ["Notifications from your machines are encrypted, and only this device can read them. ", ["host"], " does not send activity updates."],
+  "e5276cce24cbb705": ["Could not set up notifications through ", ["host"], ". Check your connection. The app tries again each time you open it."],
   "f1ad7f72bb9d6345": [["host"], " does not send notifications or activity updates, so these settings have no effect yet."],
   "8550992440d452e9": "Agent Live Updates",
   "6d63f6013a39f986": "Ongoing Agent Activity",

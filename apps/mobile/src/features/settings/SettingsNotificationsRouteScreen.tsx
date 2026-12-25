@@ -47,6 +47,7 @@ import {
   subscribeAgentAwarenessRegistrationStatus,
   updateAgentAwarenessRegistrationPreferences,
 } from "../agent-awareness/remoteRegistration";
+import { canReceiveSealedAlerts, sealedAlertsStatusAtom } from "../agent-awareness/sealedAlerts";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { useCloudAccount } from "../cloud/cloudAccount";
 import { connectServerSession } from "../cloud/connectServerSession";
@@ -244,6 +245,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
   const liveActivityWriteInFlight = useRef(false);
   const deviceRegistered = useDeviceRegistered();
   const notificationsReady = useNotificationsReady();
+  const sealedAlertsStatus = useAtomValue(sealedAlertsStatusAtom);
   const liveActivitiesPreferenceEnabled = AsyncResult.isSuccess(preferencesResult)
     ? preferencesResult.value.liveActivitiesEnabled !== false
     : true;
@@ -581,7 +583,18 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         {connectServerSession && !connectServerSession.server.pushNotifications ? (
           <Notice
             icon="bell.badge"
-            message={gt`${{ host: connectServerHost(connectServerSession.server) }} does not send notifications or activity updates, so these settings have no effect yet.`}
+            message={
+              sealedAlertsStatus === "ready" ||
+              sealedAlertsStatus === "setting-up" ||
+              sealedAlertsStatus === "available" ||
+              // Not asked yet, so go by what the server said at sign-in.
+              (sealedAlertsStatus === "off" &&
+                canReceiveSealedAlerts(connectServerSession.server.sealedPushGateway))
+                ? gt`Notifications from your machines are encrypted, and only this device can read them. ${{ host: connectServerHost(connectServerSession.server) }} does not send activity updates.`
+                : sealedAlertsStatus === "failed"
+                  ? gt`Could not set up notifications through ${{ host: connectServerHost(connectServerSession.server) }}. Check your connection. The app tries again each time you open it.`
+                  : gt`${{ host: connectServerHost(connectServerSession.server) }} does not send notifications or activity updates, so these settings have no effect yet.`
+            }
           />
         ) : null}
         <SettingsSection title={gt`Agent activity`}>
