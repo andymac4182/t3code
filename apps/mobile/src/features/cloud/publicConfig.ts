@@ -3,6 +3,7 @@ import { relayClerkTokenOptions } from "@t3tools/shared/relayAuth";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
+import { managedConnectServerUrl } from "../../lib/managedAppConfig";
 import { launchConnectServerRecord } from "./connectServerRecord";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
@@ -77,16 +78,19 @@ function resolveBuildConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   } satisfies CloudPublicConfig;
 }
 
-/** The build's own config, or the server the user chose instead of it, which has no Clerk. */
+/** The build's own config, or the server chosen instead of it, which has no Clerk. */
 export function resolveCloudPublicConfig(): CloudPublicConfig {
   const buildConfig = resolveBuildConfig();
-  if (launchConnectServerRecord === null) {
+  if (launchConnectServerRecord === null && managedConnectServerUrl === undefined) {
     return buildHasConnectServer() ? buildConfig : { ...buildConfig, clerk: NO_CLERK };
   }
   return {
     clerk: NO_CLERK,
     relay: {
-      url: launchConnectServerRecord === "unreadable" ? null : launchConnectServerRecord.server.url,
+      url:
+        launchConnectServerRecord === "unreadable"
+          ? null
+          : (launchConnectServerRecord?.server.url ?? managedConnectServerUrl ?? null),
     },
     observability: { tracesUrl: null, tracesDataset: null, tracesToken: null },
   };
@@ -97,8 +101,9 @@ export function buildRelayUrl(): string | null {
   return resolveBuildConfig().relay.url;
 }
 
-/** Whether the build came with a server, so there is one to go back to. */
+/** Whether the build came with a server the user may use, so there is one to go back to. */
 export function buildHasConnectServer(): boolean {
+  if (managedConnectServerUrl !== undefined) return false;
   const config = resolveBuildConfig();
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
 }
@@ -114,8 +119,9 @@ export function hasCloudPublicConfig(): boolean {
 /** Whether the server in use can reach this device while the app is closed. T3's own always can. */
 export function connectServerSendsPushes(): boolean {
   return (
-    launchConnectServerRecord === null ||
-    (launchConnectServerRecord !== "unreadable" &&
+    (launchConnectServerRecord === null && managedConnectServerUrl === undefined) ||
+    (launchConnectServerRecord !== null &&
+      launchConnectServerRecord !== "unreadable" &&
       launchConnectServerRecord.server.pushNotifications)
   );
 }

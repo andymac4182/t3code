@@ -200,6 +200,10 @@ vi.mock("../cloud/connectServerRecord", () => ({
   },
 }));
 
+vi.mock("../../lib/managedAppConfig", () => ({
+  managedConnectServerUrl: undefined,
+  readDeviceEnrollmentToken: () => null,
+}));
 vi.mock("../../lib/runtime", () => ({
   runtime: {
     runPromiseExit: (operation: unknown) =>

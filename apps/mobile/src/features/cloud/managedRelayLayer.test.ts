@@ -29,6 +29,7 @@ vi.mock("expo", async () => {
   return { requireNativeModule: () => dpopKeys };
 });
 
+vi.mock("../../lib/managedAppConfig", () => ({ readDeviceEnrollmentToken: () => null }));
 vi.mock("expo-secure-store", () => ({
   getItemAsync: (key: string) => {
     if (failNextRead) {

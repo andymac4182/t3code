@@ -1,8 +1,10 @@
+import { usableConnectServerRecord } from "@t3tools/client-runtime/managed-app-config";
 import { ConnectServerRecord } from "@t3tools/client-runtime/relay";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SecureStore from "expo-secure-store";
 
+import { managedConnectServerUrl } from "../../lib/managedAppConfig";
 import { isProtectedDataAvailableSync } from "../../lib/protectedData";
 
 const CONNECT_SERVER_KEY = "t3code.cloud.connect-server";
@@ -19,7 +21,10 @@ const encodeRecord = Schema.encodeSync(ConnectServerRecordJson);
 function readLaunchRecord(): ConnectServerRecord | "unreadable" | null {
   try {
     const encoded = SecureStore.getItem(CONNECT_SERVER_KEY, CONNECT_SERVER_OPTIONS);
-    return encoded === null ? null : Option.getOrNull(decodeRecord(encoded));
+    const record = encoded === null ? null : Option.getOrNull(decodeRecord(encoded));
+    // The organization's server replaces the one the user chose, which stays saved until they
+    // sign in to it.
+    return usableConnectServerRecord(record, managedConnectServerUrl);
   } catch (error) {
     // Before the first unlock the choice is unknown, and assuming T3's server would sign out of
     // the user's own.

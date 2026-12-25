@@ -19,6 +19,7 @@ import * as Network from "expo-network";
 import { AppState } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
+import { launchPairingDenial } from "../lib/managedAppConfig";
 import * as Runtime from "../lib/runtime";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
@@ -112,6 +113,7 @@ const layerCapabilities = Layer.effectContext(
           bearerToken: Effect.succeedNone,
         }),
       ),
+      Context.add(ClientCapabilities.DirectPairingDenial, launchPairingDenial),
       Context.add(ClientCapabilities.AnalyticsDevice, {
         id: storage.loadOrCreateAnalyticsDeviceId.pipe(Effect.option),
       }),

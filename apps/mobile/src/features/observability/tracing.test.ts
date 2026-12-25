@@ -10,6 +10,7 @@ import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import { setConnectionTracesEnabled } from "./diagnosticsSetting";
 import * as Tracing from "./tracing";
 
+vi.mock("../../lib/managedAppConfig", () => ({ managedConnectServerUrl: undefined }));
 vi.mock("../cloud/connectServerRecord", () => ({ launchConnectServerRecord: null }));
 
 vi.mock("expo-constants", () => ({

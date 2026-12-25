@@ -15,6 +15,11 @@ import { preloadWelcomeArt, WelcomeIntro } from "../../components/ui/WelcomeIntr
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { releaseLaunchSplashForWelcome } from "../../lib/launch-splash";
 import { resetRootStack } from "../../lib/root-stack-reset";
+import {
+  launchManagedAppConfig,
+  launchPairingDenial,
+  managedConnectServerUrl,
+} from "../../lib/managedAppConfig";
 import { rootNavigationRef, whenRootNavigationReady } from "../../lib/rootNavigation";
 import { environmentCatalog } from "../../connection/catalog";
 import { useCloudAccount } from "../cloud/cloudAccount";
@@ -152,15 +157,22 @@ export function WelcomeRouteScreen() {
             />
           </Pressable>
           <View className="mt-1.5 w-full">
-            {connectServerSession === null ? (
+            {connectServerSession === null && managedConnectServerUrl === undefined ? (
               <WelcomeLink label={ownServer} colors={colors} onPress={openOwnServerSignIn} />
             ) : null}
-            <WelcomeLink
-              label={pair}
-              hint={gt`Pair with a QR code or address`}
-              colors={colors}
-              onPress={() => navigation.navigate("ConnectionsNew", { mode: "direct" })}
-            />
+            {launchPairingDenial === null ? (
+              <WelcomeLink
+                label={pair}
+                hint={gt`Pair with a QR code or address`}
+                colors={colors}
+                onPress={() => navigation.navigate("ConnectionsNew", { mode: "direct" })}
+              />
+            ) : null}
+            {launchManagedAppConfig.status === "active" ? (
+              <Text className="px-4 py-2 text-center" style={{ fontSize: 13, color: colors.muted }}>
+                {gt`Managed by ${{ organization: launchManagedAppConfig.config.organization }}.`}
+              </Text>
+            ) : null}
           </View>
         </WelcomeIntro>
       </ScreenScrollView>

@@ -1,4 +1,5 @@
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage, resolveMarkedText } from "@t3tools/client-runtime/errors";
+import { managedConfigProblem } from "@t3tools/client-runtime/managed-app-config";
 import {
   type ConnectServer,
   connectServerHost,
@@ -22,6 +23,7 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { SheetHeader } from "../../components/ui/SheetHeader";
+import { launchManagedAppConfig, managedConnectServerUrl } from "../../lib/managedAppConfig";
 import { canReceiveSealedAlerts } from "../agent-awareness/sealedAlerts";
 import {
   connectServerSession,
@@ -60,12 +62,19 @@ export function ConnectServerSignIn(props: {
   };
 
   const find = async () => {
-    const url = parseConnectServerAddress(address);
+    const url = managedConnectServerUrl ?? parseConnectServerAddress(address);
     if (url === null) {
       setProblem(gt`Enter only the server's address, such as ${{ example: "t3.example.com" }}.`);
       return;
     }
-    setServer(await run(() => settleAsyncResult(() => findConnectServer(url))));
+    const found = await run(() => settleAsyncResult(() => findConnectServer(url)));
+    setServer(found);
+    return found;
+  };
+
+  const signInToManaged = async () => {
+    const found = await find();
+    if (found) await run(() => settleAsyncResult(() => signInToConnectServer(found)));
   };
 
   const leave = () => {
@@ -91,7 +100,33 @@ export function ConnectServerSignIn(props: {
           paddingBottom: Math.max(insets.bottom, 18) + 18,
         }}
       >
-        {server === null ? (
+        {launchManagedAppConfig.status === "invalid" ? (
+          <Text textRole="footnote" className="px-4 text-danger-foreground">
+            {resolveMarkedText(managedConfigProblem(launchManagedAppConfig), m)}
+          </Text>
+        ) : server === null &&
+          managedConnectServerUrl &&
+          launchManagedAppConfig.status === "active" ? (
+          <>
+            <ListSection
+              problem={problem}
+              footer={gt`You sign in on this server's own page in your browser. This app never sees your password.`}
+            >
+              <ListRowLayout
+                icon="server.rack"
+                label={connectServerHost({ url: managedConnectServerUrl })}
+                description={gt`Managed by ${{ organization: launchManagedAppConfig.config.organization }}.`}
+              />
+            </ListSection>
+            <Button
+              fullWidth
+              tone="primary"
+              label={gt`Sign in`}
+              loading={busy}
+              onPress={() => void signInToManaged()}
+            />
+          </>
+        ) : server === null ? (
           <>
             <ListSection
               problem={problem}
@@ -145,13 +180,15 @@ export function ConnectServerSignIn(props: {
               loading={busy}
               onPress={() => void run(() => settleAsyncResult(() => signInToConnectServer(server)))}
             />
-            <Button
-              fullWidth
-              tone="text"
-              label={gt`Use another address`}
-              disabled={busy}
-              onPress={() => setServer(null)}
-            />
+            {managedConnectServerUrl === undefined ? (
+              <Button
+                fullWidth
+                tone="text"
+                label={gt`Use another address`}
+                disabled={busy}
+                onPress={() => setServer(null)}
+              />
+            ) : null}
           </>
         )}
         {buildHasConnectServer() ? (

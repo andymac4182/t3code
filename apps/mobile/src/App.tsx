@@ -105,6 +105,7 @@ import {
   markLaunchSplashHidden,
   useLaunchSplashWelcomeHeld,
 } from "./lib/launch-splash";
+import { installManagedAppConfigChanges } from "./lib/managedAppConfig";
 import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
 import { installUiRuntimeMemoryWarningGc } from "./lib/useUiRuntimeMemoryWarningGc";
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
@@ -295,6 +296,7 @@ const appServiceDisposers = [
   startIncomingShareInbox(),
   installAgentNotificationNavigation(linkToAppPath),
   installAppShortcuts(linkToAppPath),
+  installManagedAppConfigChanges(),
   installAppUpdateChecks(),
   installStoreUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),

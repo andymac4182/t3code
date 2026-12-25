@@ -34,6 +34,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { StatusPill } from "../../components/StatusPill";
 import { environmentCatalog } from "../../connection/catalog";
 import { pairRouteDirectly } from "../../connection/onboarding";
+import { launchPairingDenial } from "../../lib/managedAppConfig";
 import { cn } from "../../lib/cn";
 import { environmentPresentations } from "../../state/presentation";
 import { environmentSession } from "../../state/session";
@@ -98,6 +99,7 @@ export function EnvironmentRoutesSection({
     connected && Option.isSome(prepared) ? connectionRouteId(prepared.value.target) : null;
   // A code is minted over the live session, on a host that can bind it to this device.
   const canMintDirectPairing =
+    launchPairingDenial === null &&
     signsInThroughConnect(
       routes.find((route) => connectionRouteId(route.target) === activeRouteId),
     ) &&
@@ -220,7 +222,9 @@ export function EnvironmentRoutesSection({
           />
         );
       })}
-      <SettingsActionRow icon="plus" label={gt`Add route`} onPress={onAddRoute} />
+      {launchPairingDenial === null ? (
+        <SettingsActionRow icon="plus" label={gt`Add route`} onPress={onAddRoute} />
+      ) : null}
     </SettingsSection>
   );
 }

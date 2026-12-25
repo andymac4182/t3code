@@ -33,6 +33,7 @@ vi.mock("expo-constants", () => ({
 
 vi.mock("expo-device", () => ({}));
 
+vi.mock("../../lib/managedAppConfig", () => ({ managedConnectServerUrl: undefined }));
 vi.mock("../cloud/connectServerRecord", () => ({ launchConnectServerRecord: null }));
 
 vi.mock("./remoteRegistration", () => ({

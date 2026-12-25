@@ -2,6 +2,7 @@ import { DpopProof, ManagedRelay } from "@t3tools/client-runtime/relay";
 import { RelayMobileClientId } from "@t3tools/contracts/relay";
 import * as Layer from "effect/Layer";
 
+import { readDeviceEnrollmentToken } from "../../lib/managedAppConfig";
 import { loadOrCreateProofKey } from "./dpop";
 import { managedRelayAccessTokenStore } from "./managedRelayTokenStore";
 
@@ -15,4 +16,5 @@ export const layer = (relayUrl: string) =>
     relayUrl,
     clientId: RelayMobileClientId,
     accessTokenStore: managedRelayAccessTokenStore,
+    deviceEnrollmentToken: () => readDeviceEnrollmentToken(relayUrl),
   }).pipe(Layer.provideMerge(layerRelayDpopSigner));
