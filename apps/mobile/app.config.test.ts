@@ -6,7 +6,12 @@ import assetLinks from "../web/public/.well-known/assetlinks.json";
 
 // Keep config parsing independent of local env files and build credentials.
 vi.mock("../../scripts/lib/public-config.ts", () => ({
-  loadRepoEnv: () => ({ APP_VARIANT: process.env.APP_VARIANT }),
+  loadRepoEnv: () =>
+    Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([name]) => name === "APP_VARIANT" || name.startsWith("T3CODE_IOS_"),
+      ),
+    ),
 }));
 
 afterEach(() => {
@@ -42,4 +47,37 @@ it.each([
     { scheme: "https", host, pathPrefix: "/threads/" },
   ]);
   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
+});
+
+it("signs a full build with another paid team", async () => {
+  vi.stubEnv("T3CODE_IOS_TEAM_ID", "ABCDE12345");
+  vi.stubEnv("T3CODE_IOS_BUNDLE_ID", "com.example.t3code");
+  const config = await loadConfig("production");
+  expect(config.ios?.appleTeamId).toBe("ABCDE12345");
+  expect(config.ios?.bundleIdentifier).toBe("com.example.t3code");
+  expect(config.android?.package).toBe("com.t3tools.t3code");
+  expect(config.plugins).toContainEqual([
+    "./plugins/withSealedAlertsExtension.cjs",
+    {
+      bundleIdentifier: "com.example.t3code.sealed-alerts",
+      group: "group.com.example.t3code",
+    },
+  ]);
+});
+
+it.each([
+  [{ T3CODE_IOS_TEAM_ID: "ABCDE12345" }, "T3CODE_IOS_BUNDLE_ID must be"],
+  [{ T3CODE_IOS_BUNDLE_ID: "com.example.t3code" }, "T3CODE_IOS_TEAM_ID must be"],
+  [
+    {
+      T3CODE_IOS_TEAM_ID: "ABCDE12345",
+      T3CODE_IOS_BUNDLE_ID: "com.example.t3code",
+      T3CODE_IOS_PERSONAL_TEAM: "1",
+      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: "com.example.t3code",
+    },
+    "not both",
+  ],
+])("refuses half a signing identity: %j", async (env, message) => {
+  for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+  await expect(loadConfig("production")).rejects.toThrow(message);
 });
