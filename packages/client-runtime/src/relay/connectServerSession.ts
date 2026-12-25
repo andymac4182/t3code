@@ -44,9 +44,10 @@ export interface ConnectServerSession extends CloudAccountSource {
    * because taking this device off the server needs one.
    */
   readonly readToken: () => Promise<string | null>;
-  readonly signIn: (account: ConnectServerAccount) => Promise<void>;
+  /** With what the server says about itself now, which may have changed since the last sign-in. */
+  readonly signIn: (server: ConnectServer, account: ConnectServerAccount) => Promise<void>;
   /** Takes over what another window saved for this server. */
-  readonly adopt: (account: ConnectServerAccount | null) => void;
+  readonly adopt: (saved: ConnectServerRecord | null) => void;
   readonly signOut: () => Promise<void>;
   /** Revokes the tokens of the account that signed out. */
   readonly finishSignOut: () => Promise<void>;
@@ -67,7 +68,7 @@ export function createConnectServerSession(options: {
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) => Promise<A>;
 }): ConnectServerSession {
   const { clientId } = options;
-  const { server } = options.record;
+  let { server } = options.record;
   let account = options.record.account;
   let replacedServer = options.record.replacedServer ?? false;
   let signedOutAccount: ConnectServerAccount | null = null;
@@ -86,7 +87,7 @@ export function createConnectServerSession(options: {
     return run;
   };
 
-  const adopt = (next: ConnectServerAccount | null) => {
+  const show = (next: ConnectServerAccount | null) => {
     account = next;
     for (const listener of accountListeners) listener({ client: { id: server.url }, user: user() });
     for (const listener of changeListeners) listener();
@@ -95,8 +96,13 @@ export function createConnectServerSession(options: {
   const setAccount = (next: ConnectServerAccount | null) => {
     account = next;
     const saved = save();
-    adopt(next);
+    show(next);
     return saved;
+  };
+
+  const adopt = (saved: ConnectServerRecord | null) => {
+    if (saved !== null) server = saved.server;
+    show(saved?.account ?? null);
   };
 
   const refresh = async (current: ConnectServerAccount): Promise<string | null> => {
@@ -129,17 +135,20 @@ export function createConnectServerSession(options: {
     if (options.exclusively === undefined || current === signedOutAccount) return refresh(current);
     return options.exclusively(async (record) => {
       // Another window may have moved to another server, whose tokens must not reach this one.
-      const saved = record?.server.url === server.url ? record.account : null;
+      const sameServer = record?.server.url === server.url ? record : null;
+      const saved = sameServer?.account ?? null;
       if (account !== current) return account?.grant.accessToken ?? null;
       if (saved?.grant.refreshToken === current.grant.refreshToken) return await refresh(current);
-      adopt(saved);
+      adopt(sameServer);
       if (saved === null) return null;
       return isFresh(saved) ? saved.grant.accessToken : await refresh(saved);
     });
   };
 
   return {
-    server,
+    get server() {
+      return server;
+    },
     getAccount: () => account,
     subscribe: (onChange) => {
       changeListeners.add(onChange);
@@ -166,7 +175,10 @@ export function createConnectServerSession(options: {
       });
       return await refreshing;
     },
-    signIn: setAccount,
+    signIn: (current, next) => {
+      server = current;
+      return setAccount(next);
+    },
     adopt,
     signOut: async () => {
       signedOutAccount = account;

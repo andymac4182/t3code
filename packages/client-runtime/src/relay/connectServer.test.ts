@@ -252,6 +252,21 @@ describe("createConnectServerSession", () => {
       }),
   );
 
+  it.effect("keeps what the server says about itself when the user signs in again", () =>
+    Effect.gen(function* () {
+      const { session, saved } = yield* open({}, () => new Response(null, { status: 500 }));
+      const now = { ...SERVER, name: "Home 2", sealedPushGateway: "https://push.example.test" };
+      yield* Effect.promise(() => session.signIn(now, account(0)));
+      expect(session.server).toEqual(now);
+      expect(saved.at(-1)?.server).toEqual(now);
+
+      // Another window that was open the whole time.
+      const other = yield* open({}, () => new Response(null, { status: 500 }));
+      other.session.adopt(saved.at(-1) ?? null);
+      expect(other.session.server).toEqual(now);
+    }),
+  );
+
   it.effect("signs out only when the server ends the sign-in, not when it fails to answer", () =>
     Effect.gen(function* () {
       let answer = new Response(null, { status: 503 });

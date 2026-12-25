@@ -66,7 +66,7 @@ const signIn = Effect.fn("mobile.connectServer.signIn")(function* (server: Conne
   if (answer.type !== "success") return false;
   const account = yield* completeConnectServerSignIn(request, answer.url);
   if (connectServerSession?.server.url === server.url) {
-    yield* Effect.promise(() => connectServerSession.signIn(account));
+    yield* Effect.promise(() => connectServerSession.signIn(server, account));
     return true;
   }
   yield* Effect.promise(() => saveConnectServerRecord({ server, account, replacedServer: true }));

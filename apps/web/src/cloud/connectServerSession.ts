@@ -65,7 +65,7 @@ connectServerChanges?.addEventListener("message", () => {
   if (record?.server.url !== launchConnectServerRecord?.server.url) {
     window.location.reload();
   } else {
-    connectServerSession?.adopt(record?.account ?? null);
+    connectServerSession?.adopt(record);
   }
 });
 
@@ -106,7 +106,7 @@ const finishSignIn = Effect.fn("web.connectServer.finishSignIn")(function* (
   yield* Effect.tryPromise({
     try: () =>
       current
-        ? current.signIn(account)
+        ? current.signIn(server, account)
         : saveConnectServerRecord({ server, account, replacedServer: true }),
     catch: (cause) => new ConnectServerSaveError({ cause }),
   });
