@@ -26,7 +26,11 @@ const USER_PROFILE_CUSTOM_PAGES = [
 ] satisfies UserProfileCustomPage[];
 
 /** Sign-in or the profile. Signing in or out finishes its job, so it closes. */
-export function AccountView(props: { readonly onClose: () => void }) {
+export function AccountView(props: {
+  /** Sign-in starts at the user's own server instead of the one the build came with. */
+  readonly ownServerFirst: boolean;
+  readonly onClose: () => void;
+}) {
   const { isLoaded, isSignedIn } = useCloudAccount();
   // Fixed once the account loads, so signing out closes the profile instead of flashing the
   // sign-in form, and signing in closes before onboarding presents its own sheet.
@@ -44,7 +48,7 @@ export function AccountView(props: { readonly onClose: () => void }) {
   return (
     <View collapsable={false} className="flex-1 overflow-hidden bg-sheet">
       {shownSignedIn === null ? null : !shownSignedIn ? (
-        <SignInView onClose={onClose} />
+        <SignInView ownServerFirst={props.ownServerFirst} onClose={onClose} />
       ) : connectServerSession ? (
         <ConnectServerProfile session={connectServerSession} onClose={onClose} />
       ) : (
@@ -58,11 +62,17 @@ export function AccountView(props: { readonly onClose: () => void }) {
   );
 }
 
-function SignInView({ onClose }: { readonly onClose: () => void }) {
+function SignInView({
+  ownServerFirst,
+  onClose,
+}: {
+  readonly ownServerFirst: boolean;
+  readonly onClose: () => void;
+}) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const [usesOtherServer, setUsesOtherServer] = useState(
-    connectServerSession !== null || !buildHasConnectServer(),
+    ownServerFirst || connectServerSession !== null || !buildHasConnectServer(),
   );
   if (usesOtherServer) {
     return <ConnectServerSignIn onClose={onClose} onLeave={() => setUsesOtherServer(false)} />;
@@ -71,7 +81,7 @@ function SignInView({ onClose }: { readonly onClose: () => void }) {
     <>
       <AuthView isDismissible={false} onHostBack={onClose} />
       <View
-        className="items-center border-t border-border-subtle pt-2"
+        className="flex-row justify-center border-t border-border-subtle pt-2"
         style={{ paddingBottom: Math.max(insets.bottom, 8) }}
       >
         <Button
