@@ -73,10 +73,10 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
   and returns no credential to the approver, so `access:write` alone is enough, as it is for
   turning the setting off.
 - **Key agreement is delegated; signatures are classical.** Connect has no key exchange of its
-  own. Confidentiality is the TLS of each network hop: by default the connector starts cloudflared
+  own. Confidentiality is the TLS of each network hop: by default the server starts cloudflared
   in its post-quantum mode, which refuses a classical handshake with the edge
-  ([`ManagedEndpointRuntime.ts`](../../apps/server/src/cloud/ManagedEndpointRuntime.ts)), and
-  clients and the server's outbound requests use their platform's TLS. Signatures are classical.
+  ([`ManagedEndpointRuntime.ts`](../../apps/server/src/cloud/ManagedEndpointRuntime.ts)); a
+  `t3_relay` connector chooses its own TLS; and clients and the server's outbound requests use their platform's TLS. Signatures are classical.
   Clients sign DPoP proofs with ES256, so replacing it needs every client and server version to
   follow. Relay and environment JWTs are Ed25519 between the relay and the server. Servers can also
   verify relay tokens signed with ML-DSA-65
@@ -104,6 +104,26 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
   origin (ignoring caller-supplied origins). The relay refuses to relink an active environment ID
   under a different key until unlinked, resolves endpoints only from its own managed allocations,
   and never follows redirects on health or mint requests.
+
+- **A request through a tunnel is never local.** Tunnels deliver to the loopback origin, so the
+  peer address alone would make public traffic look direct. `isDirectRouteRequest`
+  ([`utils.ts`](../../apps/server/src/auth/utils.ts)) rejects any request with the header that
+  Cloudflare (`cf-ray`) or a `t3_relay` edge (`x-agent-uplink-request`) sets on everything it
+  carries. A new kind of tunnel needs such a header there too.
+
+## Tunnel kinds
+
+- **The relay's answer picks the program.** Clients ask for any managed tunnel as
+  `cloudflare_tunnel`, because older servers reject a link request that names another kind. The
+  runtime config in the relay's answer says what to run: cloudflared for `cloudflare_tunnel`, or the
+  relay's own connector for `t3_relay`. Only servers with this support accept a `t3_relay` answer.
+- **A `t3_relay` connector reports events, not logs.** It prints one JSON object a line on stdout
+  ([`RelayConnector.ts`](../../apps/server/src/cloud/RelayConnector.ts)). Unknown events are
+  ignored, so it can add some without a T3 Code release, and its stderr is only copied to the relay
+  client log. It retries lost connections itself. T3 Code asks the relay for a new token on any
+  `rejected` event, and restarts the connector when it exits or misses three heartbeats in a row.
+- **Its device key outlives the process.** The connector keeps it in `relay-connector` under the
+  server's state directory.
 
 ## Link, allocation, and tunnel lifetimes
 
