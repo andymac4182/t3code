@@ -73,6 +73,17 @@ export function relayEnvironmentRegistration(
   return state.listed ? "unregistered" : "unknown";
 }
 
+/** The relay keeps the name a machine had when it was linked; a renamed machine reports its new one. */
+export function currentEnvironmentLabel(
+  state: RelayEnvironmentDiscoveryState,
+  environment: RelayClientEnvironmentRecord,
+): string {
+  const status = Option.getOrUndefined(
+    state.environments.get(environment.environmentId)?.status ?? Option.none(),
+  );
+  return status?.descriptor?.label ?? environment.label;
+}
+
 function validateStatus(
   environment: RelayClientEnvironmentRecord,
   status: RelayEnvironmentStatusResponse,

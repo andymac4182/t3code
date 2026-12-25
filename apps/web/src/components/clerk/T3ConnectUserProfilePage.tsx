@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { findErrorTraceId, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
@@ -18,7 +19,7 @@ import {
   useManagedRelayHostRequests,
   useManagedTunnelUsage,
 } from "../../cloud/managedRelayState";
-import { relayFailureReason } from "@t3tools/client-runtime/relay";
+import { Discovery, relayFailureReason } from "@t3tools/client-runtime/relay";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { T3ConnectHostRequests } from "../cloud/HostRequests";
@@ -273,10 +274,16 @@ export function T3ConnectUserProfilePage() {
     removedEnvironments.accountId === environmentsState.accountId
       ? removedEnvironments.linkedAtById
       : new Map<EnvironmentId, string>();
-  const environments = (environmentsState.data ?? []).filter(
-    (environment) =>
-      removedEnvironmentLinkedAt.get(environment.environmentId) !== environment.linkedAt,
-  );
+  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
+  const environments = (environmentsState.data ?? [])
+    .filter(
+      (environment) =>
+        removedEnvironmentLinkedAt.get(environment.environmentId) !== environment.linkedAt,
+    )
+    .map((environment) => ({
+      ...environment,
+      label: Discovery.currentEnvironmentLabel(discovery, environment),
+    }));
   const usage = useManagedTunnelUsage();
   const hostRequests = useManagedRelayHostRequests();
   const refreshAll = () => {

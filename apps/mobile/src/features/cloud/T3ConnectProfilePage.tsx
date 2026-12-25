@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { Discovery } from "@t3tools/client-runtime/relay";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
@@ -148,10 +150,16 @@ Trace ID: ${{ traceId }}`
     removedEnvironments.accountId === environmentsState.accountId
       ? removedEnvironments.linkedAtById
       : new Map<EnvironmentId, string>();
-  const environments = (environmentsState.data ?? []).filter(
-    (environment) =>
-      removedEnvironmentLinkedAt.get(environment.environmentId) !== environment.linkedAt,
-  );
+  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
+  const environments = (environmentsState.data ?? [])
+    .filter(
+      (environment) =>
+        removedEnvironmentLinkedAt.get(environment.environmentId) !== environment.linkedAt,
+    )
+    .map((environment) => ({
+      ...environment,
+      label: Discovery.currentEnvironmentLabel(discovery, environment),
+    }));
   const isInitialLoad =
     !environmentsState.accountId || (environmentsState.data === null && !environmentsState.error);
   const errorTraceId = environmentsState.errorTraceId;

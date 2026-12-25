@@ -218,6 +218,56 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
   };
 });
 
+describe("currentEnvironmentLabel", () => {
+  const [host, other] = environments;
+  const labelWith = (reported: Option.Option<RelayEnvironmentStatusResponse>) =>
+    RelayEnvironmentDiscovery.currentEnvironmentLabel(
+      {
+        ...RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
+        environments: new Map([
+          [
+            host!.environmentId,
+            {
+              environment: host!,
+              availability: "online",
+              status: reported,
+              error: Option.none(),
+            },
+          ],
+        ]),
+      },
+      host!,
+    );
+
+  it("uses the name a renamed machine reports", () => {
+    expect(
+      labelWith(
+        Option.some({
+          ...status(host!, "online"),
+          descriptor: {
+            environmentId: host!.environmentId,
+            label: "Renamed",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "1.0.0",
+            capabilities: { repositoryIdentity: true },
+          },
+        }),
+      ),
+    ).toBe("Renamed");
+  });
+
+  it("keeps the name from linking while the machine has not reported one", () => {
+    expect(labelWith(Option.none())).toBe("Environment One");
+    expect(labelWith(Option.some(status(host!, "offline")))).toBe("Environment One");
+    expect(
+      RelayEnvironmentDiscovery.currentEnvironmentLabel(
+        RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
+        other!,
+      ),
+    ).toBe("Environment Two");
+  });
+});
+
 describe("RelayEnvironmentDiscovery", () => {
   it.effect("fetches a fresh list after removal while an older refresh is checking statuses", () =>
     Effect.gen(function* () {
