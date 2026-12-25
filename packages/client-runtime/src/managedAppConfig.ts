@@ -120,9 +120,27 @@ export function readManagedAppConfig(
   };
 }
 
-/** Whether the user can choose the T3 Connect server. */
-export const choosesConnectServer = (state: ManagedAppConfigState): boolean =>
-  state.status === "none" || (state.status === "active" && state.config.connectServerUrl === null);
+/** The server the organization chose: null while its settings are invalid, undefined without one. */
+export function managedConnectServer(state: ManagedAppConfigState): string | null | undefined {
+  if (state.status === "invalid") return null;
+  return state.status === "active" ? (state.config.connectServerUrl ?? undefined) : undefined;
+}
+
+/** The saved sign-in, unless the organization chose another server than the one it is for. */
+export const usableConnectServerRecord = <R extends { readonly server: { readonly url: string } }>(
+  record: R | null,
+  managedServer: string | null | undefined,
+): R | null =>
+  managedServer === undefined || record?.server.url === managedServer ? record : null;
+
+/** The device token, only for the server it was sent with. */
+export const deviceEnrollmentToken = (
+  state: ManagedAppConfigState,
+  relayUrl: string,
+): string | null =>
+  state.status === "active" && state.config.connectServerUrl === relayUrl
+    ? state.config.enrollmentToken
+    : null;
 
 /** Why this phone may not be paired with a machine directly, or null when it may. */
 export function managedPairingDenial(state: ManagedAppConfigState): MarkedText | null {

@@ -2,9 +2,11 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { resolveMarkedText } from "./errors/translatable.ts";
 import {
-  choosesConnectServer,
+  deviceEnrollmentToken,
+  managedConnectServer,
   managedPairingDenial,
   readManagedAppConfig,
+  usableConnectServerRecord,
 } from "./managedAppConfig.ts";
 
 const VALID = { organization: "Example Corp", connectServerUrl: "https://t3.example.com" };
@@ -17,7 +19,7 @@ describe("readManagedAppConfig", () => {
   ])("leaves the app unmanaged with %s", (_, raw) => {
     const state = readManagedAppConfig(raw);
     expect(state).toEqual({ status: "none" });
-    expect(choosesConnectServer(state)).toBe(true);
+    expect(managedConnectServer(state)).toBeUndefined();
     expect(managedPairingDenial(state)).toBeNull();
   });
 
@@ -54,7 +56,25 @@ describe("readManagedAppConfig", () => {
   ])("blocks every connection and names %s when it cannot be applied", (setting, raw) => {
     const state = readManagedAppConfig(raw);
     expect(state.status).toBe("invalid");
-    expect(choosesConnectServer(state)).toBe(false);
+    expect(managedConnectServer(state)).toBeNull();
+    expect(usableConnectServerRecord({ server: { url: VALID.connectServerUrl } }, null)).toBeNull();
     expect(resolveMarkedText(managedPairingDenial(state) ?? [])).toContain(setting);
+  });
+});
+
+describe("the organization's server", () => {
+  const state = readManagedAppConfig({ ...VALID, enrollmentToken: "one" });
+  const own = { server: { url: "https://home.example.test" } };
+  const work = { server: { url: VALID.connectServerUrl } };
+
+  it("replaces a sign-in to another server and keeps one to itself", () => {
+    expect(usableConnectServerRecord(own, managedConnectServer(state))).toBeNull();
+    expect(usableConnectServerRecord(work, managedConnectServer(state))).toBe(work);
+    expect(usableConnectServerRecord(own, undefined)).toBe(own);
+  });
+
+  it("is the only one that is shown the device token", () => {
+    expect(deviceEnrollmentToken(state, VALID.connectServerUrl)).toBe("one");
+    expect(deviceEnrollmentToken(state, own.server.url)).toBeNull();
   });
 });
