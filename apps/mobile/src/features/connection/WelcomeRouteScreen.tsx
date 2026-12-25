@@ -18,6 +18,7 @@ import { resetRootStack } from "../../lib/root-stack-reset";
 import { rootNavigationRef, whenRootNavigationReady } from "../../lib/rootNavigation";
 import { environmentCatalog } from "../../connection/catalog";
 import { useCloudAccount } from "../cloud/cloudAccount";
+import { connectServerSession } from "../cloud/connectServerSession";
 import {
   accountSheetPresentedAtom,
   openAccount,
@@ -151,7 +152,9 @@ export function WelcomeRouteScreen() {
             />
           </Pressable>
           <View className="mt-1.5 w-full">
-            <WelcomeLink label={ownServer} colors={colors} onPress={openOwnServerSignIn} />
+            {connectServerSession === null ? (
+              <WelcomeLink label={ownServer} colors={colors} onPress={openOwnServerSignIn} />
+            ) : null}
             <WelcomeLink
               label={pair}
               hint={gt`Pair with a QR code or address`}

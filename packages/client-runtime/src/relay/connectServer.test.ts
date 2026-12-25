@@ -4,6 +4,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as RpcHttp from "../rpc/http.ts";
 import {
@@ -235,17 +236,38 @@ describe("createConnectServerSession", () => {
       let answer = new Response(null, { status: 503 });
       const { session, saved, users } = yield* open({ account: account(0) }, () => answer);
 
-      yield* Effect.promise(() =>
-        expect(session.readToken()).rejects.toMatchObject({
-          _tag: "ConnectServerUnreachableError",
-        }),
-      );
+      const failure = expect(session.readToken()).rejects.toMatchObject({
+        _tag: "ConnectServerUnreachableError",
+      });
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.promise(() => failure);
       expect(session.getAccount()).not.toBeNull();
 
       answer = Response.json({ error: "invalid_grant" }, { status: 400 });
       expect(yield* Effect.promise(session.readToken)).toBeNull();
       expect(saved.at(-1)?.account).toBeNull();
       expect(users).toEqual([`${URL_UNDER_TEST}#user_1`, null]);
+    }),
+  );
+
+  // The server ends a sign-in whose spent refresh token comes back later than a minute.
+  it.effect("asks again within the minute when the server's answer is lost", () =>
+    Effect.gen(function* () {
+      const asked: Array<string | null> = [];
+      const { session } = yield* open({ account: account(0) }, (form) => {
+        asked.push(form.get("refresh_token"));
+        if (asked.length === 1) throw new TypeError("connection lost");
+        return Response.json({
+          access_token: "access-2",
+          refresh_token: "refresh-2",
+          expires_in: 3_600,
+        });
+      });
+
+      const token = session.readToken().catch((error: unknown) => error);
+      yield* TestClock.adjust("59 seconds");
+      expect(yield* Effect.promise(() => token)).toBe("access-2");
+      expect(asked).toEqual(["refresh-1", "refresh-1"]);
     }),
   );
 

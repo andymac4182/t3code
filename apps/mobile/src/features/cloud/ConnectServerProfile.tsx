@@ -23,7 +23,7 @@ export function ConnectServerProfile(props: {
   const signOut = () =>
     Dialog.confirm({
       title: gt`Sign out of ${{ host }}?`,
-      message: gt`Computers you reach through this server are removed from this device. They stay on your account.`,
+      message: gt`Machines you reach through this server are removed from this device. They stay on your account.`,
       confirmText: gt`Sign out`,
       destructive: true,
       onConfirm: () =>

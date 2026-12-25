@@ -87,7 +87,7 @@ function SignInView({
         <Button
           tone="text"
           size="compact"
-          label={gt`Use another ${{ product: "T3 Connect" }} server`}
+          label={gt`Use your own server`}
           onPress={() => setUsesOtherServer(true)}
         />
       </View>

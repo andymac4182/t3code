@@ -124,7 +124,7 @@ export function ConnectServerSignIn(props: {
           <>
             <ListSection
               problem={problem}
-              footer={gt`You sign in on this server's own page in the browser. This app never sees your password.`}
+              footer={gt`You sign in on this server's own page in your browser. This app never sees your password.`}
             >
               <ListRowLayout
                 icon="server.rack"
@@ -157,7 +157,11 @@ export function ConnectServerSignIn(props: {
           <Button
             fullWidth
             tone="text"
-            label={gt`Use ${{ product: "T3 Connect" }} by ${{ company: "T3" }} instead`}
+            label={
+              connectServerSession === null
+                ? gt`Use ${{ product: "T3 Connect" }} by ${{ company: "T3" }} instead`
+                : gt`Stop using your own server`
+            }
             disabled={busy}
             onPress={leave}
           />

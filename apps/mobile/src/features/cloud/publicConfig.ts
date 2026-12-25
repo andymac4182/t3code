@@ -106,6 +106,15 @@ export function hasCloudPublicConfig(): boolean {
   return launchConnectServerRecord !== "unreadable";
 }
 
+/** Whether the server in use can reach this device while the app is closed. T3's own always can. */
+export function connectServerSendsPushes(): boolean {
+  return (
+    launchConnectServerRecord === null ||
+    (launchConnectServerRecord !== "unreadable" &&
+      launchConnectServerRecord.server.pushNotifications)
+  );
+}
+
 type Configured<T> = {
   readonly [Key in keyof T]: NonNullable<T[Key]>;
 };
