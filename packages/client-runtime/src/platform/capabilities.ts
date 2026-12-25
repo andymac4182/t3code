@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 
 import type { ConnectionAttemptError } from "../connection/model.ts";
+import type { MarkedText } from "../errors/translatable.ts";
 
 export interface PreparedSshEnvironment {
   readonly bootstrap: DesktopSshEnvironmentBootstrap;
@@ -64,6 +65,15 @@ export class AnalyticsDevice extends Context.Reference<{
 export class TimelineHistoryGaps extends Context.Reference<boolean>(
   "@t3tools/client-runtime/platform/capabilities/TimelineHistoryGaps",
   { defaultValue: () => false },
+) {}
+
+/**
+ * Why this client may not use a machine it paired with directly, or null when it may. Routes that
+ * sign in through T3 Connect are not pairings and keep working.
+ */
+export class DirectPairingDenial extends Context.Reference<MarkedText | null>(
+  "@t3tools/client-runtime/platform/capabilities/DirectPairingDenial",
+  { defaultValue: () => null },
 ) {}
 
 export class ClientPresentation extends Context.Service<

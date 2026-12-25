@@ -1366,56 +1366,58 @@ export const layerTokenApi = HttpApiBuilder.group(
     const random = yield* SecureRandom.SecureRandom;
     const dpopProofs = yield* DpopProofs.DpopProofReplay;
     const relayTokens = yield* RelayTokens.RelayTokens;
-    return handlers.handle(
-      "exchangeDpopAccessToken",
-      Effect.fn("relay.api.token.exchangeDpopAccessToken")(function* (args) {
-        yield* appendRelayCredentialResponseHeaders;
-        const issuer = normalizeRelayIssuer(config.relayIssuer);
-        const requestedScopes = relayTokens.resolveDpopAccessTokenScopes({
-          clientId: args.payload.client_id,
-          scope: args.payload.scope,
-        });
-        yield* Effect.annotateCurrentSpan({
-          "relay.auth.mode": "clerk_bearer_token_exchange",
-          "relay.oauth.client_id": args.payload.client_id,
-          "relay.oauth.scopes": args.payload.scope,
-        });
-        if (args.payload.resource !== issuer || requestedScopes === null) {
-          return yield* new HttpApiError.Unauthorized({});
-        }
+    return handlers
+      .handle("enrollManagedDevice", () => Effect.succeed({ status: "not_required" }))
+      .handle(
+        "exchangeDpopAccessToken",
+        Effect.fn("relay.api.token.exchangeDpopAccessToken")(function* (args) {
+          yield* appendRelayCredentialResponseHeaders;
+          const issuer = normalizeRelayIssuer(config.relayIssuer);
+          const requestedScopes = relayTokens.resolveDpopAccessTokenScopes({
+            clientId: args.payload.client_id,
+            scope: args.payload.scope,
+          });
+          yield* Effect.annotateCurrentSpan({
+            "relay.auth.mode": "clerk_bearer_token_exchange",
+            "relay.oauth.client_id": args.payload.client_id,
+            "relay.oauth.scopes": args.payload.scope,
+          });
+          if (args.payload.resource !== issuer || requestedScopes === null) {
+            return yield* new HttpApiError.Unauthorized({});
+          }
 
-        const verified = yield* verifyClerkBearerToken(
-          identityProvider,
-          args.payload.subject_token,
-        ).pipe(Effect.catch(() => relayAuthInvalidError("invalid_bearer")));
-        if (!verified.sub || !hasExpectedClerkAudience(verified.aud, config.clerkJwtAudience)) {
-          return yield* relayAuthInvalidError("invalid_bearer");
-        }
-        const proofKeyThumbprint = yield* requireDpopProof().pipe(
-          Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs),
-        );
-        const now = yield* DateTime.now;
-        const expiresAt = DateTime.addDuration(now, RelayTokens.RELAY_DPOP_ACCESS_TOKEN_TTL);
-        const jti = yield* random.uuidV4();
-        return {
-          access_token: yield* relayTokens
-            .issueDpopAccessToken({
-              userId: verified.sub,
-              proofKeyThumbprint,
-              jti,
-              issuedAtEpochSeconds: Math.floor(now.epochMilliseconds / 1_000),
-              expiresAtEpochSeconds: Math.floor(expiresAt.epochMilliseconds / 1_000),
-              clientId: args.payload.client_id,
-              scopes: requestedScopes,
-            })
-            .pipe(Effect.catch(() => relayInternalErrorResponse("internal_error"))),
-          issued_token_type: RelayAccessTokenType,
-          token_type: "DPoP" as const,
-          expires_in: Duration.toSeconds(RelayTokens.RELAY_DPOP_ACCESS_TOKEN_TTL),
-          scope: encodeOAuthScope(requestedScopes),
-        };
-      }, mapRelayCommonApiErrors("invalid_dpop")),
-    );
+          const verified = yield* verifyClerkBearerToken(
+            identityProvider,
+            args.payload.subject_token,
+          ).pipe(Effect.catch(() => relayAuthInvalidError("invalid_bearer")));
+          if (!verified.sub || !hasExpectedClerkAudience(verified.aud, config.clerkJwtAudience)) {
+            return yield* relayAuthInvalidError("invalid_bearer");
+          }
+          const proofKeyThumbprint = yield* requireDpopProof().pipe(
+            Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs),
+          );
+          const now = yield* DateTime.now;
+          const expiresAt = DateTime.addDuration(now, RelayTokens.RELAY_DPOP_ACCESS_TOKEN_TTL);
+          const jti = yield* random.uuidV4();
+          return {
+            access_token: yield* relayTokens
+              .issueDpopAccessToken({
+                userId: verified.sub,
+                proofKeyThumbprint,
+                jti,
+                issuedAtEpochSeconds: Math.floor(now.epochMilliseconds / 1_000),
+                expiresAtEpochSeconds: Math.floor(expiresAt.epochMilliseconds / 1_000),
+                clientId: args.payload.client_id,
+                scopes: requestedScopes,
+              })
+              .pipe(Effect.catch(() => relayInternalErrorResponse("internal_error"))),
+            issued_token_type: RelayAccessTokenType,
+            token_type: "DPoP" as const,
+            expires_in: Duration.toSeconds(RelayTokens.RELAY_DPOP_ACCESS_TOKEN_TTL),
+            scope: encodeOAuthScope(requestedScopes),
+          };
+        }, mapRelayCommonApiErrors("invalid_dpop")),
+      );
   }),
 );
 

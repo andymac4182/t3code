@@ -446,6 +446,15 @@ export type RelayAuthInvalidReason = typeof RelayAuthInvalidReason.Type;
 export const RelayDpopFailureReason = DpopFailureReason;
 export type RelayDpopFailureReason = typeof RelayDpopFailureReason.Type;
 
+/** Why a relay that only serves managed devices refused this one. */
+export const RelayDeviceFailureReason = Schema.Literals([
+  "not_enrolled",
+  "token_unknown",
+  "token_expired",
+  "token_used",
+]);
+export type RelayDeviceFailureReason = typeof RelayDeviceFailureReason.Type;
+
 export const RelayInternalErrorReason = Schema.Literals([
   "database_unavailable",
   "persistence_failed",
@@ -460,6 +469,7 @@ export class RelayAuthInvalidError extends Schema.TaggedError<RelayAuthInvalidEr
     code: Schema.Literal("auth_invalid"),
     reason: RelayAuthInvalidReason,
     dpopFailureReason: Schema.optionalKey(RelayDpopFailureReason),
+    deviceFailureReason: Schema.optionalKey(RelayDeviceFailureReason),
     traceId: TrimmedNonEmptyString,
   },
   { httpApiStatus: 401 },
@@ -1309,8 +1319,24 @@ export const RelayExchangeDpopAccessTokenEndpoint = HttpApiEndpoint.post(
     "Bootstrap endpoint. Send the DPoP proof JWT in the dpop header and the Clerk token in subject_token. The returned access token is bound to the proof key.",
   );
 
+export const RelayEnrollManagedDeviceEndpoint = HttpApiEndpoint.post(
+  "enrollManagedDevice",
+  "/v1/client/managed-device",
+  {
+    headers: RelayDpopRequestHeaders,
+    payload: Schema.Struct({ token: TrimmedNonEmptyString }),
+    success: Schema.Struct({ status: Schema.String }),
+    error: RelayAuthAndInternalErrors,
+  },
+)
+  .annotate(OpenApi.Summary, "Enroll a managed device")
+  .annotate(
+    OpenApi.Description,
+    "Ties the one-time token that device management put on this device to the proof key. The authorization header is the account's bearer token. Repeating it with the same key succeeds. A relay that does not manage devices answers not_required.",
+  );
+
 const RelayTokenGroup = HttpApiGroup.make("token")
-  .add(RelayExchangeDpopAccessTokenEndpoint)
+  .add(RelayExchangeDpopAccessTokenEndpoint, RelayEnrollManagedDeviceEndpoint)
   .annotate(OpenApi.Description, "OAuth token exchange for DPoP-bound client access.");
 
 export const RelayConnectEnvironmentEndpoint = HttpApiEndpoint.post(

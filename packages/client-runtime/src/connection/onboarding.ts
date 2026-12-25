@@ -552,11 +552,23 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+  const pairingDenial = yield* ClientCapabilities.DirectPairingDenial;
+  // Checked before a one-time pairing code is spent.
+  const requirePairingAllowed =
+    pairingDenial === null
+      ? Effect.void
+      : Effect.fail(
+          new ConnectionBlockedError({
+            reason: "permission",
+            ...translatableDetail(...pairingDenial),
+          }),
+        );
 
   // Provisioning retains the delegated onboarding operation spans.
   return ConnectionOnboarding.of({
     registerPairing: Effect.fnUntraced(
       function* (input) {
+        yield* requirePairingAllowed;
         return yield* registerPairingConnection(input);
       },
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
@@ -565,6 +577,7 @@ export const make = Effect.gen(function* () {
     ),
     pairDirectly: Effect.fnUntraced(
       function* (input) {
+        yield* requirePairingAllowed;
         return yield* pairDirectlyConnection(input);
       },
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),

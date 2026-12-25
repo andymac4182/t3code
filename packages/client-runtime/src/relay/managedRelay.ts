@@ -14,6 +14,7 @@ import {
   type RelayEnvironmentLinkRequest,
   type RelayEnvironmentLinkResponse,
   type RelayEnvironmentStatusResponse,
+  RelayEnrollManagedDeviceEndpoint,
   RelayExchangeDpopAccessTokenEndpoint,
   RelayGetEnvironmentStatusEndpoint,
   RelayJwtSubjectTokenType,
@@ -97,6 +98,7 @@ export type ManagedRelayDpopSignerError = typeof ManagedRelayDpopSignerError.Typ
 
 export const ManagedRelayRequestAction = Schema.Literals([
   "exchange relay DPoP access token",
+  "enroll managed device",
   "list relay-managed environments",
   "list relay client devices",
   "create relay environment link challenge",
@@ -119,6 +121,7 @@ export type ManagedRelayRequestAction = typeof ManagedRelayRequestAction.Type;
 
 export const ManagedRelayRequestActivity = Schema.Literals([
   "Relay DPoP access token exchange",
+  "Relay managed device enrollment",
   "Relay environment listing",
   "Relay client device listing",
   "Relay environment link challenge",
@@ -141,6 +144,7 @@ export type ManagedRelayRequestActivity = typeof ManagedRelayRequestActivity.Typ
 
 const REQUEST_TIMED_OUT_TEXT: Record<ManagedRelayRequestActivity, string> = {
   "Relay DPoP access token exchange": msg("Relay DPoP access token exchange timed out."),
+  "Relay managed device enrollment": msg("Relay managed device enrollment timed out."),
   "Relay environment listing": msg("Relay environment listing timed out."),
   "Relay client device listing": msg("Relay client device listing timed out."),
   "Relay environment link challenge": msg("Relay environment link challenge timed out."),
@@ -199,6 +203,10 @@ const REQUEST_FAILED_TEXT: Record<
   "exchange relay DPoP access token": {
     failed: msg("Could not exchange relay DPoP access token."),
     failedWithDetail: msg("Could not exchange relay DPoP access token:"),
+  },
+  "enroll managed device": {
+    failed: msg("Could not confirm that your organization manages this device."),
+    failedWithDetail: msg("Could not confirm that your organization manages this device:"),
   },
   "list relay-managed environments": {
     failed: msg("Could not list relay-managed environments."),
@@ -398,6 +406,8 @@ export interface ManagedRelayClientLayerOptions {
   readonly relayUrl: string;
   readonly clientId: RelayPublicClientId;
   readonly accessTokenStore?: ManagedRelayAccessTokenStore;
+  /** The one-time token device management put here for this relay. Read again for each exchange. */
+  readonly deviceEnrollmentToken?: () => string | null;
 }
 
 export class ManagedRelayClient extends Context.Service<
@@ -517,7 +527,15 @@ function isRejectedDpopAccessToken(error: ManagedRelayClientError): boolean {
   return (
     error._tag === "ManagedRelayRequestFailedError" &&
     error.relayError?._tag === "RelayAuthInvalidError" &&
-    error.relayError.reason === "invalid_bearer"
+    (error.relayError.reason === "invalid_bearer" || isDeviceRefusal(error))
+  );
+}
+
+function isDeviceRefusal(error: ManagedRelayClientError): boolean {
+  return (
+    error._tag === "ManagedRelayRequestFailedError" &&
+    error.relayError?._tag === "RelayAuthInvalidError" &&
+    error.relayError.deviceFailureReason !== undefined
   );
 }
 
@@ -649,6 +667,10 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
       method: RelayExchangeDpopAccessTokenEndpoint.method,
       url: urlBuilder.token.exchangeDpopAccessToken(),
     }),
+    enrollManagedDevice: (): DpopProofTarget => ({
+      method: RelayEnrollManagedDeviceEndpoint.method,
+      url: urlBuilder.token.enrollManagedDevice(),
+    }),
     getEnvironmentStatus: (
       environmentId: RelayClientEnvironmentRecord["environmentId"],
     ): DpopProofTarget => ({
@@ -679,6 +701,47 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
     }),
   };
 
+  let enrolledWith: string | null = null;
+  /** Shows the relay this device's token. A failure is returned: the relay may not require it. */
+  const enrollManagedDevice = Effect.fn("clientRuntime.managedRelay.enrollManagedDevice")(
+    function* (clerkToken: string) {
+      const token = options.deviceEnrollmentToken?.() ?? null;
+      if (token === null || token === enrolledWith) return Option.none<ManagedRelayClientError>();
+      const failure = yield* signer.createProof(dpopProofTargets.enrollManagedDevice()).pipe(
+        Effect.mapError(
+          (error) => new ManagedRelayTokenProofCreationError(proofCreationErrorFields(error)),
+        ),
+        Effect.flatMap((dpop) =>
+          client.token
+            .enrollManagedDevice({
+              headers: { authorization: `Bearer ${clerkToken}`, dpop },
+              payload: { token },
+            })
+            .pipe(
+              Effect.mapError(relayRequestError("enroll managed device")),
+              timeoutRelayRequest("Relay managed device enrollment"),
+            ),
+        ),
+        Effect.as(Option.none<ManagedRelayClientError>()),
+        Effect.catch((error: ManagedRelayClientError) => Effect.succeedSome(error)),
+      );
+      // A relay without this endpoint does not manage devices.
+      const settled = Option.match(failure, {
+        onNone: () => true,
+        onSome: (error) => error._tag === "ManagedRelayRequestFailedError" && error.status === 404,
+      });
+      yield* Effect.annotateCurrentSpan({ "relay.device_enrollment.settled": settled });
+      if (settled) {
+        enrolledWith = token;
+        return Option.none<ManagedRelayClientError>();
+      }
+      yield* Effect.logWarning("Relay did not enroll this managed device.", {
+        error: Option.getOrUndefined(failure)?.message,
+      });
+      return failure;
+    },
+  );
+
   const exchangeAccessToken = Effect.fn("clientRuntime.managedRelay.exchangeAccessToken")(
     function* (input: {
       readonly clerkToken: string;
@@ -688,6 +751,7 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
         "relay.client_id": options.clientId,
         "relay.scopes": input.scopes.join(" "),
       });
+      const enrollmentFailure = yield* enrollManagedDevice(input.clerkToken);
       const proof = yield* signer
         .createProof(dpopProofTargets.exchangeAccessToken())
         .pipe(
@@ -711,6 +775,11 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
         .pipe(
           Effect.mapError(relayRequestError("exchange relay DPoP access token")),
           timeoutRelayRequest("Relay DPoP access token exchange"),
+          Effect.catchIf(isDeviceRefusal, (error) => {
+            // The key is not enrolled, so the next attempt has to show the token again.
+            enrolledWith = null;
+            return Effect.fail(Option.getOrElse(enrollmentFailure, () => error));
+          }),
         );
       if (!oauthScopeSetEquals(response.scope, input.scopes)) {
         return yield* new ManagedRelayAccessTokenScopesUnexpectedError({
@@ -897,7 +966,9 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
                 Effect.tap((invalidated) =>
                   Effect.annotateCurrentSpan({
                     "relay.token_cache.invalidated": invalidated,
-                    "relay.token_cache.invalidation_reason": "invalid_bearer",
+                    "relay.token_cache.invalidation_reason": isDeviceRefusal(error)
+                      ? "device_refused"
+                      : "invalid_bearer",
                     "relay.token_cache.retry_after_invalidation": refreshRejectedToken,
                   }),
                 ),

@@ -14,6 +14,7 @@ function layerManagedRelayTest(
   fetchFn: typeof globalThis.fetch,
   relayUrl = "https://relay.example.test",
   accessTokenStore?: ManagedRelay.ManagedRelayAccessTokenStore,
+  deviceEnrollmentToken?: () => string | null,
 ) {
   const layerHttpClient = RpcHttp.layerRemoteHttpClient(fetchFn);
   const layerSigner = Layer.succeed(
@@ -28,6 +29,7 @@ function layerManagedRelayTest(
     relayUrl,
     clientId: "t3-mobile",
     ...(accessTokenStore ? { accessTokenStore } : {}),
+    ...(deviceEnrollmentToken ? { deviceEnrollmentToken } : {}),
   }).pipe(Layer.provide(layerSigner), Layer.provide(layerHttpClient));
 }
 
@@ -36,6 +38,127 @@ function clerkToken(subject: string, nonce: string): string {
     btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   return `${encode({ alg: "RS256" })}.${encode({ sub: subject, nonce })}.c2lnbmF0dXJl`;
 }
+
+type DeviceRelay = {
+  /** The token that enrolls this device's key, or null for a relay without managed devices. */
+  accepts: string | null;
+  enrolled: boolean;
+  readonly requests: Array<string>;
+};
+
+/** Refuses the token exchange and every environment until the device's key is enrolled. */
+function deviceRelayFetch(relay: DeviceRelay): typeof globalThis.fetch {
+  const refuse = (deviceFailureReason: string) =>
+    Response.json(
+      {
+        _tag: "RelayAuthInvalidError",
+        code: "auth_invalid",
+        reason: "not_authorized",
+        deviceFailureReason,
+        traceId: "trace-1",
+      },
+      { status: 401 },
+    );
+  return async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    relay.requests.push(path);
+    if (path === "/v1/client/managed-device") {
+      if (relay.accepts === null) return new Response(null, { status: 404 });
+      const headers = new Headers(init?.headers);
+      const body = init?.body;
+      const { token } = JSON.parse(
+        body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body),
+      );
+      expect(headers.get("authorization")).toBe(`Bearer ${clerkToken("user-1", "session-1")}`);
+      expect(headers.get("dpop")).toBe("proof:https://relay.example.test/v1/client/managed-device");
+      if (token !== relay.accepts) return refuse("token_used");
+      relay.enrolled = true;
+      return Response.json({ status: "enrolled" });
+    }
+    if (relay.accepts !== null && !relay.enrolled) return refuse("not_enrolled");
+    if (path === "/v1/client/dpop-token") {
+      return Response.json({
+        access_token: `token-${relay.requests.length}`,
+        issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        token_type: "DPoP",
+        expires_in: 1_800,
+        scope: RelayEnvironmentStatusScope,
+      });
+    }
+    return Response.json({
+      environmentId: "env-1",
+      endpoint: {
+        httpBaseUrl: "https://desktop.example.test/",
+        wsBaseUrl: "wss://desktop.example.test/ws",
+        providerKind: "cloudflare_tunnel",
+      },
+      status: "online",
+      checkedAt: "2026-09-04T00:00:00.000Z",
+    });
+  };
+}
+
+const ENROLL = "/v1/client/managed-device";
+const EXCHANGE = "/v1/client/dpop-token";
+const STATUS = "/v1/environments/env-1/status";
+
+describe("managed device enrollment", () => {
+  const readStatus = Effect.gen(function* () {
+    const client = yield* ManagedRelay.ManagedRelayClient;
+    return yield* client.getEnvironmentStatus({
+      clerkToken: clerkToken("user-1", "session-1"),
+      scopes: [RelayEnvironmentStatusScope],
+      environmentId: EnvironmentId.make("env-1"),
+    });
+  });
+
+  it.effect("enrolls before the first exchange, and again when the relay forgets the key", () => {
+    const relay: DeviceRelay = { accepts: "device-token", enrolled: false, requests: [] };
+    return Effect.gen(function* () {
+      yield* readStatus;
+      yield* readStatus;
+      expect(relay.requests).toEqual([ENROLL, EXCHANGE, STATUS, STATUS]);
+
+      relay.enrolled = false;
+      relay.requests.length = 0;
+      const refused = yield* readStatus.pipe(Effect.flip);
+      expect(refused.message).toContain("has not authorized this device");
+      yield* readStatus;
+      expect(relay.requests).toEqual([STATUS, EXCHANGE, ENROLL, EXCHANGE, STATUS]);
+    }).pipe(
+      Effect.provide(
+        layerManagedRelayTest(deviceRelayFetch(relay), undefined, undefined, () => "device-token"),
+      ),
+    );
+  });
+
+  it.effect("says why its token was refused and uses a new one without a restart", () => {
+    const relay: DeviceRelay = { accepts: "new-token", enrolled: false, requests: [] };
+    let token = "used-token";
+    return Effect.gen(function* () {
+      const refused = yield* readStatus.pipe(Effect.flip);
+      expect(refused.message).toContain("already used");
+      token = "new-token";
+      expect((yield* readStatus).status).toBe("online");
+    }).pipe(
+      Effect.provide(
+        layerManagedRelayTest(deviceRelayFetch(relay), undefined, undefined, () => token),
+      ),
+    );
+  });
+
+  it.effect("connects through a relay that does not manage devices", () => {
+    const relay: DeviceRelay = { accepts: null, enrolled: false, requests: [] };
+    return Effect.gen(function* () {
+      expect((yield* readStatus).status).toBe("online");
+      expect(relay.requests).toEqual([ENROLL, EXCHANGE, STATUS]);
+    }).pipe(
+      Effect.provide(
+        layerManagedRelayTest(deviceRelayFetch(relay), undefined, undefined, () => "device-token"),
+      ),
+    );
+  });
+});
 
 describe("ManagedRelayClient", () => {
   it.effect("rejects unsafe relay URLs before sending credentials", () => {

@@ -113,6 +113,7 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const pairingDenial = yield* ClientCapabilities.DirectPairingDenial;
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -141,6 +142,12 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
       });
       return { ...authorized, target } satisfies PreparedConnection;
+    }
+    if (pairingDenial !== null) {
+      return yield* new ConnectionBlockedError({
+        reason: "permission",
+        ...translatableDetail(...pairingDenial),
+      });
     }
     const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
       Effect.flatMap(

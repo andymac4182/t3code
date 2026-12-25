@@ -1,6 +1,10 @@
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import { describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
+import type { MarkedText } from "../src/errors/translatable.ts";
+import { ClientCapabilities } from "../src/platform/index.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Auth, Connection, Onboarding } = Story;
@@ -163,6 +167,53 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
         Auth.setIdentity(relayHost, null, { origin: "http://192.168.1.44:3773" }),
         Onboarding.pairDirectly(relayHost),
         Onboarding.expectRoutes(relayHost, { pairedOverConnect: true }),
+      );
+    },
+  );
+
+  it.effect(
+    "uses only T3 Connect once the organization forbids direct pairing, also for saved machines",
+    () => {
+      let denial: MarkedText | null = null;
+      const paired = Story.Host.define("env-managed-paired", {
+        label: "Paired Mac",
+        httpBaseUrl: "https://paired.example.test",
+        dpopEnabled: true,
+      });
+      const connected = Story.Host.define("env-managed-relay", {
+        label: "Connect Studio",
+        httpBaseUrl: "https://connect.example.test",
+        dpopEnabled: true,
+      });
+      const unpaired = Story.Host.define("env-managed-new", {
+        label: "New Mac",
+        httpBaseUrl: "https://new.example.test",
+        dpopEnabled: true,
+      });
+
+      return Story.make({
+        name: "managed-app-forbids-direct-pairing",
+        initialCloudAccount: { accountId: "account-1" },
+        hosts: [paired, connected, unpaired],
+        extraLayer: Layer.sync(ClientCapabilities.DirectPairingDenial, () => denial),
+      })(
+        Story.Relay.linkHost(connected, { httpBaseUrl: "https://connect.example.test" }),
+        Story.Client.registerRelay(connected),
+        Story.Client.pair(paired, { pairingCode: "init-code" }),
+        Story.Client.awaitConnected(paired, { minGeneration: 1 }),
+
+        {
+          label: "the organization forbids direct pairing",
+          run: () => Effect.sync(() => void (denial = ["Not allowed."])),
+        },
+        Story.Client.restart(),
+        Story.Client.awaitConnected(connected, { minGeneration: 1 }),
+        Story.Client.awaitPhase(paired, "blocked"),
+        Onboarding.expectPairBlocked(unpaired, {
+          pairingCode: "unused-code",
+          reason: "permission",
+          expectZeroTokenExchanges: true,
+        }),
       );
     },
   );
