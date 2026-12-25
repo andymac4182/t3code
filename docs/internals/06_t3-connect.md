@@ -163,6 +163,10 @@ not involved.
   its tokens are that one record, which is why a token can never be read for another server.
 - **An account ID includes its server.** Two servers can both know a `user_1`; without the origin in
   the ID, moving between them would look like the same account and keep the other one's environments.
+- **Pushes need the app publisher's Apple and Firebase credentials**, so another server usually has
+  none and says so with `t3_connect.push_notifications` in its discovery document. The app then starts
+  no Live Activity, because only a push can update one. The widget still works: the app reads it a
+  snapshot whenever it opens.
 - **Only the user's typing changes the server.** No link, pairing code or environment can, because a
   changed server is asked for every credential from then on.
 

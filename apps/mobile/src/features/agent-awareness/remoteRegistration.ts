@@ -45,7 +45,7 @@ import {
   getAgentLiveActivities,
   startAgentLiveActivity,
 } from "./agentLiveActivity";
-import { resolveCloudPublicConfig } from "../cloud/publicConfig";
+import { connectServerSendsPushes, resolveCloudPublicConfig } from "../cloud/publicConfig";
 import { supportsAgentAwarenessPush } from "./capabilities";
 import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
 
@@ -518,7 +518,8 @@ export function armAgentAwarenessLiveActivityForLocalWork(input: {
   readonly threadTitle: string;
   readonly projectTitle: string;
 }): void {
-  if (!canRegisterRemoteLiveActivities() || !relayTokenProvider) {
+  // Only pushes update a card, so without them it would say "Connecting" until iOS removes it.
+  if (!canRegisterRemoteLiveActivities() || !relayTokenProvider || !connectServerSendsPushes()) {
     return;
   }
   if (!environmentPublishesAgentActivity(input.environmentId)) {
@@ -1097,6 +1098,12 @@ export const refreshActiveLiveActivityRemoteRegistration = Effect.fn(
     }
     return { snapshot };
   });
+
+  if (!connectServerSendsPushes()) {
+    endLocalLiveActivities("cleanup of live activities the server cannot update failed");
+    yield* refreshWidget;
+    return;
+  }
 
   dismissEndedLocalLiveActivities();
   let activities = yield* Effect.try({

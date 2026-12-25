@@ -12,6 +12,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-i18n";
 
@@ -369,6 +370,13 @@ export const refreshConnectServerGrant = Effect.fn("clientRuntime.connectServer.
         }),
         SchemaError: (cause) => Effect.fail(unreachable(cause)),
         TimeoutError: (cause) => Effect.fail(unreachable(cause)),
+      }),
+      // A lost answer may have spent this refresh token. Servers take it again for a short while
+      // (Agent Uplink: a minute) and later end the sign-in, so every attempt fits in that time.
+      Effect.retry({
+        while: (error) => error._tag === "ConnectServerUnreachableError",
+        schedule: Schedule.exponential("1 second"),
+        times: 3,
       }),
     );
     return yield* toGrant(response);
