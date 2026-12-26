@@ -904,6 +904,56 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
     },
   );
 
+  it.effect("comes back soon after an outage, with no wake or network change to say so", () => {
+    const url = "https://relay-restarts.example.test";
+    const box = Story.Host.define("env-relay-restarts", {
+      label: "Relay Restarts",
+      httpBaseUrl: url,
+      dpopEnabled: true,
+    });
+    // Small steps, so each failed attempt ends before the clock moves on.
+    const goDownFor = (seconds: number) =>
+      [
+        Connection.setEndpoint(box, { origin: url, failSocketOpen: true }),
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+        Connection.stepUntil(box, { step: "250 millis", maxSteps: seconds * 4, connected: true }),
+      ] as const;
+    const comeBackWithin = (seconds: number) =>
+      [
+        Connection.setEndpoint(box, { origin: url, failSocketOpen: false }),
+        Connection.stepUntil(box, { step: "250 millis", maxSteps: seconds * 4, connected: true }),
+        Connection.expectState(box, { phase: "connected" }),
+      ] as const;
+
+    return Story.make({
+      name: "back-soon-after-an-outage",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [box],
+    })(
+      Story.Relay.linkHost(box),
+      Story.Client.registerRelay(box),
+      Story.Client.awaitConnected(box, { minGeneration: 1 }),
+      Story.advance("31 seconds"),
+
+      // Restarts too close together for the connection to become steady between them.
+      ...goDownFor(10),
+      ...comeBackWithin(9),
+      Story.advance("5 seconds"),
+      ...goDownFor(10),
+      ...comeBackWithin(9),
+      Story.advance("5 seconds"),
+      ...goDownFor(10),
+      ...comeBackWithin(12),
+
+      // The wait still grows with the outage, but to no more than a quarter of it.
+      Story.advance("31 seconds"),
+      ...goDownFor(300),
+      Connection.expectState(box, { minAttempt: 13 }),
+      ...comeBackWithin(80),
+    );
+  });
+
   it.effect(
     "ignores in-flight wakeups during hung setup, times out at 15s, and cancels cleanly on offline",
     () => {
