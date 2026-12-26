@@ -20,6 +20,8 @@ import {
 } from "@t3tools/contracts/environmentHttp";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
+  connectionPrivacyText,
+  connectionRouteId,
   connectionRoutes,
   hasSavedBearerRoute,
   connectionErrorText,
@@ -250,7 +252,16 @@ export function SavedBackendListRow({
     environment.serverConfig ??
       (lastDescriptor === undefined ? null : { environment: lastDescriptor }),
   );
-  const routeCount = connectionRoutes(environment.entry).length;
+  const routes = connectionRoutes(environment.entry);
+  const routeCount = routes.length;
+  const connectedRoute =
+    connectedTarget === null
+      ? undefined
+      : routes.find(
+          (route) => connectionRouteId(route.target) === connectionRouteId(connectedTarget),
+        );
+  const privacy =
+    connectedRoute === undefined ? null : connectionPrivacyText(connectedRoute, messages);
   const subtitleText = [
     environmentTransportLabel(environment, connectedTarget, messages),
     // The headline below names the failure in full.
@@ -367,6 +378,9 @@ export function SavedBackendListRow({
               expanded={diagnosisOpen}
               onToggle={() => setDiagnosisOpen((open) => !open)}
             />
+          ) : privacy ? (
+            // A line of its own: beside a long address, one of the two would be cut off.
+            <p className="truncate text-xs text-muted-foreground">{privacy}</p>
           ) : null}
           {serverUpdateState.status !== "idle" ? (
             <div className="mt-1 max-w-md">

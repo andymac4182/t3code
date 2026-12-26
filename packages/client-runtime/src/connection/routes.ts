@@ -171,6 +171,33 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
 }
 
 /**
+ * How far a connection's encryption reaches, for the user to tell apart what a server between can
+ * read. `null` where this app cannot tell: Tailscale encrypts by itself, and loopback stays here.
+ */
+export function connectionPrivacyText(route: ConnectionRoute, resolve: M = mSource): string | null {
+  switch (connectionRouteKind(route)) {
+    case "sealed":
+    case "ssh":
+      return resolve(msg("Encrypted to the machine"));
+    case "relay":
+      return resolve(msg("T3 Connect can read it"));
+    case "loopback":
+    case "tailnet":
+      return null;
+    case "lan":
+    case "vpn":
+    case "public": {
+      const address = routeHttpBaseUrl(route);
+      if (address === null) return null;
+      // Whoever answers there may be a server in front of the machine.
+      return address.startsWith("https:")
+        ? resolve(msg("Encrypted to this address only"))
+        : resolve(msg("Not encrypted"));
+    }
+  }
+}
+
+/**
  * Whether the route's address reaches the same machine on every network: TLS
  * proves who answers, and loopback cannot move. Any other plain http address,
  * a tailnet one too once Tailscale is down, can belong to another machine after
