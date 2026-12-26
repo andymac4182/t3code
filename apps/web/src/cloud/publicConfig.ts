@@ -8,6 +8,7 @@ import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 import { isHostedStaticApp } from "../hostedPairing";
+import { launchConnectServerRecord, supportsConnectServers } from "./connectServerRecord";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
@@ -57,7 +58,16 @@ function resolveConnectConfig() {
   return { clerkPublishableKey, clerkJwtTemplate, relayUrl };
 }
 
+/** The build's own config, or the server the user chose instead of it, which has no Clerk. */
 export function resolveCloudPublicConfig(): CloudPublicConfig {
+  if (launchConnectServerRecord !== null) {
+    return {
+      clerkPublishableKey: null,
+      clerkJwtTemplate: null,
+      relayUrl: launchConnectServerRecord.server.url,
+      relayTracing: { tracesUrl: null, tracesDataset: null, tracesToken: null },
+    };
+  }
   const { clerkPublishableKey, clerkJwtTemplate, relayUrl } = resolveConnectConfig();
   return {
     clerkPublishableKey,
@@ -133,7 +143,14 @@ export function resolveRelayTracingConfig() {
     : null;
 }
 
-export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boolean {
+/** Whether an account can sign in here: at the build's server, or at one the user names. */
+export function hasCloudPublicConfig(): boolean {
+  return launchConnectServerRecord !== null || hasClerkConfig() || supportsConnectServers();
+}
+
+/** Whether this page signs in with Clerk: the build came with a server, it works here and is in use. */
+export function hasClerkConfig(): boolean {
+  const config = resolveCloudPublicConfig();
   if (!config.clerkPublishableKey || !config.clerkJwtTemplate || !config.relayUrl) {
     return false;
   }
@@ -163,6 +180,9 @@ export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boole
     return false;
   }
 }
+
+/** Settled at launch, like Clerk's provider: its hooks throw on a page where this is false. */
+export const usesClerk = hasClerkConfig();
 
 export function resolveRelayClerkTokenOptions() {
   const { clerkJwtTemplate } = resolveCloudPublicConfig();

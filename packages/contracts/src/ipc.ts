@@ -1265,6 +1265,12 @@ export interface DesktopBridge {
   ) => Promise<T | null>;
   receiveProviderAuthCallback: (authorizationUrl: string) => Promise<string>;
   cancelProviderAuthCallback: (authorizationUrl: string) => Promise<void>;
+  /** The saved T3 Connect server and its tokens. Read while the app starts, so it cannot wait. */
+  getConnectServerRecord?: () => string | null;
+  /** False when this computer has no secure storage to save it in. */
+  setConnectServerRecord?: (record: string | null) => Promise<boolean>;
+  /** Opens a T3 Connect server's sign-in in the user's browser and resolves to its answer. */
+  receiveConnectServerCallback?: (authorizationUrl: string) => Promise<string>;
   startFileDrag: (input: { environmentId: EnvironmentId; path: string }) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   /** Reads http(s) media in the main process, outside renderer CORS and CSP; null on network failure. */

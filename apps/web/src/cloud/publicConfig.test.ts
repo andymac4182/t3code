@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig.ts";
+import { hasClerkConfig, hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
 
-describe("hasCloudPublicConfig", () => {
+describe("hasClerkConfig", () => {
   it("uses desktop defaults only when the frontend has no Connect deployment", () => {
     const connectConfig = {
       clerkPublishableKey: `pk_live_${btoa("clerk.example.com$")}`,
@@ -18,14 +18,14 @@ describe("hasCloudPublicConfig", () => {
     vi.stubEnv("VITE_CLERK_JWT_TEMPLATE", "");
     vi.stubEnv("VITE_T3CODE_RELAY_URL", "");
     vi.stubGlobal("window", { desktopBridge: {} });
-    expect(hasCloudPublicConfig()).toBe(false);
+    expect(hasClerkConfig()).toBe(false);
 
     vi.stubGlobal("window", { desktopBridge: { connectConfig } });
     expect(resolveCloudPublicConfig()).toMatchObject(connectConfig);
-    expect(hasCloudPublicConfig()).toBe(true);
+    expect(hasClerkConfig()).toBe(true);
 
     vi.stubEnv("VITE_T3CODE_RELAY_URL", "https://self-hosted.example.test");
-    expect(hasCloudPublicConfig()).toBe(false);
+    expect(hasClerkConfig()).toBe(false);
     expect(resolveCloudPublicConfig().clerkPublishableKey).toBeNull();
 
     vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "pk_test_self_hosted");
@@ -42,7 +42,7 @@ describe("hasCloudPublicConfig", () => {
     vi.stubEnv("VITE_CLERK_JWT_TEMPLATE", "t3-relay");
     vi.stubEnv("VITE_T3CODE_RELAY_URL", "http://relay.example.test");
 
-    expect(hasCloudPublicConfig()).toBe(false);
+    expect(hasClerkConfig()).toBe(false);
   });
 
   describe("browser origins", () => {
@@ -57,7 +57,7 @@ describe("hasCloudPublicConfig", () => {
       (origin) => {
         vi.stubGlobal("window", { location: new URL(origin) });
 
-        expect(hasCloudPublicConfig()).toBe(true);
+        expect(hasClerkConfig()).toBe(true);
       },
     );
 
@@ -66,14 +66,33 @@ describe("hasCloudPublicConfig", () => {
       (origin) => {
         vi.stubGlobal("window", { location: new URL(origin) });
 
-        expect(hasCloudPublicConfig()).toBe(false);
+        expect(hasClerkConfig()).toBe(false);
       },
     );
 
     it("keeps production keys available in the Electron auth shell", () => {
       vi.stubGlobal("window", { location: new URL("file:///app/index.html"), desktopBridge: {} });
 
-      expect(hasCloudPublicConfig()).toBe(true);
+      expect(hasClerkConfig()).toBe(true);
     });
+  });
+});
+
+describe("hasCloudPublicConfig", () => {
+  const receiveConnectServerCallback = () => Promise.resolve("");
+
+  it.each([
+    ["a desktop app", { desktopBridge: { receiveConnectServerCallback } }, true],
+    ["a desktop app too old for it", { desktopBridge: {} }, false],
+    ["a secure page", { isSecureContext: true }, true],
+    ["an insecure page", { isSecureContext: false }, false],
+  ])("offers the user's own server in a build without one: %s", (_name, window, offered) => {
+    vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "");
+    vi.stubEnv("VITE_CLERK_JWT_TEMPLATE", "");
+    vi.stubEnv("VITE_T3CODE_RELAY_URL", "");
+    vi.stubGlobal("window", window);
+
+    expect(hasClerkConfig()).toBe(false);
+    expect(hasCloudPublicConfig()).toBe(offered);
   });
 });

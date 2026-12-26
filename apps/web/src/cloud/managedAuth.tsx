@@ -2,6 +2,7 @@ import type { Clerk } from "@clerk/clerk-js";
 import { useClerk } from "@clerk/react";
 import { clerkUIScriptUrl } from "@clerk/react/internal";
 import {
+  type CloudAccountSource,
   createCloudAccountService,
   isClientFromClerkApi,
   ManagedRelay,
@@ -20,6 +21,7 @@ import { useEffect, type ReactNode } from "react";
 import { environmentCatalog } from "../connection/catalog";
 import { runtime } from "../lib/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { connectServerSession } from "./connectServerSession";
 import { resolveRelayClerkTokenOptions } from "./publicConfig";
 
 export function deactivateManagedRelayAuthentication(): void {
@@ -36,11 +38,21 @@ export function activateManagedRelayAuthentication(
   });
 }
 
+/** An account source that also gives the relay its bearer token. */
+interface CloudAccountSession extends CloudAccountSource {
+  readonly readToken: () => Promise<string | null>;
+  /** Runs once the account that signed out has nothing left on this device. */
+  readonly finishSignOut?: () => Promise<void>;
+}
+
 type ClerkInstance = ReturnType<typeof useClerk>;
 
-function clerkTokenReader(clerk: ClerkInstance): () => Promise<string | null> {
-  return async () =>
-    clerk.session ? await clerk.session.getToken(resolveRelayClerkTokenOptions()) : null;
+function clerkAccountSession(clerk: ClerkInstance): CloudAccountSession {
+  return {
+    addListener: (listener) => clerk.addListener(listener),
+    readToken: async () =>
+      clerk.session ? await clerk.session.getToken(resolveRelayClerkTokenOptions()) : null,
+  };
 }
 
 let restoredAccountId: string | null = null;
@@ -49,7 +61,11 @@ let restoredAccountId: string | null = null;
 export const isRestoredAccount = (accountId: string) => accountId === restoredAccountId;
 
 // A failed route removal fails the switch, so the next account never activates over the old routes.
-async function cleanUpManagedRelayAccount(): Promise<void> {
+async function cleanUpManagedRelayAccount({
+  source,
+}: {
+  readonly source: CloudAccountSession;
+}): Promise<void> {
   restoredAccountId = null;
   const [removal, tokenReset] = await Promise.all([
     runAtomCommand(appAtomRegistry, environmentCatalog.removeRelayEnvironments, undefined, {
@@ -63,15 +79,20 @@ async function cleanUpManagedRelayAccount(): Promise<void> {
     ),
   ]);
   reportAtomCommandResult(tokenReset, { label: "cloud account cleanup" });
+  if (source.finishSignOut) {
+    reportAtomCommandResult(await settlePromise(source.finishSignOut), {
+      label: "cloud account token revocation",
+    });
+  }
   if (removal._tag !== "Success") throw squashAtomCommandFailure(removal);
 }
 
-const managedRelayAccountService = createCloudAccountService<ClerkInstance>({
+const managedRelayAccountService = createCloudAccountService<CloudAccountSession>({
   deactivate: deactivateManagedRelayAuthentication,
   detach: deactivateManagedRelayAuthentication,
   cleanUp: cleanUpManagedRelayAccount,
   activate: ({ source, accountId }) =>
-    activateManagedRelayAuthentication(accountId, clerkTokenReader(source)),
+    activateManagedRelayAuthentication(accountId, source.readToken),
 });
 
 const CLERK_RELOAD_RETRY_MS = 2_000;
@@ -157,8 +178,13 @@ export function ManagedRelayAuthProvider({ children }: { readonly children: Reac
   // account service observes it for as long as this provider is mounted.
   const clerk = useClerk();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches the Clerk instance to the managed relay account service for the provider's lifetime
-  useEffect(() => managedRelayAccountService.attach(clerk), [clerk]);
+  useEffect(() => managedRelayAccountService.attach(clerkAccountSession(clerk)), [clerk]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for the browser's online event to finish a sign-in load that failed offline
   useEffect(() => restoreSignInWhenOnline(clerk), [clerk]);
   return children;
+}
+
+/** The same for the user's own server, whose session lives as long as the page. */
+export function attachConnectServerSession(): void {
+  if (connectServerSession) managedRelayAccountService.attach(connectServerSession);
 }

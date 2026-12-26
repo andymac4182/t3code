@@ -4,6 +4,9 @@ import { msg, useMessages } from "gt-react";
 import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { useCloudAccount } from "../../cloud/cloudAccount";
+import { usesClerk } from "../../cloud/publicConfig";
+import { openConnectServerDialog } from "../cloud/connectServerDialogStore";
 import { MobileClientsUserProfilePage } from "./MobileClientsUserProfilePage";
 import { T3ChatUserProfilePage } from "./T3ChatUserProfilePage";
 import { T3ConnectUserProfilePage } from "./T3ConnectUserProfilePage";
@@ -33,11 +36,13 @@ export type T3ConnectAccountPageUrl = (typeof T3_CONNECT_ACCOUNT_PAGES)[number][
 
 type PortalTargets = Readonly<Record<string, HTMLDivElement | undefined>>;
 
-/** Keep portals rendered while the modal can open; Clerk owns the custom-page DOM nodes. */
-export function useT3ConnectAccountPage(): {
+interface T3ConnectAccountPage {
   readonly open: ((page?: T3ConnectAccountPageUrl) => void) | null;
+  /** Keep these rendered while the modal can open; Clerk owns the custom-page DOM nodes. */
   readonly portals: ReactNode;
-} {
+}
+
+function useClerkAccountPage(): T3ConnectAccountPage {
   const clerk = useClerk();
   const { isSignedIn } = useAuth();
   const m = useMessages();
@@ -70,3 +75,12 @@ export function useT3ConnectAccountPage(): {
 
   return { open: isSignedIn ? open : null, portals };
 }
+
+function useConnectServerAccountPage(): T3ConnectAccountPage {
+  const { isSignedIn } = useCloudAccount();
+  return { open: isSignedIn ? () => openConnectServerDialog("account") : null, portals: null };
+}
+
+export const useT3ConnectAccountPage = usesClerk
+  ? useClerkAccountPage
+  : useConnectServerAccountPage;

@@ -65,6 +65,7 @@ vi.mock(import("@t3tools/client-runtime/state/session"), async (original) => {
 vi.mock(import("../../cloud/publicConfig"), async (original) => ({
   ...(await original()),
   hasCloudPublicConfig: () => state.cloud,
+  usesClerk: true,
 }));
 vi.mock(import("@clerk/react"), async (original) => ({
   ...(await original()),
