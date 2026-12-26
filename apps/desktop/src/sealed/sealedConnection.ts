@@ -21,7 +21,8 @@ const TICKET_HEADER = "x-sealed-ticket";
 /** The server between has no place left for this machine. */
 const ERROR_HEADER = "agent-uplink-error";
 const NO_PLACE_LEFT = "busy";
-const PASS_LABEL = "agentuplink-sealed-pass-0\0";
+const PASS_LABEL = "agentuplink-sealed-pass-1\0";
+const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
 const ALPN = "agentuplink-sealed/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
 const OPEN_TIMEOUT_MS = 15_000;
@@ -96,10 +97,8 @@ function publicPoint(privateKey: NodeCrypto.KeyObject): Buffer {
  */
 export function passFor(options: SealedConnectionOptions, first: Buffer): string {
   const known = options.invite?.secret ?? publicPoint(readAppKey(options.appKey));
-  return NodeCrypto.createHmac("sha256", NodeCrypto.createHash("sha256").update(known).digest())
-    .update(PASS_LABEL)
-    .update(first)
-    .digest("base64url");
+  const key = NodeCrypto.createHash("sha256").update(PASS_KEY_LABEL).update(known).digest();
+  return NodeCrypto.createHmac("sha256", key).update(PASS_LABEL).update(first).digest("base64url");
 }
 
 function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
