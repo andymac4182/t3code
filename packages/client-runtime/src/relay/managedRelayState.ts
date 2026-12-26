@@ -212,10 +212,11 @@ const SIGN_IN_BEFORE = {
   deregister: msg("Sign in to T3 Connect before deregistering an environment."),
   "link-t3chat": msg("Sign in to T3 Connect before linking T3 Chat."),
   "unlink-t3chat": msg("Sign in to T3 Connect before unlinking T3 Chat."),
+  "use-cloud-machines": msg("Sign in to T3 Connect before using cloud machines."),
   "decide-host-request": msg("Sign in to T3 Connect before adding or rejecting a machine."),
 };
 
-function requireSessionClerkToken(
+export function requireSessionClerkToken(
   registry: AtomRegistry.AtomRegistry,
   accountId: string,
   action: keyof typeof SIGN_IN_BEFORE,

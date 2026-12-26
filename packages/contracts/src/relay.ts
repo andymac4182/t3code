@@ -794,6 +794,11 @@ export const RelayClientEnvironmentRecord = Schema.Struct({
   label: TrimmedNonEmptyString,
   endpoint: RelayManagedEndpoint,
   linkedAt: TrimmedNonEmptyString,
+  /**
+   * The cloud machine it runs on. There can be hundreds, so an app connects to one when someone
+   * opens it, and never by itself.
+   */
+  cloudMachineId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type RelayClientEnvironmentRecord = typeof RelayClientEnvironmentRecord.Type;
 

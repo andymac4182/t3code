@@ -43,6 +43,16 @@ By default, any device signed into your T3 Connect account can connect. Turn on 
 
 Free T3 Connect accounts can link up to **3 host machines** (phones and browsers don't count). Link a paid T3 Chat account from your account menu → **T3 Chat → Link T3 Chat** to raise the limit to **10** (Pro) or **100** (Premier).
 
+### Cloud machines
+
+A T3 Connect server that you or your team runs can start machines for you in the cloud. T3's own server has none. When yours does, **Settings > Environments** has a **Cloud machines** section. Choose **New machine**, a repository and a size, and T3 Code on the machine joins your account by itself.
+
+Every device you sign in on shows the same machines. A device connects to one when you select **Open** there, so a long list costs nothing. After that it is an environment like any other. The machine does not have the repository yet: clone it there.
+
+A machine that nobody uses is paused, and **Resume** starts it again with its files. It is not paused while an agent works on it, or while you use a thread on it.
+
+Before a machine is deleted, it is checked for work that is saved nowhere else, and you are told what would be lost. The check covers uncommitted files, unpushed commits and stashes. It does not cover files that git ignores. Conversations on the machine are deleted with it.
+
 ## Pair over a LAN or private network
 
 - **Desktop host**: Enable **Settings → Sharing & access → Network access** (restarts desktop) and create a one-time pairing link.

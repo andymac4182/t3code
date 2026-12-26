@@ -37,7 +37,10 @@ export interface RelayDiscoveredEnvironment {
 }
 
 export interface RelayEnvironmentDiscoveryState {
+  /** Without the cloud machines that this client has not opened. */
   readonly environments: ReadonlyMap<string, RelayDiscoveredEnvironment>;
+  /** The cloud machine of each environment that runs on one, opened here or not. */
+  readonly cloudMachines: ReadonlyMap<string, string>;
   // Only a loaded account list distinguishes a missing registration from an unknown one.
   readonly listed: boolean;
   readonly refreshing: boolean;
@@ -57,6 +60,7 @@ export class RelayEnvironmentDiscovery extends Context.Service<
 
 export const EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE: RelayEnvironmentDiscoveryState = {
   environments: new Map(),
+  cloudMachines: new Map(),
   listed: false,
   refreshing: false,
   offline: false,
@@ -69,7 +73,9 @@ export function relayEnvironmentRegistration(
   state: RelayEnvironmentDiscoveryState,
   environmentId: string,
 ): RelayEnvironmentRegistration {
-  if (state.environments.has(environmentId)) return "registered";
+  if (state.environments.has(environmentId) || state.cloudMachines.has(environmentId)) {
+    return "registered";
+  }
   return state.listed ? "unregistered" : "unknown";
 }
 
@@ -123,6 +129,10 @@ const FOCUS_CHECK_COOLDOWN_MS = 30_000;
 
 export interface RelayEnvironmentDiscoveryOptions {
   readonly readRelayGeneration?: Effect.Effect<number>;
+  /** An account can have hundreds of cloud machines, so only those opened here are looked at. */
+  readonly isSaved?: (
+    environmentId: RelayClientEnvironmentRecord["environmentId"],
+  ) => Effect.Effect<boolean>;
 }
 
 /** @public */
@@ -145,6 +155,11 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
   const activeAccountId = yield* Ref.make<Option.Option<string>>(Option.none());
   const refreshGeneration = yield* Ref.make(0);
   const offlineReportFingerprints = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+
+  const isLookedAt = (environment: RelayClientEnvironmentRecord) =>
+    environment.cloudMachineId === undefined
+      ? Effect.succeed(true)
+      : (options?.isSaved?.(environment.environmentId) ?? Effect.succeed(false));
 
   const clearOfflineReport = Effect.fn("RelayEnvironmentDiscovery.clearOfflineReport")(function* (
     environmentId: string,
@@ -277,6 +292,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
         options?.readRelayGeneration === undefined ? undefined : yield* options.readRelayGeneration;
       yield* SubscriptionRef.set(state, {
         environments: new Map(),
+        cloudMachines: new Map(),
         listed: false,
         refreshing: true,
         offline: false,
@@ -319,9 +335,10 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       yield* Ref.set(activeAccountId, accountId);
 
       yield* beginList;
-      const environments = yield* relay
+      const listed = yield* relay
         .listEnvironments({ clerkToken })
         .pipe(Effect.mapError(mapManagedRelayError));
+      const environments = yield* Effect.filter(listed, isLookedAt);
       if ((yield* Ref.get(accountGeneration)) !== generation) {
         return;
       }
@@ -337,6 +354,11 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       yield* SubscriptionRef.update(state, (current) => ({
         ...current,
         environments: next,
+        cloudMachines: new Map(
+          listed.flatMap(({ environmentId, cloudMachineId }) =>
+            cloudMachineId === undefined ? [] : [[environmentId, cloudMachineId] as const],
+          ),
+        ),
         listed: true,
       }));
 
@@ -395,16 +417,19 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       if ((yield* Ref.get(accountGeneration)) !== generation) {
         return;
       }
-      const known = (yield* SubscriptionRef.get(state)).environments;
+      const { environments: known, cloudMachines } = yield* SubscriptionRef.get(state);
+      const lookedAt = yield* Effect.filter(listed, isLookedAt);
       if (
-        listed.length === known.size &&
-        listed.every((environment) => known.has(environment.environmentId))
+        lookedAt.length === known.size &&
+        lookedAt.every((environment) => known.has(environment.environmentId)) &&
+        listed.length - lookedAt.length ===
+          [...cloudMachines.keys()].filter((environmentId) => !known.has(environmentId)).length
       ) {
         // A refresh already holding the lock checks every status itself; one queued behind
         // this recheck publishes after it, so a late reply never overwrites newer state.
         return yield* refreshLock.withPermitsIfAvailable(1)(
           Effect.forEach(
-            listed,
+            lookedAt,
             (environment) => refreshStatus(generation, clerkToken, environment),
             { concurrency: "unbounded", discard: true },
           ).pipe(Effect.andThen(startFocusCooldown(generation))),

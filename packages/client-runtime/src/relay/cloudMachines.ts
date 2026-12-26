@@ -1,0 +1,220 @@
+import {
+  type CloudMachine,
+  CloudMachine as CloudMachineSchema,
+  CloudMachineChanges,
+  CloudMachineList,
+  CloudMachineOptions,
+  type CloudMachineStartRequest,
+} from "@t3tools/contracts/cloudMachines";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+
+import { type AtomCommandScheduler, createRuntimeCommand } from "../state/runtime.ts";
+import type { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
+import * as ManagedRelay from "./managedRelay.ts";
+import { type ManagedRelaySessionError, requireSessionClerkToken } from "./managedRelayState.ts";
+
+/** The server answers a wait for changes within 25 seconds. */
+const CHANGES_TIMEOUT_MS = 40_000;
+const OPTIONS_STALE_MS = 60_000;
+const LONGEST_RETRY_SECONDS = 30;
+/** Well within the half hour after which an idle machine is paused. */
+export const CLOUD_MACHINE_EXTEND_MS = 10 * 60_000;
+
+export type CloudMachinesError =
+  | ManagedRelay.ManagedRelayClientError
+  | CloudMachinesRefusedError
+  | ManagedRelaySessionError;
+
+const call = Effect.fn("clientRuntime.cloudMachines.call")(function* <A>(
+  registry: AtomRegistry.AtomRegistry,
+  accountId: string,
+  request: ManagedRelay.CloudMachinesCall<A>,
+) {
+  const clerkToken = yield* requireSessionClerkToken(registry, accountId, "use-cloud-machines");
+  const relay = yield* ManagedRelay.ManagedRelayClient;
+  return yield* relay.requestCloudMachines({ ...request, clerkToken });
+});
+
+/** A server without cloud machines knows none of their addresses. */
+const readOptions = (registry: AtomRegistry.AtomRegistry, accountId: string) =>
+  call(registry, accountId, {
+    method: "GET",
+    path: "/v1/machine-options",
+    schema: CloudMachineOptions,
+  }).pipe(
+    Effect.catchTags({
+      CloudMachinesRefusedError: (error) =>
+        error.code === "not_found" ? Effect.succeed({ available: false } as const) : error,
+    }),
+  );
+
+const readList = (registry: AtomRegistry.AtomRegistry, accountId: string) =>
+  call(registry, accountId, { method: "GET", path: "/v1/machines", schema: CloudMachineList });
+
+export interface CloudMachinesState {
+  /** The newest first. Null until the first answer. */
+  readonly machines: ReadonlyArray<CloudMachine> | null;
+  /** Why the list may be out of date. It is asked for again until the server answers. */
+  readonly error: CloudMachinesError | null;
+}
+
+export function mergeCloudMachines(
+  known: ReadonlyArray<CloudMachine>,
+  changed: ReadonlyArray<CloudMachine>,
+): ReadonlyArray<CloudMachine> {
+  if (changed.length === 0) return known;
+  const byId = new Map(known.map((machine) => [machine.id, machine]));
+  for (const machine of changed) {
+    if (machine.state === "deleted") byId.delete(machine.id);
+    else byId.set(machine.id, machine);
+  }
+  return [...byId.values()].sort(
+    (one, other) => other.createdAt.localeCompare(one.createdAt) || other.id.localeCompare(one.id),
+  );
+}
+
+/** One list for all of the account's apps: each hears of a change as it happens. */
+export const followCloudMachines = (registry: AtomRegistry.AtomRegistry, accountId: string) => {
+  interface Step {
+    readonly state: CloudMachinesState;
+    readonly cursor: number | null;
+    readonly failures: number;
+  }
+  const first: Step = { state: { machines: null, error: null }, cursor: null, failures: 0 };
+  const list = readList(registry, accountId).pipe(
+    Effect.map(({ machines, cursor }) => ({ machines: mergeCloudMachines([], machines), cursor })),
+  );
+  const next = Effect.fnUntraced(function* ({ state, cursor, failures }: Step) {
+    if (failures > 0) {
+      yield* Effect.sleep(Duration.seconds(Math.min(2 ** (failures - 1), LONGEST_RETRY_SECONDS)));
+    }
+    if (cursor === null) return yield* list;
+    const changes = yield* call(registry, accountId, {
+      method: "GET",
+      path: `/v1/machines/changes?after=${cursor}`,
+      schema: CloudMachineChanges,
+      timeoutMs: CHANGES_TIMEOUT_MS,
+    });
+    if (changes.reset) return yield* list;
+    return {
+      machines: mergeCloudMachines(state.machines ?? [], changes.machines),
+      cursor: changes.cursor,
+    };
+  });
+  return Stream.unfold(first, (step) =>
+    next(step).pipe(
+      Effect.map(({ machines, cursor }): Step => ({
+        state: { machines, error: null },
+        cursor,
+        failures: 0,
+      })),
+      Effect.catch((error) =>
+        Effect.succeed<Step>({
+          state: { machines: step.state.machines, error },
+          cursor: step.cursor,
+          failures: step.failures + 1,
+        }),
+      ),
+      Effect.map((after) => [after.state, after] as const),
+    ),
+  );
+};
+
+export interface CloudMachineTarget {
+  readonly accountId: string;
+  readonly machineId: string;
+}
+
+export interface CloudMachineChange extends CloudMachineTarget {
+  /** What the person was told, and wants all the same. */
+  readonly confirmed?: ReadonlyArray<"busy" | "unsaved_work">;
+  /** The version they saw when they were told. A newer one is refused with `changed`. */
+  readonly version?: number;
+}
+
+type CloudMachineAction = "pause" | "resume" | "extend" | "delete";
+
+const change =
+  (action: CloudMachineAction) =>
+  (input: CloudMachineChange, registry: AtomRegistry.AtomRegistry) => {
+    const query = new URLSearchParams();
+    if (input.version !== undefined) query.set("version", String(input.version));
+    if (input.confirmed?.length) query.set("confirm", input.confirmed.join(","));
+    const target = `/v1/machines/${encodeURIComponent(input.machineId)}`;
+    const path = action === "delete" ? target : `${target}/${action}`;
+    return call(registry, input.accountId, {
+      method: action === "delete" ? "DELETE" : "POST",
+      path: query.size === 0 ? path : `${path}?${query}`,
+      schema: CloudMachineSchema,
+    });
+  };
+
+/** The person's cloud machines on their server, and what they can do with them. */
+export function createCloudMachinesManager<R, E>(
+  runtime: Atom.AtomRuntime<ManagedRelay.ManagedRelayClient | R, E>,
+  scheduler?: AtomCommandScheduler,
+) {
+  const command = (action: CloudMachineAction) =>
+    createRuntimeCommand(runtime, {
+      label: `cloud-machines:${action}`,
+      ...(scheduler === undefined ? {} : { scheduler }),
+      concurrency: { mode: "serial", key: (input: CloudMachineChange) => input.machineId },
+      execute: change(action),
+    });
+  return {
+    optionsAtom: Atom.family((accountId: string) =>
+      runtime
+        .atom((get) => readOptions(get.registry, accountId))
+        .pipe(
+          Atom.swr({ staleTime: OPTIONS_STALE_MS, revalidateOnMount: true }),
+          Atom.withLabel(`cloud-machines:options:${accountId}`),
+        ),
+    ),
+    /** Asks the server for as long as something reads it. */
+    machinesAtom: Atom.family((accountId: string) =>
+      runtime
+        .atom((get) => followCloudMachines(get.registry, accountId))
+        .pipe(Atom.withLabel(`cloud-machines:list:${accountId}`)),
+    ),
+    start: createRuntimeCommand(runtime, {
+      label: "cloud-machines:start",
+      ...(scheduler === undefined ? {} : { scheduler }),
+      execute: (
+        { accountId, ...payload }: CloudMachineStartRequest & { readonly accountId: string },
+        registry,
+      ) =>
+        call(registry, accountId, {
+          method: "POST",
+          path: "/v1/machines",
+          payload,
+          schema: CloudMachineSchema,
+        }),
+    }),
+    pause: command("pause"),
+    resume: command("resume"),
+    /** Someone uses the machine although no agent works, so it must not be paused as idle. */
+    extend: command("extend"),
+    remove: command("delete"),
+  };
+}
+
+/**
+ * A machine on which no agent works is paused as idle, also under someone who reads or types
+ * there. Tell this of every use, and it tells the server once in a while.
+ */
+export function createCloudMachineKeeper(options: {
+  readonly extend: (machineId: string) => Promise<unknown>;
+  readonly now: () => number;
+}): (machineId: string) => void {
+  const told = new Map<string, number>();
+  return (machineId) => {
+    const now = options.now();
+    if (now - (told.get(machineId) ?? Number.NEGATIVE_INFINITY) < CLOUD_MACHINE_EXTEND_MS) return;
+    told.set(machineId, now);
+    void options.extend(machineId);
+  };
+}

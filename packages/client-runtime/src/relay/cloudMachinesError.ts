@@ -1,0 +1,43 @@
+import * as Schema from "effect/Schema";
+import { msg } from "gt-i18n";
+
+import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
+
+const REFUSALS: Readonly<Record<string, string>> = {
+  limit_reached: msg("You have as many cloud machines as an admin allows."),
+  budget_reached: msg("The money set aside for cloud machines this month is used up."),
+  repository_not_allowed: msg("An admin has to allow this repository first."),
+  busy: msg("An agent is at work on this machine."),
+  unsaved_work: msg("This machine has work that is saved nowhere else."),
+  changed: msg("This machine has changed in the meantime. Check it and try again."),
+  not_set_up: msg("An admin has to set up cloud machines first."),
+  provider_refused: msg("The cloud provider refused this. An admin can see why."),
+  provider_unavailable: msg("The cloud provider did not answer. Try again."),
+  unsupported: msg("This cloud provider cannot do this."),
+  forbidden: msg("You are not allowed to do this."),
+  not_found: msg("This cloud machine no longer exists."),
+  invalid: msg("The server did not understand this request. Check what you entered."),
+};
+
+/** The server answered, and said no. */
+export class CloudMachinesRefusedError extends Schema.TaggedError<CloudMachinesRefusedError>()(
+  "CloudMachinesRefusedError",
+  {
+    /** `unavailable` for anything the server did not put a code on. */
+    code: Schema.String,
+    /** What would be lost, with `unsaved_work`. */
+    work: Schema.Array(Schema.String),
+  },
+) {
+  override get message(): string {
+    return markedTextEnglish(this.i18nMessage);
+  }
+
+  get i18nMessage(): MarkedText {
+    return [
+      REFUSALS[this.code] ?? msg("Cloud machines cannot be reached at the moment. Try again."),
+    ];
+  }
+}
+
+export const isCloudMachinesRefusedError = Schema.is(CloudMachinesRefusedError);
