@@ -75,11 +75,11 @@ it.effect("asks for no cloudflared download when a relay connector is configured
       () => Effect.void,
     ).pipe(
       Effect.provideService(HostProcess.Environment, {
-        T3CODE_RELAY_CONNECTOR_PATH: "/opt/tunnel-exit-node",
+        T3CODE_RELAY_CONNECTOR_PATH: "/opt/t3-relay-connector",
       }),
     );
 
-    assert.equal(Option.getOrThrow(result).executablePath, "/opt/tunnel-exit-node");
+    assert.equal(Option.getOrThrow(result).executablePath, "/opt/t3-relay-connector");
     assert.deepEqual(prompts, []);
   }),
 );

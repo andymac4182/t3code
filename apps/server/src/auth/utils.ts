@@ -197,7 +197,7 @@ export function isDirectRouteRequest(request: HttpServerRequest.HttpServerReques
   // request it carries: Cloudflare with one header, a `t3_relay` tunnel with the other.
   if (
     request.headers["cf-ray"] !== undefined ||
-    request.headers["x-agent-uplink-request"] !== undefined
+    request.headers["x-t3-relay-request"] !== undefined
   ) {
     return false;
   }

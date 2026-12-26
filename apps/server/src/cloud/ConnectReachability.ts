@@ -99,7 +99,7 @@ export interface ReachabilityFacts {
 type Unreachable = Extract<EnvironmentConnectReachability, { status: "unreachable" }>;
 
 // The edge of a `t3_relay` tunnel names its own failures here, so its status is not needed.
-const RELAY_ERROR_HEADER = "agent-uplink-error";
+const RELAY_ERROR_HEADER = "x-t3-relay-error";
 
 function exitNodeHint(exitNode: TailscaleExitNode | null, edge = "Cloudflare"): string | null {
   if (!exitNode) return null;

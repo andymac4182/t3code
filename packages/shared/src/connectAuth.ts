@@ -57,7 +57,7 @@ function parseLoopbackPort(value: string): number | null {
  * Where a T3 Connect server the user named returns the mobile app's sign-in. Servers accept this
  * exact address. It is not the app's own scheme, which other builds of the app share.
  */
-export const CONNECT_MOBILE_SIGN_IN_SCHEME = "dev.agentuplink.t3code";
+export const CONNECT_MOBILE_SIGN_IN_SCHEME = "com.t3tools.t3code.connect";
 export const CONNECT_MOBILE_SIGN_IN_REDIRECT_URI = `${CONNECT_MOBILE_SIGN_IN_SCHEME}:/oauth/callback`;
 
 /** The web app's page for that answer. A T3 Code server answers `/oauth` itself, so it cannot be there. */

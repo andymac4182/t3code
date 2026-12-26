@@ -108,7 +108,7 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
 - **A request through a tunnel is never local.** Tunnels deliver to the loopback origin, so the
   peer address alone would make public traffic look direct. `isDirectRouteRequest`
   ([`utils.ts`](../../apps/server/src/auth/utils.ts)) rejects any request with the header that
-  Cloudflare (`cf-ray`) or a `t3_relay` edge (`x-agent-uplink-request`) sets on everything it
+  Cloudflare (`cf-ray`) or a `t3_relay` edge (`x-t3-relay-request`) sets on everything it
   carries. A new kind of tunnel needs such a header there too.
 
 ## Tunnel kinds

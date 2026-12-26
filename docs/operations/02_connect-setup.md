@@ -17,7 +17,7 @@ T3CODE_RELAY_URL=https://relay.example.com
 
 ## Tunnel connector
 
-The relay decides which kind of managed tunnel an environment runs. For `cloudflare_tunnel` the server uses cloudflared, which it can download. For `t3_relay` it runs the relay's own connector, which must already be installed on the environment's machine: set `T3CODE_RELAY_CONNECTOR_PATH` to its path in the server's environment, or put `tunnel-exit-node` on the server's `PATH`. `t3 service install` does not copy the variable from your shell, so add it to the service's own environment. The variable also stops linking from asking to download cloudflared; an install found only on `PATH` does not, because linking checks before the relay has answered.
+The relay decides which kind of managed tunnel an environment runs. For `cloudflare_tunnel` the server uses cloudflared, which it can download. For `t3_relay` it runs the relay's own connector, which must already be installed on the environment's machine: set `T3CODE_RELAY_CONNECTOR_PATH` to its path in the server's environment, or put `t3-relay-connector` on the server's `PATH`. `t3 service install` does not copy the variable from your shell, so add it to the service's own environment. The variable also stops linking from asking to download cloudflared; an install found only on `PATH` does not, because linking checks before the relay has answered.
 
 ## Sign-in provider for another server
 

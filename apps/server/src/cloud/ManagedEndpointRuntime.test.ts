@@ -1541,7 +1541,7 @@ describe("CloudManagedEndpointRuntime", () => {
         );
         const runtime = yield* buildRelayRuntime(
           fixture.spawner,
-          "/missing/tunnel-exit-node",
+          "/missing/t3-relay-connector",
           layerCloudflaredMissing,
         );
         const status = yield* runtime.applyConfig(relayConfig);

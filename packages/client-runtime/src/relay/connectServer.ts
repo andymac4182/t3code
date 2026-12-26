@@ -554,8 +554,8 @@ export const refreshConnectServerGrant = Effect.fn("clientRuntime.connectServer.
         SchemaError: (cause) => Effect.fail(unreachable(cause)),
         TimeoutError: (cause) => Effect.fail(unreachable(cause)),
       }),
-      // A lost answer may have spent this refresh token. Servers take it again for a short while
-      // (Agent Uplink: a minute) and later end the sign-in, so every attempt fits in that time.
+      // A lost answer may have spent this refresh token. Servers may take it again for a
+      // short while, such as a minute, and later end the sign-in, so every attempt fits in that.
       Effect.retry({
         while: (error) => error._tag === "ConnectServerUnreachableError",
         schedule: Schedule.exponential("1 second"),

@@ -18,7 +18,7 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
  */
 
 const PATH_VARIABLE = "T3CODE_RELAY_CONNECTOR_PATH";
-const EXECUTABLE_NAME = "tunnel-exit-node";
+const EXECUTABLE_NAME = "t3-relay-connector";
 const HEARTBEAT_INTERVAL = Duration.seconds(15);
 const MISSED_HEARTBEATS_BEFORE_RESTART = 3;
 

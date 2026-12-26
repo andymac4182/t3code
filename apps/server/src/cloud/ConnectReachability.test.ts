@@ -536,7 +536,7 @@ describe("ConnectReachability with a t3_relay tunnel", () => {
         ).pipe(
           Effect.provide(
             reachabilityLayer(
-              Effect.succeed({ status, body: "", headers: { "agent-uplink-error": code } }),
+              Effect.succeed({ status, body: "", headers: { "x-t3-relay-error": code } }),
               () => Effect.succeed(false),
               { connector: { ...connected, providerKind: "t3_relay" } },
             ),
