@@ -425,7 +425,7 @@ export interface ManagedRelayClientLayerOptions {
 }
 
 export interface CloudMachinesCall<A> {
-  readonly method: "GET" | "POST" | "DELETE";
+  readonly method: "GET" | "POST" | "PUT" | "DELETE";
   /** With its query. */
   readonly path: string;
   readonly payload?: unknown;
@@ -1350,7 +1350,12 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
         const failed = relayRequestError("use cloud machines");
         const read = Effect.fnUntraced(function* (response: HttpClientResponse.HttpClientResponse) {
           if (response.status >= 200 && response.status < 300) {
-            return yield* HttpClientResponse.schemaBodyJson(input.schema)(response).pipe(
+            // No content reads as null.
+            const answer =
+              response.status === 204
+                ? HttpClientResponse.fromWeb(response.request, new Response("null"))
+                : response;
+            return yield* HttpClientResponse.schemaBodyJson(input.schema)(answer).pipe(
               Effect.mapError(failed),
             );
           }
@@ -1361,6 +1366,7 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
           return yield* new CloudMachinesRefusedError({
             code: refusal?.error ?? (response.status === 404 ? "not_found" : "unavailable"),
             work: refusal?.work ?? [],
+            ...(refusal?.message === undefined ? {} : { detail: refusal.message }),
           });
         });
         return yield* runDpopRequest(

@@ -123,6 +123,7 @@ export type CloudMachineSizing = typeof CloudMachineSizing.Type;
 export const CloudMachineOptions = Schema.Union([
   Schema.Struct({
     available: Schema.Literal(true),
+    isAdmin: Schema.optionalKey(Schema.Boolean),
     /** Null when the provider cannot pause a machine. */
     pauseKeeps: Schema.NullOr(Schema.String),
     sizes: Schema.Array(CloudMachineSize),
@@ -134,10 +135,82 @@ export const CloudMachineOptions = Schema.Union([
     keepDays: Schema.Number,
   }),
   /** The server has them, and no admin has set them up. */
-  Schema.Struct({ available: Schema.Literal(false) }),
+  Schema.Struct({
+    available: Schema.Literal(false),
+    /** Whether this person is one who can. */
+    isAdmin: Schema.optionalKey(Schema.Boolean),
+  }),
 ]);
 export type CloudMachineOptions = typeof CloudMachineOptions.Type;
 export type AvailableCloudMachineOptions = Extract<CloudMachineOptions, { available: true }>;
+
+const CloudMachineImage = Schema.Struct({
+  /** `oci`, `template`, `vm` or `snapshot`, as the provider has them. */
+  kind: Schema.String,
+  ref: Schema.String,
+});
+
+/** Null for no limit. */
+const CloudMachineLimits = Schema.Struct({
+  runningPerUser: Schema.NullOr(Schema.Number),
+  running: Schema.NullOr(Schema.Number),
+  monthlyUsd: Schema.NullOr(Schema.Number),
+  usdPerHour: Schema.NullOr(Schema.Number),
+  monthlyAiTokens: Schema.NullOr(Schema.Number),
+  monthlyAiTokensPerMachine: Schema.NullOr(Schema.Number),
+});
+export type CloudMachineLimits = typeof CloudMachineLimits.Type;
+
+/** What the admins of a team decide for everyone's cloud machines. */
+export const CloudMachineSettings = Schema.Struct({
+  image: CloudMachineImage,
+  /** By name, with what the provider made of the values. */
+  sizes: Schema.Record(
+    Schema.String,
+    Schema.Struct({
+      values: Schema.Record(
+        Schema.String,
+        Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
+      ),
+      ...CloudMachineHardware,
+      usdPerHour: Schema.Number,
+    }),
+  ),
+  ownSizes: Schema.Boolean,
+  repositories: Schema.Array(Schema.String),
+  worktreesPerMachine: Schema.Number,
+  limits: CloudMachineLimits,
+  idleMinutes: Schema.Number,
+  keepDays: Schema.Number,
+});
+export type CloudMachineSettings = typeof CloudMachineSettings.Type;
+
+/** What an admin sees. A key is never shown again, only its last characters. */
+export const CloudMachineTeam = Schema.Struct({
+  settings: Schema.NullOr(CloudMachineSettings),
+  provider: Schema.NullOr(
+    Schema.Struct({ driver: Schema.String, keyHint: Schema.NullOr(Schema.String) }),
+  ),
+  github: Schema.NullOr(
+    Schema.Struct({ app: Schema.String, clientId: Schema.String, write: Schema.Boolean }),
+  ),
+  /** By the name of the AI provider. */
+  ai: Schema.Record(Schema.String, Schema.Struct({ keyHint: Schema.String })),
+  aiTokensThisMonth: Schema.Number,
+  bookedThisMonthUsd: Schema.Number,
+  /** At the provider, and not on anyone's list. */
+  unknownMachines: Schema.Number,
+  offers: Schema.Struct({
+    providers: Schema.Array(Schema.Struct({ driver: Schema.String, needsKey: Schema.Boolean })),
+    ai: Schema.Array(Schema.Struct({ name: Schema.String, title: Schema.String })),
+  }),
+});
+export type CloudMachineTeam = typeof CloudMachineTeam.Type;
+
+/** The sizes as their values alone: the provider says the rest. */
+export interface CloudMachineSettingsRequest extends Omit<CloudMachineSettings, "sizes"> {
+  readonly sizes: Readonly<Record<string, { readonly values: CloudMachineSizeValues }>>;
+}
 
 export const CloudMachineList = Schema.Struct({
   machines: Schema.Array(CloudMachine),

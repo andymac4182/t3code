@@ -12,6 +12,11 @@ const REFUSALS: Readonly<Record<string, string>> = {
   changed: msg("This machine has changed in the meantime. Check it and try again."),
   not_set_up: msg("An admin has to set up cloud machines first."),
   provider_refused: msg("The cloud provider refused this. An admin can see why."),
+  machines_exist: msg("There are still cloud machines at this provider. Delete them first."),
+  ai_refused: msg("The AI provider refused this key."),
+  ai_unavailable: msg("The AI provider did not answer. Try again."),
+  github_refused: msg("GitHub refused this app. Check its ID, its key and what it may do."),
+  github_unavailable: msg("GitHub did not answer. Try again."),
   provider_unavailable: msg("The cloud provider did not answer. Try again."),
   unsupported: msg("This cloud provider cannot do this."),
   forbidden: msg("You are not allowed to do this."),
@@ -28,6 +33,8 @@ export class CloudMachinesRefusedError extends Schema.TaggedError<CloudMachinesR
     code: Schema.String,
     /** What would be lost, with `unsaved_work`. */
     work: Schema.Array(Schema.String),
+    /** In the server's own words, for an admin who sets things up. */
+    detail: Schema.optionalKey(Schema.String),
   },
 ) {
   override get message(): string {

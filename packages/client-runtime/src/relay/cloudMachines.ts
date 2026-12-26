@@ -5,12 +5,15 @@ import {
   CloudMachineChanges,
   CloudMachineList,
   CloudMachineOptions,
+  type CloudMachineSettingsRequest,
   CloudMachineSizing,
   type CloudMachineSizeValues,
   type CloudMachineStartRequest,
+  CloudMachineTeam,
 } from "@t3tools/contracts/cloudMachines";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
@@ -55,7 +58,9 @@ const readOptions = (registry: AtomRegistry.AtomRegistry, accountId: string) =>
   }).pipe(
     Effect.catchTags({
       CloudMachinesRefusedError: (error) =>
-        error.code === "not_found" ? Effect.succeed({ available: false } as const) : error,
+        error.code === "not_found"
+          ? Effect.succeed<CloudMachineOptions>({ available: false })
+          : error,
     }),
   );
 
@@ -168,6 +173,38 @@ export interface CloudMachineSetupAnswer extends CloudMachineTarget {
   readonly remember?: boolean;
 }
 
+/** What an admin changes for the whole team. A key goes to the server, and never comes back. */
+export type CloudMachineTeamChange =
+  | { readonly what: "settings"; readonly payload: CloudMachineSettingsRequest }
+  | {
+      readonly what: "provider";
+      readonly payload: { readonly driver: string; readonly key?: string };
+    }
+  | {
+      readonly what: "github";
+      readonly payload: {
+        readonly clientId: string;
+        readonly privateKey: string;
+        readonly write: boolean;
+      };
+    }
+  | { readonly what: "ai"; readonly name: string; readonly payload: { readonly key: string } }
+  | { readonly what: "provider" | "github"; readonly payload: null }
+  | { readonly what: "ai"; readonly name: string; readonly payload: null };
+
+const teamPath = (change: CloudMachineTeamChange): string => {
+  switch (change.what) {
+    case "settings":
+      return "/v1/machine-settings";
+    case "provider":
+      return "/v1/machine-provider";
+    case "github":
+      return "/v1/machine-github";
+    case "ai":
+      return `/v1/machine-ai-keys/${encodeURIComponent(change.name)}`;
+  }
+};
+
 type CloudMachineAction = "pause" | "resume" | "extend" | "delete";
 
 const change =
@@ -198,15 +235,59 @@ export function createCloudMachinesManager<R, E>(
       concurrency: { mode: "serial", key: (input: CloudMachineChange) => input.machineId },
       execute: change(action),
     });
+  const optionsAtom = Atom.family((accountId: string) =>
+    runtime
+      .atom((get) => readOptions(get.registry, accountId))
+      .pipe(
+        Atom.swr({ staleTime: OPTIONS_STALE_MS, revalidateOnMount: true }),
+        Atom.withLabel(`cloud-machines:options:${accountId}`),
+      ),
+  );
+  /** Only for an admin. Anyone else is refused. */
+  const teamAtom = Atom.family((accountId: string) =>
+    runtime
+      .atom((get) =>
+        call(get.registry, accountId, {
+          method: "GET",
+          path: "/v1/machine-settings",
+          schema: CloudMachineTeam,
+        }),
+      )
+      .pipe(Atom.withLabel(`cloud-machines:team:${accountId}`)),
+  );
   return {
-    optionsAtom: Atom.family((accountId: string) =>
-      runtime
-        .atom((get) => readOptions(get.registry, accountId))
-        .pipe(
-          Atom.swr({ staleTime: OPTIONS_STALE_MS, revalidateOnMount: true }),
-          Atom.withLabel(`cloud-machines:options:${accountId}`),
+    optionsAtom,
+    teamAtom,
+    changeTeam: createRuntimeCommand(runtime, {
+      label: "cloud-machines:change-team",
+      ...(scheduler === undefined ? {} : { scheduler }),
+      concurrency: {
+        mode: "serial",
+        key: (input: { readonly accountId: string }) => input.accountId,
+      },
+      execute: (
+        {
+          accountId,
+          change,
+        }: { readonly accountId: string; readonly change: CloudMachineTeamChange },
+        registry,
+      ) =>
+        call(registry, accountId, {
+          method: change.payload === null ? "DELETE" : "PUT",
+          path: teamPath(change),
+          ...(change.payload === null ? {} : { payload: change.payload }),
+          schema: Schema.Unknown,
+          timeoutMs: CHANGE_TIMEOUT_MS,
+        }).pipe(
+          // Also after a refusal, which often means that someone else changed something.
+          Effect.ensuring(
+            Effect.sync(() => {
+              registry.refresh(teamAtom(accountId));
+              registry.refresh(optionsAtom(accountId));
+            }),
+          ),
         ),
-    ),
+    }),
     /** Asks the server for as long as something reads it. */
     machinesAtom: Atom.family((accountId: string) =>
       runtime
@@ -243,17 +324,19 @@ export function createCloudMachinesManager<R, E>(
       execute: (
         {
           accountId,
-          values,
+          ...payload
         }: {
           readonly accountId: string;
           readonly values: CloudMachineSizeValues;
+          /** Only an admin can ask about another image than the team's. */
+          readonly image?: { readonly kind: string; readonly ref: string };
         },
         registry,
       ) =>
         call(registry, accountId, {
           method: "POST",
           path: "/v1/machine-size",
-          payload: { values },
+          payload,
           schema: CloudMachineSizing,
         }),
     }),

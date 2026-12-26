@@ -37,11 +37,15 @@ export interface CloudMachineSizeForm {
 }
 
 /** Asks for the provider's inputs once they are wanted. */
-export function useCloudMachineSizeForm(accountId: string, wanted: boolean): CloudMachineSizeForm {
+export function useCloudMachineSizeForm(
+  accountId: string,
+  wanted: boolean,
+  image?: { readonly kind: string; readonly ref: string },
+): CloudMachineSizeForm {
   const ask = useAtomCommand(cloudMachines.size, { reportFailure: false });
   const [form] = useState(() =>
     createCloudMachineSizeForm(async (values) => {
-      const result = await ask({ accountId, values });
+      const result = await ask({ accountId, values, ...(image === undefined ? {} : { image }) });
       return result._tag === "Success"
         ? { done: true, sizing: result.value }
         : { done: false, error: squashAtomCommandFailure(result) };

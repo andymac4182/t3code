@@ -2,6 +2,7 @@ export * as Discovery from "./discovery.ts";
 export * as DpopProof from "./dpopProof.ts";
 export * from "./cloudAccountService.ts";
 export * from "./cloudMachineSizeForm.ts";
+export * from "./cloudMachineTeam.ts";
 export * from "./cloudMachines.ts";
 export * from "./cloudMachinesError.ts";
 export * from "./cloudMachinesPresentation.ts";

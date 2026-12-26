@@ -21,7 +21,7 @@ import {
   type AtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { CloudMachine } from "@t3tools/contracts/cloudMachines";
+import type { AvailableCloudMachineOptions, CloudMachine } from "@t3tools/contracts/cloudMachines";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { CloudIcon, EllipsisIcon, PlusIcon } from "lucide-react";
@@ -43,6 +43,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
+import { CloudMachineTeamSettings } from "./CloudMachineTeamSettings";
 import { NewCloudMachineDialog } from "./NewCloudMachineDialog";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
@@ -59,14 +60,24 @@ const DOT: Readonly<Record<CloudMachineTone, string>> = {
 
 /** The cloud machines of the account, for a server that has them. */
 export function CloudMachinesSettings() {
-  const available = useCloudMachines();
-  return available === null ? null : <CloudMachinesSection {...available} />;
+  const found = useCloudMachines();
+  if (found === null) return null;
+  const { accountId, options, isAdmin } = found;
+  return (
+    <>
+      {options === null ? null : <CloudMachinesSection accountId={accountId} options={options} />}
+      {isAdmin ? <CloudMachineTeamSettings accountId={accountId} /> : null}
+    </>
+  );
 }
 
 function CloudMachinesSection({
   accountId,
   options,
-}: NonNullable<ReturnType<typeof useCloudMachines>>) {
+}: {
+  readonly accountId: string;
+  readonly options: AvailableCloudMachineOptions;
+}) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const m = useMessages();
