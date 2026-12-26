@@ -164,6 +164,7 @@ export const SET_CONNECT_SERVER_RECORD_CHANNEL = "desktop:set-connect-server-rec
 export const RECEIVE_CONNECT_SERVER_CALLBACK_CHANNEL = "desktop:receive-connect-server-callback";
 export const TAKE_LEGACY_LOCAL_STORAGE_CHANNEL = "desktop:take-legacy-local-storage";
 export const COMPLETE_LEGACY_LOCAL_STORAGE_CHANNEL = "desktop:complete-legacy-local-storage";
+export const FLUSH_LOCAL_STORAGE_CHANNEL = "desktop:flush-local-storage";
 
 export const RESTART_AUDIO_SERVICE_CHANNEL = "desktop:restart-audio-service";
 
