@@ -29,7 +29,10 @@ const digest = NodeCrypto.createHash("sha256")
   .digest("base64url");
 
 /** Lets `use` connect to the machine, and says what reached it inside the encryption. */
-async function heardBy(use: (carrier: NodeNet.Socket) => Promise<unknown>): Promise<string> {
+async function heardBy(
+  use: (carrier: NodeNet.Socket) => Promise<unknown>,
+  between?: (carrier: NodeNet.Socket) => void,
+): Promise<string> {
   const heard: Buffer[] = [];
   const server = NodeNet.createServer();
   const ended = new Promise<void>((resolve) => {
@@ -43,6 +46,7 @@ async function heardBy(use: (carrier: NodeNet.Socket) => Promise<unknown>): Prom
       });
       socket.on("data", (chunk: Buffer) => heard.push(chunk));
       socket.on("error", () => undefined);
+      if (between !== undefined) socket.once("secure", () => between(carrier));
       carrier.once("close", () => resolve());
     });
   });
@@ -66,4 +70,17 @@ it("sends nothing to a machine whose key is another one than the link said", asy
     (await openTls(carrier, { hostname: "machine.invalid", key: digest })).end("hello"),
   );
   expect(toKnown).toBe("hello");
+});
+
+it("survives a broken connection that nobody reads yet", async () => {
+  let closed: Promise<unknown> | undefined;
+  await heardBy(
+    async (carrier) => {
+      const socket = await openTls(carrier, { hostname: "machine.invalid", key: digest });
+      // An error without a listener would end the app, and this test.
+      closed = new Promise((resolve) => socket.once("close", resolve));
+    },
+    (carrier) => carrier.write(Buffer.from("17030300020000", "hex")),
+  );
+  await closed;
 });

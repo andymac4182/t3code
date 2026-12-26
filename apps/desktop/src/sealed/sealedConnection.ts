@@ -18,6 +18,9 @@ const OPEN_TIMEOUT_MS = 15_000;
 const PING_INTERVAL_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
 const MAX_ANSWER_BYTES = 4_096;
+/** A machine puts a TLS record in a message, or a few. */
+const MAX_MESSAGE_BYTES = 256 * 1024;
+const MAX_WAITING_FOR_PONG_BYTES = 1024 * 1024;
 const STREAM_WINDOW = 8 * 1024 * 1024;
 const CONNECTION_WINDOW = 16 * 1024 * 1024;
 
@@ -122,6 +125,8 @@ class AfterWelcome extends NodeStream.Duplex {
     socket.on("end", () => this.push(null));
     socket.on("error", (error) => this.destroy(error));
     socket.on("close", () => this.destroy());
+    // Broken before anyone listened here.
+    if (socket.destroyed) this.destroy();
   }
 
   #take(chunk: Buffer) {
@@ -192,10 +197,11 @@ export function openTls(
       checkServerIdentity: () => undefined,
     });
     const fail = (cause?: unknown) => reject(new SealedConnectionError("unreachable", cause));
-    socket.once("error", fail);
+    // It stays: whoever carries the connection can break it at any moment, also between two
+    // readers, and an error that nobody listens for ends the app.
+    socket.on("error", fail);
     socket.once("close", fail);
     socket.once("secureConnect", () => {
-      socket.off("error", fail);
       socket.off("close", fail);
       if (machineKeyDigest(socket) !== machine.key) {
         socket.destroy();
@@ -224,6 +230,12 @@ export async function openSealedConnection(
     perMessageDeflate: false,
     handshakeTimeout: OPEN_TIMEOUT_MS,
     followRedirects: false,
+    maxPayload: MAX_MESSAGE_BYTES,
+    autoPong: false,
+  });
+  // Whoever carries the connection can ask without end and read no answer. They would pile up here.
+  webSocket.on("ping", (data) => {
+    if (webSocket.bufferedAmount < MAX_WAITING_FOR_PONG_BYTES) webSocket.pong(data);
   });
   const carrier = NodeWS.createWebSocketStream(webSocket);
   // Whoever reads the stream hears of an error too; without a listener here one would end the app.
