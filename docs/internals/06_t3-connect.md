@@ -207,19 +207,19 @@ says. The iPhone app opens them. The Android app and `apps/mobile-nitro` do not 
 machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed --> Apple/Google --> phone
 ```
 
-- **Only the two ends can read one.** The phone makes a key pair and gives a machine the public half
-  over the connection they already have. The machine encrypts with it
+- **Only the two ends can read one.** The phone makes a key pair for each machine and gives it the
+  public half over the connection they already have. The machine encrypts with it
   ([`sealedPush.ts`](../../packages/shared/src/sealedPush.ts), Web Push's RFC 8291). Every alert is
   padded to one size. A server in between still sees when one is sent and to which address.
-- **The iPhone app opens it in a notification service extension.** The private key is in the keychain
+- **The iPhone app opens it in a notification service extension.** The private keys are in the keychain
   group that [`modules/t3-sealed-alerts`](../../apps/mobile/modules/t3-sealed-alerts) shares with it.
   [`withSealedAlertsExtension.cjs`](../../apps/mobile/plugins/withSealedAlertsExtension.cjs) adds the
   target, and [`sealedAlertsSetup.ts`](../../apps/mobile/src/features/agent-awareness/sealedAlertsSetup.ts)
   gets the address and tells each machine.
 - **The user's server names the relay** as `t3_connect.sealed_push_gateway` in its discovery document.
   The phone uses it only when it is the relay the app was built with, since no other can push to it.
-- **An address stands in for the push token.** The phone gets one from the relay for each server it
-  signs in to, and can cancel it. Holding it allows sealed alerts to that phone and nothing else.
+- **An address stands in for the push token.** The phone gets one from the relay for each machine, and can
+  cancel it. Holding it allows sealed alerts to that phone and nothing else.
   The relay keeps only its hash, with the push token and no account.
 - **The machine decides what is worth an alert.** A phone sends `server.setSealedAlerts` its key,
   address and choices, and [`SealedAlerts.ts`](../../apps/server/src/relay/SealedAlerts.ts) follows
@@ -233,6 +233,12 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
   Apple's filtering entitlement, which the app does not have. The relay also asks Apple not to keep a
   push past the hour that an alert is news. A phone or machine whose clock is an hour wrong marks
   good alerts as late.
+- **Removing a machine ends its alerts, and only its own.** When a machine leaves the phone, the phone
+  deletes that machine's keys and cancels its address. Until the relay can be reached to cancel it,
+  an alert from there shows only the relay's text. An alert must also name the machine whose key
+  opened it, so no machine can pose as another.
+- **A phone takes alerts from 32 machines.** The relay keeps 64 addresses for a phone and drops the
+  oldest, and the phone holds two for a machine while it replaces one. Machines past that stay quiet.
 - **Removing a device ends its alerts.** The machine checks that a phone is still trusted each time
   it sends.
 - **Watch `t3_sealed_alerts_total`.** Its `outcome` is `delivered`, `failed` or `rate_limited` (both

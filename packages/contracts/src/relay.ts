@@ -1516,11 +1516,17 @@ const RelayAccountWebhooksGroup = HttpApiGroup.make("accountWebhooks")
  */
 export const RELAY_SEALED_PUSH_LIFETIME_SECONDS = 60 * 60;
 
+/**
+ * A phone has one address for each machine that may alert it, and two while it replaces one. Past
+ * this the relay drops the phone's oldest.
+ */
+export const RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE = 64;
+
 /** Longest sealed alert a relay takes; `sealPush` makes every one 2868 characters. */
 const RELAY_SEALED_PUSH_MAX_LENGTH = 2_900;
 
 /**
- * Names one phone to a relay without saying which. Whoever holds it can send that phone sealed
+ * Names one phone to a relay without saying which. A phone gives each machine a different one. Whoever holds it can send that phone sealed
  * alerts and nothing else, so it is a secret and only ever travels in a body.
  */
 export const RelaySealedPushAddress = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/));

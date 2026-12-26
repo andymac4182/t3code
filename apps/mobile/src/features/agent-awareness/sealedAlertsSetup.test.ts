@@ -1,12 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE } from "@t3tools/contracts/relay";
 import type { SealedAlertsPhone } from "@t3tools/contracts/sealedAlerts";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
   makeSealedAlertsSetup,
-  type SealedAlertsAddress,
+  MAX_SEALED_ALERTS_MACHINES,
+  type SealedAlertsAddresses,
   SealedAlertsError,
   type SealedAlertsRequest,
   type SealedAlertsStatus,
@@ -41,10 +43,11 @@ function world() {
   const state = {
     server: "https://home.example.test",
     gateway: GATEWAY as string | null,
-    saved: null as SealedAlertsAddress | null,
+    saved: null as SealedAlertsAddresses | null,
     addresses: [] as Array<string>,
-    keysDeleted: 0,
+    keys: new Set<EnvironmentId>(),
     connected: [HOME] as Array<EnvironmentId>,
+    known: null as ReadonlySet<EnvironmentId> | null,
     received: [] as Array<readonly [EnvironmentId, SealedAlertsPhone]>,
     statuses: [] as Array<SealedAlertsStatus>,
     failing: new Set<keyof typeof STEPS>(),
@@ -61,8 +64,16 @@ function world() {
       server: state.server,
       appGateway: GATEWAY,
       serverGateway: step("discover", () => state.gateway),
-      loadKeys: Effect.succeed({ p256dh: "p".repeat(87), auth: "a".repeat(22) }),
-      deleteKeys: Effect.sync(() => void state.keysDeleted++),
+      loadKeys: (environmentId) =>
+        Effect.sync(() => {
+          state.keys.add(environmentId);
+          return { p256dh: environmentId.padEnd(87, "p"), auth: environmentId.padEnd(22, "a") };
+        }),
+      deleteKeys: (environmentId) =>
+        Effect.sync(() => {
+          if (environmentId === null) state.keys.clear();
+          else state.keys.delete(environmentId);
+        }),
       createAddress: () =>
         Effect.clockWith((clock) =>
           step("create", () => {
@@ -76,9 +87,10 @@ function world() {
         step("cancel", () => {
           state.addresses = state.addresses.filter((held) => held !== address);
         }),
-      loadAddress: Effect.sync(() => state.saved),
-      saveAddress: (address) => Effect.sync(() => void (state.saved = address)),
-      environments: () => state.connected,
+      loadAddresses: Effect.sync(() => state.saved),
+      saveAddresses: (addresses) => Effect.sync(() => void (state.saved = addresses)),
+      connected: () => state.connected,
+      known: () => state.known,
       send: (environmentId, phone) =>
         step("send", () => void state.received.push([environmentId, phone])),
       setStatus: (status) => state.statuses.push(status),
@@ -88,19 +100,21 @@ function world() {
 }
 
 describe("sealed alerts setup", () => {
-  it.effect("gives every connected machine the same address, once", () =>
+  it.effect("gives every connected machine an address and keys of its own, once", () =>
     Effect.gen(function* () {
       const { state, launch } = world();
       const setup = launch();
       yield* setup.start(request());
       yield* setup.start(request());
       state.connected = [HOME, WORK];
-      yield* setup.shareWithEnvironments;
+      yield* setup.sync;
       expect(state.received.map(([id, phone]) => [id, phone.address])).toEqual([
         [HOME, addressNumber(1)],
-        [WORK, addressNumber(1)],
+        [WORK, addressNumber(2)],
       ]);
-      expect(state.statuses).toEqual(["setting-up", "ready", "ready"]);
+      expect(new Set(state.received.map(([, phone]) => phone.keys.p256dh)).size).toBe(2);
+      expect(new Set(state.received.map(([, phone]) => phone.keys.auth)).size).toBe(2);
+      expect(state.statuses).toEqual(["setting-up", "ready", "ready", "ready"]);
     }),
   );
 
@@ -146,8 +160,7 @@ describe("sealed alerts setup", () => {
       yield* TestClock.adjust(2 * DAY);
       yield* launch().start(request());
       expect(state.received.at(-1)?.[1].address).toBe(addressNumber(2));
-      // The first still works for a machine that is offline now.
-      expect(state.addresses).toEqual([addressNumber(1), addressNumber(2)]);
+      expect(state.addresses).toEqual([addressNumber(2)]);
     }),
   );
 
@@ -157,7 +170,9 @@ describe("sealed alerts setup", () => {
       const setup = launch();
       yield* setup.start(request());
       yield* setup.start(request({ pushToken: "token-2" }));
-      expect(state.saved).toMatchObject({ address: addressNumber(2), pushToken: "token-2" });
+      expect(state.saved?.machines).toMatchObject([
+        { address: addressNumber(2), pushToken: "token-2", previous: null },
+      ]);
     }),
   );
 
@@ -217,8 +232,74 @@ describe("sealed alerts setup", () => {
       state.failing.add("send");
       yield* setup.start(request());
       state.failing.clear();
-      yield* setup.shareWithEnvironments;
+      yield* setup.sync;
       expect(state.received).toHaveLength(1);
+    }),
+  );
+
+  it.effect("cuts off a machine removed from this phone, and no other", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      const setup = launch();
+      state.connected = [HOME, WORK];
+      state.known = new Set([HOME, WORK]);
+      yield* setup.start(request());
+      // Offline is not removed.
+      state.connected = [HOME];
+      yield* setup.sync;
+      expect(state.addresses).toEqual([addressNumber(1), addressNumber(2)]);
+
+      state.known = new Set([HOME]);
+      state.failing.add("cancel");
+      yield* setup.sync;
+      expect([...state.keys]).toEqual([HOME]);
+      // The gateway hears of it when it can be reached again, by this launch or a later one.
+      state.failing.clear();
+      yield* launch().start(request());
+      expect(state.addresses).toEqual([addressNumber(1)]);
+      expect(state.saved).toMatchObject({ machines: [{ environmentId: HOME }], cancel: [] });
+    }),
+  );
+
+  it.effect("removes nothing while the list of machines is still loading", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      yield* launch().start(request());
+      state.connected = [];
+      yield* launch().start(request());
+      expect(state.addresses).toEqual([addressNumber(1)]);
+    }),
+  );
+
+  it.effect("leaves a machine its old address until it has taken the new one", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      yield* launch().start(request());
+      yield* TestClock.adjust(8 * DAY);
+      state.failing.add("send");
+      const setup = launch();
+      yield* setup.start(request());
+      expect(state.addresses).toEqual([addressNumber(1), addressNumber(2)]);
+      yield* setup.start(request({ pushToken: "token-2" }));
+      expect(state.addresses).toEqual([addressNumber(1), addressNumber(3)]);
+      state.failing.clear();
+      yield* setup.sync;
+      expect(state.addresses).toEqual([addressNumber(3)]);
+    }),
+  );
+
+  it.effect("never holds more addresses than its gateway keeps", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      state.connected = Array.from({ length: MAX_SEALED_ALERTS_MACHINES + 3 }, (_, index) =>
+        EnvironmentId.make(`machine-${index}`),
+      );
+      yield* launch().start(request());
+      expect(state.received).toHaveLength(MAX_SEALED_ALERTS_MACHINES);
+      yield* TestClock.adjust(8 * DAY);
+      state.failing.add("send");
+      yield* launch().start(request());
+      expect(state.addresses).toHaveLength(RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE);
     }),
   );
 
@@ -229,10 +310,10 @@ describe("sealed alerts setup", () => {
       yield* setup.start(request());
       state.failing.add("cancel");
       yield* setup.stop;
-      expect([state.keysDeleted, state.addresses]).toEqual([1, [addressNumber(1)]]);
+      expect([state.keys.size, state.addresses]).toEqual([0, [addressNumber(1)]]);
       state.failing.clear();
       yield* launch().stop;
-      expect([state.saved, state.addresses]).toEqual([null, []]);
+      expect([state.saved, state.addresses]).toEqual([{ machines: [], cancel: [] }, []]);
       expect(state.statuses.at(-1)).toBe("off");
     }),
   );

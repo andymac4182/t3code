@@ -1,8 +1,9 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type {
-  RelayAgentAwarenessPreferences,
-  RelaySealedPushAddressRequest,
-  RelaySealedPushAddressResponse,
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
+  RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE,
+  type RelayAgentAwarenessPreferences,
+  type RelaySealedPushAddressRequest,
+  type RelaySealedPushAddressResponse,
 } from "@t3tools/contracts/relay";
 import { SealedAlertsPhone, type SealedPushKeys } from "@t3tools/contracts/sealedAlerts";
 import * as Clock from "effect/Clock";
@@ -29,8 +30,8 @@ export const SealedAlertsStep = Schema.Literals([
   "delete keys",
   "get an address",
   "cancel an address",
-  "load the address",
-  "save the address",
+  "load the addresses",
+  "save the addresses",
   "tell a machine",
 ]);
 export type SealedAlertsStep = typeof SealedAlertsStep.Type;
@@ -49,15 +50,27 @@ export interface SealedAlertsRequest {
   readonly preferences: RelayAgentAwarenessPreferences;
 }
 
-/** The address this phone holds. Kept until the gateway confirms it is cancelled. */
-export const SealedAlertsAddress = Schema.Struct({
-  gateway: Schema.String,
+const Address = Schema.Struct({ gateway: Schema.String, address: Schema.String });
+type Address = typeof Address.Type;
+
+const Machine = Schema.Struct({
+  environmentId: EnvironmentId,
+  ...Address.fields,
   server: Schema.String,
   pushToken: Schema.String,
-  address: Schema.String,
   expiresAt: Schema.String,
+  /** What this address replaces. It works until the machine has taken the new one. */
+  previous: Schema.NullOr(Address),
 });
-export type SealedAlertsAddress = typeof SealedAlertsAddress.Type;
+type Machine = typeof Machine.Type;
+
+/** Every address this phone holds, each known to one machine. */
+export const SealedAlertsAddresses = Schema.Struct({
+  machines: Schema.Array(Machine),
+  /** No machine should use these any more. Kept until the gateway confirms it. */
+  cancel: Schema.Array(Address),
+});
+export type SealedAlertsAddresses = typeof SealedAlertsAddresses.Type;
 
 export interface SealedAlertsPorts<R> {
   /** The user's own T3 Connect server. */
@@ -66,8 +79,14 @@ export interface SealedAlertsPorts<R> {
   readonly appGateway: string | null;
   /** What the user's server says its gateway is now. */
   readonly serverGateway: Effect.Effect<string | null, SealedAlertsError, R>;
-  readonly loadKeys: Effect.Effect<SealedPushKeys, SealedAlertsError, R>;
-  readonly deleteKeys: Effect.Effect<void, SealedAlertsError, R>;
+  /** The keys only this machine gets, made the first time. */
+  readonly loadKeys: (
+    environmentId: EnvironmentId,
+  ) => Effect.Effect<SealedPushKeys, SealedAlertsError, R>;
+  /** One machine's, or all of them. */
+  readonly deleteKeys: (
+    environmentId: EnvironmentId | null,
+  ) => Effect.Effect<void, SealedAlertsError, R>;
   readonly createAddress: (
     gateway: string,
     phone: RelaySealedPushAddressRequest,
@@ -76,12 +95,14 @@ export interface SealedAlertsPorts<R> {
     gateway: string,
     address: string,
   ) => Effect.Effect<void, SealedAlertsError, R>;
-  readonly loadAddress: Effect.Effect<SealedAlertsAddress | null, SealedAlertsError, R>;
-  readonly saveAddress: (
-    address: SealedAlertsAddress | null,
+  readonly loadAddresses: Effect.Effect<SealedAlertsAddresses | null, SealedAlertsError, R>;
+  readonly saveAddresses: (
+    addresses: SealedAlertsAddresses,
   ) => Effect.Effect<void, SealedAlertsError, R>;
   /** Connected environments that can send sealed alerts. */
-  readonly environments: () => ReadonlyArray<EnvironmentId>;
+  readonly connected: () => ReadonlyArray<EnvironmentId>;
+  /** Every environment on this phone, connected or not. Null until they have loaded. */
+  readonly known: () => ReadonlySet<EnvironmentId> | null;
   readonly send: (
     environmentId: EnvironmentId,
     phone: SealedAlertsPhone,
@@ -93,15 +114,23 @@ export interface SealedAlertsPorts<R> {
 // An address lasts 90 days. The phone is not told when its gateway drops one early, so replacing it
 // after a week limits how long alerts can go missing.
 const RENEW_BEFORE_MILLIS = 83 * 24 * 60 * 60 * 1_000;
+/** All of them can be replacing an address at once. Machines past this one do not alert the phone. */
+export const MAX_SEALED_ALERTS_MACHINES = RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE / 2;
 
 const signatureOf = Schema.encodeSync(Schema.fromJsonString(SealedAlertsPhone));
+const addressesOf = (machine: Machine): ReadonlyArray<Address> => [
+  { gateway: machine.gateway, address: machine.address },
+  ...(machine.previous === null ? [] : [machine.previous]),
+];
 
 /**
- * Lets the user's machines alert this phone through a server that cannot read the alerts. Run one
+ * Lets the user's machines alert this phone through a server that cannot read the alerts. Each
+ * machine gets an address and keys of its own, so removing one cuts off that one alone. Run one
  * effect at a time: each reads what the one before it saved.
  */
 export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
-  let phone: { readonly value: SealedAlertsPhone; readonly signature: string } | null = null;
+  let current: { readonly request: SealedAlertsRequest; readonly gateway: string } | null = null;
+  let working = false;
   const sent = new Map<EnvironmentId, string>();
 
   const optional = <A>(effect: Effect.Effect<A, SealedAlertsError, R>) =>
@@ -109,73 +138,171 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
       Effect.tapError((error) => Effect.sync(() => ports.logFailure(error))),
       Effect.option,
     );
+  const load = ports.loadAddresses.pipe(
+    Effect.map((saved): SealedAlertsAddresses => saved ?? { machines: [], cancel: [] }),
+  );
 
-  /** False when the gateway could not be told, so the address is kept to try again later. */
-  const cancelSaved = Effect.fn("mobile.sealedAlerts.cancelSaved")(function* (
-    saved: SealedAlertsAddress,
+  /** Keeps each address that the gateway could not be told about, to try again later. */
+  const cancelUnused = Effect.fn("mobile.sealedAlerts.cancelUnused")(function* (
+    saved: SealedAlertsAddresses,
   ) {
-    const cancelled = yield* optional(ports.cancelAddress(saved.gateway, saved.address));
-    if (Option.isSome(cancelled)) yield* optional(ports.saveAddress(null));
-    return Option.isSome(cancelled);
+    if (saved.cancel.length === 0) return;
+    const results = yield* Effect.forEach(
+      saved.cancel,
+      ({ gateway, address }) => optional(ports.cancelAddress(gateway, address)),
+      { concurrency: 4 },
+    );
+    const cancel = saved.cancel.filter((_, index) => Option.isNone(results[index]!));
+    if (cancel.length < saved.cancel.length) {
+      yield* optional(ports.saveAddresses({ ...saved, cancel }));
+    }
   });
 
-  /** Gives the phone's half to each connected environment that does not have it. */
-  const shareWithEnvironments = Effect.suspend(() => {
-    const current = phone;
-    if (current === null) return Effect.void;
-    const waiting = ports
-      .environments()
-      .filter((environmentId) => sent.get(environmentId) !== current.signature);
-    return Effect.forEach(
+  /** Cuts off machines that left this phone, or were on another server. */
+  const dropRemoved = Effect.fn("mobile.sealedAlerts.dropRemoved")(function* (
+    saved: SealedAlertsAddresses,
+  ) {
+    const known = ports.known();
+    const removed = saved.machines.filter(
+      (machine) =>
+        machine.server !== ports.server || (known !== null && !known.has(machine.environmentId)),
+    );
+    if (removed.length === 0) return saved;
+    const next = {
+      machines: saved.machines.filter((machine) => !removed.includes(machine)),
+      cancel: [...saved.cancel, ...removed.flatMap(addressesOf)],
+    };
+    yield* ports.saveAddresses(next);
+    // From here on nothing they send can be read, even if the gateway cannot be told yet.
+    for (const { environmentId } of removed) {
+      sent.delete(environmentId);
+      yield* optional(ports.deleteKeys(environmentId));
+    }
+    return next;
+  });
+
+  /** Gives each connected machine what it lacks, and takes back what a removed one had. */
+  const sync = Effect.fn("mobile.sealedAlerts.sync")(function* () {
+    if (current === null) return;
+    const { request, gateway } = current;
+    let saved = yield* dropRemoved(yield* load);
+    const now = yield* Clock.currentTimeMillis;
+    const waiting: Array<{ readonly machine: Machine; readonly value: SealedAlertsPhone }> = [];
+    let missing = false;
+    for (const environmentId of ports.connected()) {
+      const held = saved.machines.find((machine) => machine.environmentId === environmentId);
+      let machine = held;
+      if (
+        held === undefined ||
+        held.gateway !== gateway ||
+        held.pushToken !== request.phone.pushToken ||
+        !(Date.parse(held.expiresAt) - now > RENEW_BEFORE_MILLIS)
+      ) {
+        if (held === undefined && saved.machines.length >= MAX_SEALED_ALERTS_MACHINES) continue;
+        const created = yield* optional(ports.createAddress(gateway, request.phone));
+        if (Option.isSome(created)) {
+          machine = {
+            ...created.value,
+            environmentId,
+            gateway,
+            server: ports.server,
+            pushToken: request.phone.pushToken,
+            // A machine that never took the last one still has the one before it.
+            previous: held === undefined ? null : (held.previous ?? addressesOf(held)[0]!),
+          };
+          saved = {
+            machines: [
+              ...saved.machines.filter((other) => other.environmentId !== environmentId),
+              machine,
+            ],
+            cancel:
+              held === undefined || held.previous === null
+                ? saved.cancel
+                : [...saved.cancel, addressesOf(held)[0]!],
+          };
+          yield* ports.saveAddresses(saved);
+        }
+      }
+      if (machine === undefined) {
+        missing = true;
+        continue;
+      }
+      const value: SealedAlertsPhone = {
+        keys: yield* ports.loadKeys(environmentId),
+        address: machine.address,
+        preferences: request.preferences,
+      };
+      if (sent.get(environmentId) !== signatureOf(value)) waiting.push({ machine, value });
+    }
+
+    const taken = new Set<EnvironmentId>();
+    yield* Effect.forEach(
       waiting,
-      (environmentId) =>
-        optional(ports.send(environmentId, current.value)).pipe(
+      ({ machine: { environmentId }, value }) =>
+        optional(ports.send(environmentId, value)).pipe(
           Effect.map((result) => {
-            if (Option.isSome(result)) sent.set(environmentId, current.signature);
+            if (Option.isNone(result)) return;
+            sent.set(environmentId, signatureOf(value));
+            taken.add(environmentId);
           }),
         ),
       { concurrency: 4, discard: true },
     );
+    const replaced = saved.machines.flatMap(({ environmentId, previous }) =>
+      previous !== null && taken.has(environmentId) ? [previous] : [],
+    );
+    if (replaced.length > 0) {
+      saved = {
+        machines: saved.machines.map((machine) =>
+          taken.has(machine.environmentId) ? { ...machine, previous: null } : machine,
+        ),
+        cancel: [...saved.cancel, ...replaced],
+      };
+      yield* ports.saveAddresses(saved);
+    }
+    yield* cancelUnused(saved);
+    working = !missing;
+    ports.setStatus(missing ? "failed" : "ready");
   });
 
-  const turnOn = Effect.fn("mobile.sealedAlerts.turnOn")(function* (request: SealedAlertsRequest) {
-    const gateway = yield* ports.serverGateway;
-    const saved = yield* ports.loadAddress;
-    if (gateway === null || gateway !== ports.appGateway) {
-      phone = null;
-      if (saved !== null) yield* cancelSaved(saved);
-      return "unavailable" as const;
-    }
-    const now = yield* Clock.currentTimeMillis;
-    let current = saved;
-    if (
-      current === null ||
-      current.gateway !== gateway ||
-      current.server !== ports.server ||
-      current.pushToken !== request.phone.pushToken ||
-      !(Date.parse(current.expiresAt) - now > RENEW_BEFORE_MILLIS)
-    ) {
-      const created = yield* ports.createAddress(gateway, request.phone);
-      current = { ...created, gateway, server: ports.server, pushToken: request.phone.pushToken };
-      yield* ports.saveAddress(current);
-      // Machines that have not heard the new address yet must still reach the phone, so the old one
-      // is left to expire unless it was for another server.
-      if (saved !== null && saved.server !== ports.server) {
-        yield* optional(ports.cancelAddress(saved.gateway, saved.address));
-      }
-    }
-    const value: SealedAlertsPhone = {
-      keys: yield* ports.loadKeys,
-      address: current.address,
-      preferences: request.preferences,
+  const revokeAll = Effect.fn("mobile.sealedAlerts.revokeAll")(function* () {
+    current = null;
+    working = false;
+    sent.clear();
+    const saved = yield* load;
+    const next = {
+      machines: [],
+      cancel: [...saved.cancel, ...saved.machines.flatMap(addressesOf)],
     };
-    phone = { value, signature: signatureOf(value) };
-    yield* shareWithEnvironments;
-    return "ready" as const;
+    if (saved.machines.length > 0) yield* optional(ports.saveAddresses(next));
+    // Nothing sent from now on can be read, even if the gateway cannot be told yet.
+    yield* optional(ports.deleteKeys(null));
+    yield* cancelUnused(next);
   });
+
+  const start = Effect.fn("mobile.sealedAlerts.start")(
+    function* (request: SealedAlertsRequest) {
+      if (!working) ports.setStatus("setting-up");
+      const gateway = yield* ports.serverGateway;
+      if (gateway === null || gateway !== ports.appGateway) {
+        yield* revokeAll();
+        return ports.setStatus("unavailable");
+      }
+      current = { request, gateway };
+      yield* sync();
+    },
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        ports.logFailure(error);
+        // What the machines already hold keeps working when only a later check failed.
+        ports.setStatus(working ? "ready" : "failed");
+      }),
+    ),
+  );
 
   return {
-    shareWithEnvironments,
+    /** Repeat it whenever a machine connects or leaves this phone. */
+    sync: optional(sync()).pipe(Effect.asVoid),
     /** Signed in, but not allowed to notify yet. */
     check: optional(ports.serverGateway).pipe(
       Effect.map((gateway) => {
@@ -185,29 +312,11 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
       }),
     ),
     /** Signed in and allowed to notify. Repeat it whenever the push token or a choice changes. */
-    start: (request: SealedAlertsRequest): Effect.Effect<void, never, R> =>
-      Effect.sync(() => {
-        if (phone === null) ports.setStatus("setting-up");
-      }).pipe(
-        Effect.andThen(turnOn(request)),
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            ports.logFailure(error);
-            // What the machines already hold keeps working when only a renewal failed.
-            return phone === null ? ("failed" as const) : ("ready" as const);
-          }),
-        ),
-        Effect.map(ports.setStatus),
-      ),
-    /** Signed out. Nothing sent from now on can be read, even if the gateway cannot be told yet. */
-    stop: Effect.gen(function* () {
-      phone = null;
-      sent.clear();
+    start,
+    /** Signed out. */
+    stop: Effect.suspend(() => {
       ports.setStatus("off");
-      const saved = yield* optional(ports.loadAddress);
-      if (Option.isNone(saved) || saved.value === null) return;
-      yield* optional(ports.deleteKeys);
-      yield* cancelSaved(saved.value);
+      return optional(revokeAll()).pipe(Effect.asVoid);
     }).pipe(Effect.withSpan("mobile.sealedAlerts.stop")),
   };
 }

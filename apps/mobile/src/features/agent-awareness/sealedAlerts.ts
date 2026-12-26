@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as Schema from "effect/Schema";
 
+import { environmentCatalog } from "../../connection/catalog";
 import { runtime } from "../../lib/runtime";
 import * as MobileSecureStorage from "../../persistence/mobile-secure-storage";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -21,17 +22,22 @@ import { supportsAgentAwarenessPush } from "./capabilities";
 import { sealedAlertsNative } from "./sealedAlertsNative";
 import {
   makeSealedAlertsSetup,
-  SealedAlertsAddress,
+  SealedAlertsAddresses,
   SealedAlertsError,
   type SealedAlertsRequest,
   type SealedAlertsStatus,
   type SealedAlertsStep,
 } from "./sealedAlertsSetup";
 
-const ADDRESS_KEY = "t3code.sealed-alerts.address";
-const AddressJson = Schema.fromJsonString(SealedAlertsAddress);
-const decodeAddress = Schema.decodeOption(AddressJson);
-const encodeAddress = Schema.encodeSync(AddressJson);
+const ADDRESSES_KEY = "t3code.sealed-alerts.addresses";
+const AddressesJson = Schema.fromJsonString(SealedAlertsAddresses);
+const decodeAddresses = Schema.decodeOption(AddressesJson);
+const encodeAddresses = Schema.encodeSync(AddressesJson);
+// Early builds gave every machine this one address. It is only ever cancelled.
+const SHARED_ADDRESS_KEY = "t3code.sealed-alerts.address";
+const decodeSharedAddress = Schema.decodeOption(
+  Schema.fromJsonString(SealedAlertsAddresses.fields.cancel.value),
+);
 
 export const sealedAlertsStatusAtom = Atom.make<SealedAlertsStatus>("off").pipe(
   Atom.keepAlive,
@@ -73,27 +79,33 @@ const createSetup = (native: NonNullable<typeof sealedAlertsNative>) =>
             Effect.map((server) => server.sealedPushGateway ?? null),
             failed("read the server's settings"),
           ),
-    loadKeys: attempt("make keys", () => native.keys()),
-    deleteKeys: attempt("delete keys", () => native.deleteKeys()),
+    loadKeys: (environmentId) => attempt("make keys", () => native.keysFor(environmentId)),
+    deleteKeys: (environmentId) => attempt("delete keys", () => native.deleteKeys(environmentId)),
     createAddress: (gateway, phone) =>
       createSealedPushAddress(gateway, phone).pipe(failed("get an address")),
     cancelAddress: (gateway, address) =>
       cancelSealedPushAddress(gateway, address).pipe(failed("cancel an address")),
-    loadAddress: storage.pipe(
-      Effect.flatMap((store) => store.getItem(ADDRESS_KEY)),
-      Effect.map((saved) => (saved === null ? null : Option.getOrNull(decodeAddress(saved)))),
-      failed("load the address"),
-    ),
-    saveAddress: (address) =>
-      storage.pipe(
-        Effect.flatMap((store) =>
-          address === null
-            ? store.removeItem(ADDRESS_KEY)
-            : store.setItem(ADDRESS_KEY, encodeAddress(address)),
-        ),
-        failed("save the address"),
+    loadAddresses: storage.pipe(
+      Effect.flatMap((store) =>
+        Effect.all([store.getItem(ADDRESSES_KEY), store.getItem(SHARED_ADDRESS_KEY)]),
       ),
-    environments: () =>
+      Effect.map(([saved, shared]) => {
+        if (saved !== null) return Option.getOrNull(decodeAddresses(saved));
+        const old = shared === null ? null : Option.getOrNull(decodeSharedAddress(shared));
+        return old === null ? null : { machines: [], cancel: [old] };
+      }),
+      failed("load the addresses"),
+    ),
+    saveAddresses: (addresses) =>
+      storage.pipe(
+        Effect.flatMap((store) => store.setItem(ADDRESSES_KEY, encodeAddresses(addresses))),
+        failed("save the addresses"),
+      ),
+    known: () => {
+      const { isReady, entries } = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
+      return isReady ? new Set(entries.keys()) : null;
+    },
+    connected: () =>
       [...appAtomRegistry.get(environmentServerConfigsAtom)]
         .filter(([, config]) => config.environment.capabilities.sealedAlerts === true)
         .map(([environmentId]) => environmentId),
@@ -120,14 +132,14 @@ type Step = Setup["stop"];
 // One step at a time. Only the newest start or stop matters, so a waiting one is replaced.
 let running = false;
 let nextChange: Step | null = null;
-let shareNext = false;
+let syncNext = false;
 
 async function runSteps(steps: Setup): Promise<void> {
   if (running) return;
   running = true;
-  while (nextChange !== null || shareNext) {
-    const step = nextChange ?? steps.shareWithEnvironments;
-    if (nextChange === null) shareNext = false;
+  while (nextChange !== null || syncNext) {
+    const step = nextChange ?? steps.sync;
+    if (nextChange === null) syncNext = false;
     nextChange = null;
     // Every step reports its own failures; an exit that is not a success is a stopped runtime.
     await runtime.runPromiseExit(step);
@@ -142,10 +154,16 @@ export function startSealedAlerts(request: SealedAlertsRequest): void {
   if (setup === null || sealingServer === null) return;
   nextChange = setup.start(request);
   void runSteps(setup);
-  stopWatching ??= appAtomRegistry.subscribe(environmentServerConfigsAtom, () => {
-    shareNext = true;
+  if (stopWatching !== null) return;
+  const sync = () => {
+    syncNext = true;
     void runSteps(setup);
-  });
+  };
+  const watches = [
+    appAtomRegistry.subscribe(environmentServerConfigsAtom, sync),
+    appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, sync),
+  ];
+  stopWatching = () => watches.forEach((stop) => stop());
 }
 
 /** Call instead while the user has not allowed notifications, to know if allowing them would help. */

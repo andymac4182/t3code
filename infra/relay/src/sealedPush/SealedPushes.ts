@@ -1,4 +1,5 @@
 import {
+  RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE,
   RELAY_SEALED_PUSH_LIFETIME_SECONDS,
   type RelaySealedPushAddressRequest,
   type RelaySealedPushAddressResponse,
@@ -22,8 +23,6 @@ import * as RelayDb from "../db.ts";
 import { relaySealedPushAddresses as addresses } from "../persistence/schema.ts";
 
 const ADDRESS_LIFETIME_DAYS = 90;
-/** A phone needs one for each T3 Connect server it signs in to. The oldest make room. */
-const MAX_ADDRESSES_PER_PHONE = 16;
 const PRUNE_BATCH_SIZE = 1_000;
 
 /** Per client IP. */
@@ -116,7 +115,7 @@ const make = Effect.gen(function* () {
           .from(addresses)
           .where(eq(addresses.pushToken, input.pushToken))
           .orderBy(desc(addresses.expiresAt))
-          .offset(MAX_ADDRESSES_PER_PHONE - 1);
+          .offset(RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE - 1);
         if (surplus.length > 0) {
           yield* db.delete(addresses).where(
             inArray(

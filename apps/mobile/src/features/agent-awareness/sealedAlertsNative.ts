@@ -3,9 +3,10 @@ import { requireOptionalNativeModule } from "expo";
 import { Platform } from "react-native";
 
 interface SealedAlertsNative {
-  /** Makes the keys the first time. The private one never leaves the keychain. */
-  keys(): Promise<SealedPushKeys>;
-  deleteKeys(): Promise<void>;
+  /** One machine's keys, made the first time. The private one never leaves the keychain. */
+  keysFor(environmentId: string): Promise<SealedPushKeys>;
+  /** One machine's, or all of them. */
+  deleteKeys(environmentId: string | null): Promise<void>;
 }
 
 /** Null where the app cannot open a sealed alert: Android, and builds older than this. */

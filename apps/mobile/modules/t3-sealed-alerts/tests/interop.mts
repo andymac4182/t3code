@@ -50,18 +50,18 @@ NodeAssert.equal(run("open", phone.privateKey, other.auth, sealed), "refused", "
 
 // The same alert again, whether carried twice or sealed twice, and one that was held back.
 const minute = 60_000;
-const alert = (id: string, sentAt: number) =>
+const alert = (id: string, sentAt: number, machine = "home", keys = phone) =>
   sealPush(
     encodeAlert({
       version: 1,
       id,
       sentAt,
       expiresAt: sentAt + RELAY_SEALED_PUSH_LIFETIME_SECONDS * 1_000,
-      title: "Title",
+      title: id,
       body: "Body",
-      environmentId: EnvironmentId.make("home"),
+      environmentId: EnvironmentId.make(machine),
     }),
-    phone,
+    keys,
   );
 const first = await alert("first", 0);
 const arrivals: ReadonlyArray<readonly [number, string, string]> = [
@@ -83,6 +83,27 @@ NodeAssert.deepEqual(
   arrivals.map(([, , verdict]) => verdict),
 );
 
+// Each machine has its own keys. One that is removed from the phone keeps the keys it was given.
+const work = makeKeys();
+const fromHome = await alert("from home", 0);
+const fromWork = await alert("from work", 0, "work", work);
+const posing = await alert("from home?", 0, "home", work);
+const titles = (...machines: ReadonlyArray<readonly [string, typeof phone]>) =>
+  run(
+    "machines",
+    String(machines.length),
+    ...machines.flatMap(([machine, { privateKey, auth }]) => [machine, privateKey, auth]),
+    fromHome,
+    fromWork,
+    posing,
+  ).split("\n");
+NodeAssert.deepEqual(titles(["home", phone], ["work", work]), [
+  "from home",
+  "from work",
+  "refused",
+]);
+NodeAssert.deepEqual(titles(["home", phone]), ["from home", "refused", "refused"]);
+
 // RFC 8291, appendix A.
 const rfc = run(
   "open",
@@ -91,4 +112,4 @@ const rfc = run(
   "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN",
 );
 NodeAssert.equal(rfc, opened("When I grow up, I want to be a watermelon"));
-console.log(`ok: ${texts.length + Object.keys(damaged).length + 3 + arrivals.length} messages`);
+console.log(`ok: ${texts.length + Object.keys(damaged).length + 3 + arrivals.length + 6} messages`);

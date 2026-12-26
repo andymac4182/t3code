@@ -1,6 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Node's ECDH stands in for the phone, apart from the Web Crypto under test.
 import { describe, expect, it } from "@effect/vitest";
-import { RELAY_SEALED_PUSH_LIFETIME_SECONDS } from "@t3tools/contracts/relay";
+import {
+  RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE,
+  RELAY_SEALED_PUSH_LIFETIME_SECONDS,
+} from "@t3tools/contracts/relay";
 import { sealPush } from "@t3tools/shared/sealedPush";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -144,17 +147,41 @@ describe("Spec: Sealed push", () => {
     ),
   );
 
+  it.effect("cuts off a removed machine, however often it tries, and not the phone's others", () =>
+    story(
+      Story.do("remove one of a phone's two machines", (state) =>
+        Effect.gen(function* () {
+          const sealed = yield* sealedAlert;
+          const [removed, other] = [
+            yield* createAddress(state, iphone),
+            yield* createAddress(state, iphone),
+          ];
+          const send = (address: string) =>
+            Effect.map(post(state, "messages", { address, sealed }), (reply) => reply.status);
+          expect([yield* send(removed), yield* send(other)]).toEqual([200, 200]);
+          yield* post(state, "addresses/cancel", { address: removed });
+          state.ctx.http.apnsRequests.length = 0;
+          expect([yield* send(removed), yield* send(removed)]).toEqual([410, 410]);
+          expect(state.ctx.http.apnsRequests).toHaveLength(0);
+          expect(yield* send(other)).toBe(200);
+          expect(state.ctx.http.apnsRequests).toHaveLength(1);
+        }),
+      ),
+    ),
+  );
+
   it.effect("bounds what strangers can store and send", () =>
     story(
       Story.do("exceed each limit", (state) =>
         Effect.gen(function* () {
           const sealed = yield* sealedAlert;
           const first = yield* createAddress(state, iphone);
-          for (let count = 0; count < 16; count++) yield* createAddress(state, iphone);
+          for (let count = 0; count < RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE; count++)
+            yield* createAddress(state, iphone);
           const rows = yield* Effect.promise(() =>
             state.ctx.db.select().from(RelaySchema.relaySealedPushAddresses),
           );
-          expect(rows).toHaveLength(16);
+          expect(rows).toHaveLength(RELAY_SEALED_PUSH_ADDRESSES_PER_PHONE);
 
           for (const [path, json] of [
             ["messages", { address: first, sealed: "A".repeat(2_901) }],

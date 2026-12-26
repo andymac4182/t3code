@@ -3,13 +3,27 @@ import Foundation
 
 // `opener keys` prints a private key, its public key and a secret. `opener open <private> <secret>
 // <sealed…>` prints one line for each message. `opener news <private> <secret> <time sealed…>` says
-// which alerts are news to one phone that gets them in that order, at those times.
+// which alerts are news to one phone that gets them in that order, at those times. `opener machines
+// <count> <machine private secret…> <sealed…>` gives the title of each alert on a phone with those keys.
 let arguments = CommandLine.arguments
 if arguments[1] == "keys" {
   let key = P256.KeyAgreement.PrivateKey()
   let auth = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
   let parts = [key.rawRepresentation, key.publicKey.x963Representation, auth]
   print(parts.map(SealedAlertCrypto.encode).joined(separator: " "))
+} else if arguments[1] == "machines" {
+  let count = Int(arguments[2])!
+  let keys = try (0..<count).map { index in
+    let parts = arguments[(3 + index * 3)...]
+    return SealedAlertKeys(
+      machine: parts[parts.startIndex],
+      privateKey: try P256.KeyAgreement.PrivateKey(
+        rawRepresentation: SealedAlertCrypto.decode(parts[parts.startIndex + 1]) ?? Data()),
+      auth: SealedAlertCrypto.decode(parts[parts.startIndex + 2]) ?? Data())
+  }
+  for sealed in arguments[(3 + count * 3)...] {
+    print(SealedAlertKeys.open(sealed, with: keys)?.title ?? "refused")
+  }
 } else {
   let news = arguments[1] == "news"
   var seen: [String] = []

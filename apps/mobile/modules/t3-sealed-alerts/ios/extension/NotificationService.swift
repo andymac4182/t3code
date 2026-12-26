@@ -18,19 +18,19 @@ final class NotificationService: UNNotificationServiceExtension {
     content = request.content
     guard let sealed = request.content.userInfo["sealed"] as? String else { return complete() }
     do {
-      guard let keys = try SealedAlertKeys.load() else {
-        Self.log.error("No alert key on this phone; open T3 Code once to set alerts up again")
+      let keys = try SealedAlertKeys.load()
+      guard let alert = SealedAlertKeys.open(sealed, with: keys) else {
+        // Also what a machine gets that was removed from this phone.
+        Self.log.error("None of \(keys.count) alert keys on this phone opens an alert")
         return complete()
       }
-      let alert = try SealedAlertCrypto.open(sealed, privateKey: keys.privateKey, auth: keys.auth)
       let isNews = Self.isNews(alert)
       content = opened(alert, isNews: isNews, over: request.content)
       if isNews { return complete() }
       Self.log.notice("An alert came late or again")
       removeEarlierCopies(of: alert) { self.complete() }
     } catch {
-      // The error names a cause, never the text or the key.
-      Self.log.error("Could not open an alert: \(String(describing: error), privacy: .public)")
+      Self.log.error("Could not load the alert keys: \(String(describing: error), privacy: .public)")
       complete()
     }
   }
