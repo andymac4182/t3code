@@ -3,6 +3,11 @@ import { msg } from "gt-i18n";
 
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
 
+/** The server was updated, and its settings are from before that. */
+export const CLOUD_MACHINES_NEED_SAVING = msg(
+  "Nobody can start a new cloud machine right now. An admin has to open Machines and limits in T3 Code's settings on a computer and press Save.",
+);
+
 const REFUSALS: Readonly<Record<string, string>> = {
   limit_reached: msg("You have as many cloud machines as an admin allows."),
   budget_reached: msg("The money set aside for cloud machines this month is used up."),
@@ -11,6 +16,8 @@ const REFUSALS: Readonly<Record<string, string>> = {
   unsaved_work: msg("This machine has work that is saved nowhere else."),
   changed: msg("This machine has changed in the meantime. Check it and try again."),
   not_set_up: msg("An admin has to set up cloud machines first."),
+  settings_outdated: CLOUD_MACHINES_NEED_SAVING,
+  size_gone: msg("This size is no longer offered. Choose another one."),
   provider_refused: msg("The cloud provider refused this. An admin can see why."),
   machines_exist: msg("There are still cloud machines at this provider. Delete them first."),
   ai_refused: msg("The AI provider refused this key."),

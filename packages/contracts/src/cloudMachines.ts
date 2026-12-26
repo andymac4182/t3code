@@ -124,6 +124,8 @@ export const CloudMachineOptions = Schema.Union([
   Schema.Struct({
     available: Schema.Literal(true),
     isAdmin: Schema.optionalKey(Schema.Boolean),
+    /** An older server saved the settings: nobody starts a machine until an admin saves them again. */
+    needsSaving: Schema.optionalKey(Schema.Boolean),
     /** Null when the provider cannot pause a machine. */
     pauseKeeps: Schema.NullOr(Schema.String),
     sizes: Schema.Array(CloudMachineSize),
@@ -173,7 +175,8 @@ export const CloudMachineSettings = Schema.Struct({
         Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
       ),
       ...CloudMachineHardware,
-      usdPerHour: Schema.Number,
+      /** Null for one from an older server, while the provider does not answer. */
+      usdPerHour: Schema.NullOr(Schema.Number),
     }),
   ),
   ownSizes: Schema.Boolean,
@@ -188,6 +191,7 @@ export type CloudMachineSettings = typeof CloudMachineSettings.Type;
 /** What an admin sees. A key is never shown again, only its last characters. */
 export const CloudMachineTeam = Schema.Struct({
   settings: Schema.NullOr(CloudMachineSettings),
+  needsSaving: Schema.optionalKey(Schema.Boolean),
   provider: Schema.NullOr(
     Schema.Struct({ driver: Schema.String, keyHint: Schema.NullOr(Schema.String) }),
   ),

@@ -1,8 +1,9 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { CloudMachine } from "@t3tools/contracts/cloudMachines";
+import { type CloudMachine, CloudMachineTeam } from "@t3tools/contracts/cloudMachines";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -23,6 +24,8 @@ import {
 import { type CloudMachineQuestion, deleteCloudMachine } from "./cloudMachinesQuestions.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import { setManagedRelaySession } from "./managedRelayState.ts";
+
+const decodeTeam = Schema.decodeSync(CloudMachineTeam);
 
 const machine = (id: string, state = "running"): CloudMachine => ({
   id,
@@ -165,6 +168,43 @@ describe("cloud machines", () => {
       yield* TestClock.adjust("20 seconds");
       expect(yield* Fiber.join(waiting)).toMatchObject({ code: "not_linked_yet" });
     }).pipe(Effect.provide(relay));
+  });
+
+  it("shows an admin settings that an older server saved, and says what to do", () => {
+    const settings = {
+      image: { kind: "template" as const, ref: "team/t3" },
+      sizes: {
+        standard: { values: { cpus: 4 }, cpus: 4, memoryGb: 8, diskGb: null, usdPerHour: null },
+      },
+      ownSizes: false,
+      repositories: ["github.com/example/*"],
+      worktreesPerMachine: 1,
+      limits: {
+        runningPerUser: null,
+        running: null,
+        monthlyUsd: null,
+        usdPerHour: null,
+        monthlyAiTokens: null,
+        monthlyAiTokensPerMachine: null,
+      },
+      idleMinutes: 30,
+      keepDays: 7,
+    };
+    const team = decodeTeam({
+      settings,
+      needsSaving: true,
+      provider: null,
+      github: null,
+      ai: {},
+      aiTokensThisMonth: 0,
+      bookedThisMonthUsd: 0,
+      unknownMachines: 0,
+      offers: { providers: [], ai: [] },
+    });
+    expect([team.needsSaving, team.settings?.sizes["standard"]?.usdPerHour]).toEqual([true, null]);
+    const text = (code: string) => new CloudMachinesRefusedError({ code, work: [] }).message;
+    expect(text("settings_outdated")).toMatch(/An admin has to open Machines and limits/);
+    expect(text("size_gone")).toMatch(/Choose another one/);
   });
 
   it("keeps the list as it is when nothing changed", () => {

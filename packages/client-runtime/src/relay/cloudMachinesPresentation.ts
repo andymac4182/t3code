@@ -136,13 +136,19 @@ export function cloudMachineHardwareText({ cpus, memoryGb, diskGb }: Hardware, m
 
 /** The same, and what it costs when it costs something. */
 export function cloudMachineSizeText(
-  { estimatedUsdPerHour, ...hardware }: Omit<CloudMachineSize, "name">,
+  {
+    estimatedUsdPerHour,
+    ...hardware
+  }: Omit<CloudMachineSize, "name" | "estimatedUsdPerHour"> & {
+    readonly estimatedUsdPerHour: number | null;
+  },
   locale: string | undefined,
   m: M,
 ): string {
   const size = cloudMachineHardwareText(hardware, m);
+  if (estimatedUsdPerHour === null || estimatedUsdPerHour === 0) return size;
   const price = formatUsd(estimatedUsdPerHour, locale);
-  return estimatedUsdPerHour === 0 ? size : m(msg`${{ size }}, about ${{ price }} an hour`);
+  return m(msg`${{ size }}, about ${{ price }} an hour`);
 }
 
 const SIZE_INPUTS = {

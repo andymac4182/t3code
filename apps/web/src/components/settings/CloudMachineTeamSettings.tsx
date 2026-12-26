@@ -104,9 +104,11 @@ export function CloudMachineTeamSettings({ accountId }: { readonly accountId: st
             description={
               team.provider === null
                 ? gt`Connect a cloud provider first.`
-                : team.settings === null
-                  ? gt`Choose what machines start with, and which repositories they may open. Nobody can start one before that.`
-                  : gt`What machines start with, which repositories they may open, their sizes and what they may cost.`
+                : team.needsSaving === true
+                  ? gt`Your server was updated. Open this, check the sizes and press Save, so that people can start machines again.`
+                  : team.settings === null
+                    ? gt`Choose what machines start with, and which repositories they may open. Nobody can start one before that.`
+                    : gt`What machines start with, which repositories they may open, their sizes and what they may cost.`
             }
             control={
               <EditButton

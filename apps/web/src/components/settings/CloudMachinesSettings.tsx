@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
+  CLOUD_MACHINES_NEED_SAVING,
   cloudMachineDetailText,
   cloudMachineName,
   cloudMachineStatusText,
@@ -88,7 +89,7 @@ function CloudMachinesSection({
     () => ({ machines: null, error: null }),
   );
   const shown = showsAll ? machines : machines?.slice(0, SHOWN_AT_FIRST);
-  const { idleMinutes, pauseKeeps } = options;
+  const { idleMinutes, pauseKeeps, needsSaving = false } = options;
   return (
     <SettingsSection
       {...searchableSetting("cloud-machines")}
@@ -98,12 +99,22 @@ function CloudMachinesSection({
           : gt`Machines your server starts for you. All your devices see the same ones, and one that nobody uses for ${{ minutes: idleMinutes }} minutes is paused.`
       }
       headerAction={
-        <Button size="xs" variant="ghost-muted" onClick={() => setCreating(true)}>
+        <Button
+          size="xs"
+          variant="ghost-muted"
+          disabled={needsSaving}
+          onClick={() => setCreating(true)}
+        >
           <PlusIcon aria-hidden />
           <T>New machine</T>
         </Button>
       }
     >
+      {needsSaving ? (
+        <p role="status" className="px-3 py-2.5 text-xs text-warning-foreground sm:px-4">
+          {m(CLOUD_MACHINES_NEED_SAVING)}
+        </p>
+      ) : null}
       {error === null ? null : (
         <p role="alert" className="px-3 py-2.5 text-xs text-destructive sm:px-4">
           {errorDisplayMessage(error, m)}
