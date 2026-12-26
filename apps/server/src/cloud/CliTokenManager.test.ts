@@ -21,10 +21,14 @@ import * as ExternalLauncher from "../process/externalLauncher.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 
 const TEST_ENV = {
+  T3CODE_RELAY_URL: "https://relay.example.test",
   T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==",
   T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_client_test",
   T3CODE_HOSTED_APP_URL: "https://hosted.example.test",
 };
+
+const TEST_SERVER =
+  "https://relay.example.test|https://clerk.example.test/oauth/token|oauth_client_test";
 
 interface RecordedTokenRequest {
   readonly url: string;
@@ -112,7 +116,12 @@ const tokenRequests = (requests: ReadonlyArray<RecordedTokenRequest>) =>
   requests.filter((request) => request.url.endsWith("/oauth/token"));
 
 const expiredStoredToken = new TextEncoder().encode(
-  JSON.stringify({ accessToken: "expired", refreshToken: "refresh-token-1", expiresAtEpochMs: 0 }),
+  JSON.stringify({
+    accessToken: "expired",
+    refreshToken: "refresh-token-1",
+    expiresAtEpochMs: 0,
+    server: TEST_SERVER,
+  }),
 );
 
 const layerSeededSecretStore = ServerSecretStore.layer.pipe(
@@ -130,6 +139,7 @@ const layerSeededSecretStore = ServerSecretStore.layer.pipe(
 const provideRefreshManager = (
   httpClient: HttpClient.HttpClient,
   secrets: Layer.Layer<ServerSecretStore.ServerSecretStore> = layerSeededSecretStore,
+  env: Record<string, string> = TEST_ENV,
 ) =>
   Effect.provide(
     CliTokenManager.layer.pipe(
@@ -142,9 +152,61 @@ const provideRefreshManager = (
           NodeCrypto.layer,
         ),
       ),
-      Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env: TEST_ENV }))),
+      Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
     ),
   );
+
+const nothingAsked = HttpClient.make((request) => Effect.die(`asked ${request.url}`));
+
+it.effect.each([
+  { setting: "relay", env: { T3CODE_RELAY_URL: "https://other.example.test" } },
+  {
+    setting: "sign-in",
+    // clerk.other.test
+    env: { T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsub3RoZXIudGVzdCQ=" },
+  },
+  { setting: "client", env: { T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "other_client" } },
+])("never uses a sign-in after the $setting setting changed", ({ env }) =>
+  Effect.gen(function* () {
+    const manager = yield* CliTokenManager.CloudCliTokenManager;
+    assert.isTrue(Option.isNone(yield* manager.getExisting));
+    assert.isFalse(yield* manager.hasCredential);
+  }).pipe(provideRefreshManager(nothingAsked, layerSeededSecretStore, { ...TEST_ENV, ...env })),
+);
+
+it.effect("saves the server with the sign-in, and reads it back only for that server", () =>
+  Effect.gen(function* () {
+    const manager = yield* CliTokenManager.CloudCliTokenManager;
+    yield* manager.store({
+      accessToken: "access",
+      refreshToken: "refresh",
+      expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+    });
+    const token = Option.getOrThrow(yield* manager.getExisting);
+    assert.equal(token.accessToken, "access");
+    assert.equal(token.server, TEST_SERVER);
+  }).pipe(provideRefreshManager(nothingAsked)),
+);
+
+it.each([
+  { saved: undefined, linked: null, current: "https://t3|a|b", valid: true },
+  { saved: undefined, linked: "https://t3", current: "https://t3|a|b", valid: true },
+  { saved: undefined, linked: "https://own", current: "https://t3|a|b", valid: false },
+  { saved: undefined, linked: "https://own", current: "https://own|a|b", valid: false },
+  { saved: undefined, linked: null, current: "https://own|a|b", valid: false },
+  { saved: "https://own|a|b", linked: null, current: "https://t3|a|b", valid: false },
+])(
+  "a sign-in saved for $saved on a machine linked to $linked works at $current: $valid",
+  ({ saved, linked, current, valid }) => {
+    assert.equal(
+      CliTokenManager.isSignInFor(saved, current, {
+        build: "https://t3|a|b",
+        linkedRelayUrl: linked,
+      }),
+      valid,
+    );
+  },
+);
 
 it.effect(
   "persists rotated credentials under the lock despite shutdown, while queued callers can cancel",

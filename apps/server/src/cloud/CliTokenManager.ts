@@ -30,7 +30,10 @@ import { buildConnectAuthorizeRequestUrl } from "@t3tools/shared/connectAuth";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import { RELAY_URL_SECRET } from "./config.ts";
 import {
+  buildTimeCliSignInServer,
+  cliSignInServerConfig,
   cloudCliOAuthConfig,
   hostedAppUrlConfig,
   type CloudCliOAuthConfig,
@@ -127,6 +130,8 @@ const PersistedToken = Schema.Struct({
   refreshToken: Schema.String,
   expiresAtEpochMs: Schema.Number,
   identity: Schema.optional(Schema.String),
+  /** Whose sign-in this is (`cliSignInServerConfig`). Older versions did not save it. */
+  server: Schema.optionalKey(Schema.String),
 });
 export type PersistedToken = typeof PersistedToken.Type;
 
@@ -470,6 +475,22 @@ export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_author
   },
 );
 
+/**
+ * Whether a saved sign-in may be sent to `current`. One without a server was most likely for the
+ * server the build came with, so it stays valid only there, and not on a machine linked elsewhere.
+ *
+ * @public
+ */
+export const isSignInFor = (
+  saved: string | undefined,
+  current: string,
+  older: { readonly build: string | null; readonly linkedRelayUrl: string | null },
+): boolean =>
+  saved === undefined
+    ? current === older.build &&
+      (older.linkedRelayUrl === null || current.startsWith(`${older.linkedRelayUrl}|`))
+    : saved === current;
+
 /** @public */
 export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
@@ -484,7 +505,8 @@ export const make = Effect.gen(function* () {
   const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
   const semaphore = yield* Semaphore.make(1);
   const persist = Effect.fn("cloud.cli_token.persist")(function* (token: PersistedToken) {
-    const encoded = yield* encodePersistedToken(token);
+    const server = yield* cliSignInServerConfig;
+    const encoded = yield* encodePersistedToken({ ...token, server });
     yield* secrets.set(CLOUD_CLI_OAUTH_TOKEN_SECRET, stringToBytes(encoded));
     return token;
   });
@@ -498,7 +520,17 @@ export const make = Effect.gen(function* () {
   const read = Effect.fn("cloud.cli_token.read")(function* () {
     const encoded = yield* secrets.get(CLOUD_CLI_OAUTH_TOKEN_SECRET);
     if (Option.isNone(encoded)) return Option.none<PersistedToken>();
-    return Option.some(yield* decodePersistedToken(bytesToString(encoded.value)));
+    const token = yield* decodePersistedToken(bytesToString(encoded.value));
+    const current = yield* cliSignInServerConfig.pipe(Effect.option);
+    if (Option.isNone(current)) return Option.none<PersistedToken>();
+    const linkedRelayUrl =
+      token.server === undefined ? yield* secrets.get(RELAY_URL_SECRET) : Option.none();
+    return isSignInFor(token.server, current.value, {
+      build: buildTimeCliSignInServer(),
+      linkedRelayUrl: Option.getOrNull(Option.map(linkedRelayUrl, bytesToString)),
+    })
+      ? Option.some(token)
+      : Option.none<PersistedToken>();
   });
 
   const refresh = Effect.fn("cloud.cli_token.refresh")(function* (token: PersistedToken) {

@@ -206,4 +206,27 @@ export function makeCloudCliOAuthConfig({
 
 export const cloudCliOAuthConfig = makeCloudCliOAuthConfig();
 
+const cliSignInServer = (
+  relayUrl: string,
+  { tokenEndpoint, clientId }: Pick<CloudCliOAuthConfig, "tokenEndpoint" | "clientId">,
+) => `${relayUrl}|${tokenEndpoint}|${clientId}`;
+
+/** Everything that receives a CLI sign-in, as one name. A sign-in saved for another must not go there. */
+export const cliSignInServerConfig = Config.all({
+  relayUrl: relayUrlConfig,
+  oauth: cloudCliOAuthConfig,
+}).pipe(Config.map(({ relayUrl, oauth }) => cliSignInServer(relayUrl, oauth)));
+
+/** The server this build came with, or null for a build without one. */
+export function buildTimeCliSignInServer(): string | null {
+  const relayUrl = normalizeSecureRelayUrl(buildTimeRelayUrl);
+  if (relayUrl === null || !buildTimeClerkPublishableKey || !buildTimeClerkCliOAuthClientId) {
+    return null;
+  }
+  return cliSignInServer(relayUrl, {
+    tokenEndpoint: `${clerkFrontendApiUrlFromPublishableKey(buildTimeClerkPublishableKey)}/oauth/token`,
+    clientId: buildTimeClerkCliOAuthClientId,
+  });
+}
+
 export { hasCloudPublicConfig };
