@@ -103,6 +103,11 @@ export interface SealedAlertsPorts<R> {
   readonly connected: () => ReadonlyArray<EnvironmentId>;
   /** Every environment on this phone, connected or not. Null until they have loaded. */
   readonly known: () => ReadonlySet<EnvironmentId> | null;
+  /**
+   * Every environment linked to the signed-in account. Null until the server has listed them. This
+   * phone keeps an environment that was unlinked elsewhere, so `known` does not tell.
+   */
+  readonly linked: () => ReadonlySet<string> | null;
   readonly send: (
     environmentId: EnvironmentId,
     phone: SealedAlertsPhone,
@@ -122,6 +127,19 @@ const addressesOf = (machine: Machine): ReadonlyArray<Address> => [
   { gateway: machine.gateway, address: machine.address },
   ...(machine.previous === null ? [] : [machine.previous]),
 ];
+
+/** Runs `run` when the account's machines differ from last time, not on each check of their status. */
+export function whenLinksChange(linked: SealedAlertsPorts<never>["linked"], run: () => void) {
+  let last: string | null = null;
+  return () => {
+    const now = linked();
+    if (now === null) return;
+    const key = [...now].sort().join("\n");
+    if (key === last) return;
+    last = key;
+    run();
+  };
+}
 
 /**
  * Lets the user's machines alert this phone through a server that cannot read the alerts. Each
@@ -158,14 +176,14 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
     }
   });
 
-  /** Cuts off machines that left this phone, or were on another server. */
+  /** Cuts off machines that left this phone or the account, or were on another server. */
   const dropRemoved = Effect.fn("mobile.sealedAlerts.dropRemoved")(function* (
     saved: SealedAlertsAddresses,
   ) {
-    const known = ports.known();
+    const lists = [ports.known(), ports.linked()];
     const removed = saved.machines.filter(
-      (machine) =>
-        machine.server !== ports.server || (known !== null && !known.has(machine.environmentId)),
+      ({ server, environmentId }) =>
+        server !== ports.server || lists.some((list) => list !== null && !list.has(environmentId)),
     );
     if (removed.length === 0) return saved;
     const next = {
@@ -183,15 +201,18 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
 
   /** Gives each connected machine what it lacks, and takes back what a removed one had. */
   const sync = Effect.fn("mobile.sealedAlerts.sync")(function* () {
-    if (current === null) return;
-    const { request, gateway } = current;
     let saved = yield* dropRemoved(yield* load);
+    if (current === null) return yield* cancelUnused(saved);
+    const { request, gateway } = current;
+    const linked = ports.linked();
     const now = yield* Clock.currentTimeMillis;
     const waiting: Array<{ readonly machine: Machine; readonly value: SealedAlertsPhone }> = [];
     let missing = false;
     for (const environmentId of ports.connected()) {
       const held = saved.machines.find((machine) => machine.environmentId === environmentId);
       let machine = held;
+      // One that was unlinked can still be connected, over the local network for example.
+      if (held === undefined && linked?.has(environmentId) !== true) continue;
       if (
         held === undefined ||
         held.gateway !== gateway ||
@@ -262,7 +283,10 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
     }
     yield* cancelUnused(saved);
     working = !missing;
-    ports.setStatus(missing ? "failed" : "ready");
+    // Until the server has listed the machines, a new one still waits for its address.
+    if (missing || linked !== null || saved.machines.length > 0) {
+      ports.setStatus(missing ? "failed" : "ready");
+    }
   });
 
   const revokeAll = Effect.fn("mobile.sealedAlerts.revokeAll")(function* () {
@@ -301,7 +325,7 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
   );
 
   return {
-    /** Repeat it whenever a machine connects or leaves this phone. */
+    /** Repeat it whenever a machine connects, or leaves this phone or the account. */
     sync: optional(sync()).pipe(Effect.asVoid),
     /** Signed in, but not allowed to notify yet. */
     check: optional(ports.serverGateway).pipe(

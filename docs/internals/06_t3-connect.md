@@ -233,8 +233,11 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
   Apple's filtering entitlement, which the app does not have. The relay also asks Apple not to keep a
   push past the hour that an alert is news. A phone or machine whose clock is an hour wrong marks
   good alerts as late.
-- **Removing a machine ends its alerts, and only its own.** When a machine leaves the phone, the phone
-  deletes that machine's keys and cancels its address. Until the relay can be reached to cancel it,
+- **Removing a machine ends its alerts, and only its own.** When a machine is removed from the phone,
+  or unlinked from the account anywhere, the phone deletes that machine's keys and cancels its address.
+  The phone finds out about an unlink when it next lists the account's machines, which it does each
+  time the app opens. Only a machine on that list gets an address, so one paired directly and never
+  linked to this account does not alert the phone. Until the relay can be reached to cancel it,
   an alert from there shows only the relay's text. An alert must also name the machine whose key
   opened it, so no machine can pose as another.
 - **A phone takes alerts from 32 machines.** The relay keeps 64 addresses for a phone and drops the

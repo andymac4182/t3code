@@ -12,6 +12,7 @@ import {
   SealedAlertsError,
   type SealedAlertsRequest,
   type SealedAlertsStatus,
+  whenLinksChange,
 } from "./sealedAlertsSetup";
 
 const GATEWAY = "https://push.example.test";
@@ -48,6 +49,7 @@ function world() {
     keys: new Set<EnvironmentId>(),
     connected: [HOME] as Array<EnvironmentId>,
     known: null as ReadonlySet<EnvironmentId> | null,
+    linked: new Set([HOME, WORK]) as ReadonlySet<EnvironmentId> | null,
     received: [] as Array<readonly [EnvironmentId, SealedAlertsPhone]>,
     statuses: [] as Array<SealedAlertsStatus>,
     failing: new Set<keyof typeof STEPS>(),
@@ -91,6 +93,7 @@ function world() {
       saveAddresses: (addresses) => Effect.sync(() => void (state.saved = addresses)),
       connected: () => state.connected,
       known: () => state.known,
+      linked: () => state.linked,
       send: (environmentId, phone) =>
         step("send", () => void state.received.push([environmentId, phone])),
       setStatus: (status) => state.statuses.push(status),
@@ -261,6 +264,59 @@ describe("sealed alerts setup", () => {
     }),
   );
 
+  it.effect("cuts off a machine that was unlinked elsewhere, even while it is connected", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      const setup = launch();
+      state.connected = [HOME, WORK];
+      state.known = new Set([HOME, WORK]);
+      yield* setup.start(request());
+      state.linked = new Set([HOME]);
+      yield* setup.sync;
+      yield* setup.sync;
+      expect([...state.keys]).toEqual([HOME]);
+      expect(state.addresses).toEqual([addressNumber(1)]);
+      expect(state.received).toHaveLength(2);
+
+      // Linked again, it gets new ones.
+      state.linked = new Set([HOME, WORK]);
+      yield* setup.sync;
+      expect(state.addresses).toEqual([addressNumber(1), addressNumber(3)]);
+      expect(state.received.at(-1)).toMatchObject([WORK, { address: addressNumber(3) }]);
+    }),
+  );
+
+  it.effect("cuts off an unlinked machine even when the server's settings cannot be read", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      yield* launch().start(request());
+      state.failing.add("discover");
+      state.linked = new Set();
+      const setup = launch();
+      yield* setup.start(request());
+      yield* setup.sync;
+      expect([state.keys.size, state.addresses]).toEqual([0, []]);
+    }),
+  );
+
+  it.effect("waits for the account's list before it gives a new machine anything", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      const setup = launch();
+      state.linked = null;
+      yield* setup.start(request());
+      expect([state.received, state.statuses]).toEqual([[], ["setting-up"]]);
+      state.linked = new Set([HOME]);
+      yield* setup.sync;
+      expect(state.received).toHaveLength(1);
+      // A later launch that cannot list them yet keeps what the machine has.
+      state.linked = null;
+      yield* launch().start(request());
+      expect(state.addresses).toEqual([addressNumber(1)]);
+      expect(state.statuses.at(-1)).toBe("ready");
+    }),
+  );
+
   it.effect("removes nothing while the list of machines is still loading", () =>
     Effect.gen(function* () {
       const { state, launch } = world();
@@ -294,6 +350,7 @@ describe("sealed alerts setup", () => {
       state.connected = Array.from({ length: MAX_SEALED_ALERTS_MACHINES + 3 }, (_, index) =>
         EnvironmentId.make(`machine-${index}`),
       );
+      state.linked = new Set(state.connected);
       yield* launch().start(request());
       expect(state.received).toHaveLength(MAX_SEALED_ALERTS_MACHINES);
       yield* TestClock.adjust(8 * DAY);
@@ -317,4 +374,27 @@ describe("sealed alerts setup", () => {
       expect(state.statuses.at(-1)).toBe("off");
     }),
   );
+});
+
+describe("whenLinksChange", () => {
+  it("notices the last machine being unlinked, and ignores a list that is loading or the same", () => {
+    let linked: ReadonlySet<string> | null = null;
+    let runs = 0;
+    const check = whenLinksChange(
+      () => linked,
+      () => runs++,
+    );
+    const runsAfter = (next: ReadonlySet<string> | null) => {
+      linked = next;
+      check();
+      return runs;
+    };
+    // A first list can already be empty.
+    expect(runsAfter(null)).toBe(0);
+    expect(runsAfter(new Set())).toBe(1);
+    expect(runsAfter(new Set([HOME, WORK]))).toBe(2);
+    expect(runsAfter(null)).toBe(2);
+    expect(runsAfter(new Set([WORK, HOME]))).toBe(2);
+    expect(runsAfter(new Set())).toBe(3);
+  });
 });

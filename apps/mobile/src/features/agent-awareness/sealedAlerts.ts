@@ -15,6 +15,7 @@ import { environmentCatalog } from "../../connection/catalog";
 import { runtime } from "../../lib/runtime";
 import * as MobileSecureStorage from "../../persistence/mobile-secure-storage";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { relayEnvironmentDiscovery } from "../../state/relay";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { launchConnectServerRecord } from "../cloud/connectServerRecord";
 import { buildRelayUrl } from "../cloud/publicConfig";
@@ -27,6 +28,7 @@ import {
   type SealedAlertsRequest,
   type SealedAlertsStatus,
   type SealedAlertsStep,
+  whenLinksChange,
 } from "./sealedAlertsSetup";
 
 const ADDRESSES_KEY = "t3code.sealed-alerts.addresses";
@@ -67,6 +69,11 @@ const failed = (step: SealedAlertsStep) =>
 const attempt = <A>(step: SealedAlertsStep, run: () => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: (cause) => new SealedAlertsError({ step, cause }) });
 
+function linked(): ReadonlySet<string> | null {
+  const { listed, environments } = appAtomRegistry.get(relayEnvironmentDiscovery.stateValueAtom);
+  return listed ? new Set(environments.keys()) : null;
+}
+
 const createSetup = (native: NonNullable<typeof sealedAlertsNative>) =>
   makeSealedAlertsSetup<HttpClient.HttpClient | MobileSecureStorage.MobileSecureStorage>({
     server: sealingServer?.url ?? "",
@@ -105,6 +112,7 @@ const createSetup = (native: NonNullable<typeof sealedAlertsNative>) =>
       const { isReady, entries } = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
       return isReady ? new Set(entries.keys()) : null;
     },
+    linked,
     connected: () =>
       [...appAtomRegistry.get(environmentServerConfigsAtom)]
         .filter(([, config]) => config.environment.capabilities.sealedAlerts === true)
@@ -160,6 +168,10 @@ export function startSealedAlerts(request: SealedAlertsRequest): void {
     void runSteps(setup);
   };
   const watches = [
+    appAtomRegistry.subscribe(
+      relayEnvironmentDiscovery.stateValueAtom,
+      whenLinksChange(linked, sync),
+    ),
     appAtomRegistry.subscribe(environmentServerConfigsAtom, sync),
     appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, sync),
   ];
