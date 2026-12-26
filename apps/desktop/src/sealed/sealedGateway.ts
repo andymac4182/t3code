@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- a loopback HTTP listener in front of Node's own HTTP/2 client.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- a loopback HTTP listener in front of Node's own HTTP/2 client.
 // The loopback address through which the app's windows reach one machine over sealed connections,
 // as an SSH tunnel's local port does. Requests, pictures and WebSockets need nothing else.
 import * as NodeCrypto from "node:crypto";
@@ -9,7 +9,7 @@ import type * as NodeStream from "node:stream";
 
 import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import type { KnownAddresses } from "./sealedAddresses.ts";
-import type { SealedConnectionOptions } from "./sealedConnection.ts";
+import { endedInSilence, type SealedConnectionOptions } from "./sealedConnection.ts";
 import { openBestWay, openDirectWay, watchNetwork, type Way } from "./sealedWays.ts";
 
 const HOP_BY_HOP = new Set([
@@ -35,6 +35,11 @@ type Lane = "sockets" | "requests";
 const LANES: readonly Lane[] = ["sockets", "requests"];
 /** For a connection to answer after this computer changed networks. */
 const STILL_THERE_MS = 3_000;
+/**
+ * Somebody on the network can let a direct connection open and then swallow it, again and again.
+ * After one that died without a word the server's way comes first for so long.
+ */
+const SERVER_FIRST_MS = 5 * 60_000;
 
 type Request = (
   session: NodeHttp2.ClientHttp2Session,
@@ -85,6 +90,8 @@ export async function openSealedGateway(
   /** Connections whose machine said that it unpacks bodies. */
   const unpacking = new WeakSet<NodeHttp2.ClientHttp2Session>();
   let closed = false;
+  let serverFirstUntil = 0;
+  const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
 
   const known = () => {
     const { invite: _spent, ...rest } = options;
@@ -110,6 +117,7 @@ export async function openSealedGateway(
       );
       sessions.set(http, new Set());
       http.once("close", () => {
+        if (direct && endedInSilence(http)) serverFirstUntil = Date.now() + SERVER_FIRST_MS;
         sessions.delete(http);
         forget();
       });
@@ -155,7 +163,7 @@ export async function openSealedGateway(
     if (current !== undefined) return current;
     const opening = use(
       lane,
-      openBestWay(known(), addresses.get(), (better) => improve(lane, better)),
+      openBestWay(known(), addresses.get(), (better) => improve(lane, better), serverFirst()),
     );
     // A window that comes back wants both, and two at once cost no more time than one.
     if (invite === undefined)
@@ -177,13 +185,15 @@ export async function openSealedGateway(
     Promise.all(
       LANES.map(async (lane) => {
         const way = await lanes.get(lane)?.catch(() => undefined);
-        if (way === undefined || way.direct || invite !== undefined) return;
+        if (way === undefined || way.direct || invite !== undefined || serverFirst()) return;
         const better = await openDirectWay(known(), addresses.get()).catch(() => undefined);
         if (better !== undefined) improve(lane, better);
       }),
     );
 
   const stopWatching = watchNetwork(() => {
+    // Another network, or the same after a while, has others on it.
+    serverFirstUntil = 0;
     for (const http of sessions.keys()) {
       if (http.destroyed) continue;
       const late = setTimeout(() => http.destroy(), STILL_THERE_MS);

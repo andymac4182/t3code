@@ -71,6 +71,6 @@ it("tells the machine that a connection comes from a link it made", () => {
     invite: { secret: "a link", name: "Test" },
   };
   expect(passFor(options, Buffer.from("hello"))).toBe(
-    "SW72-o8XLhB0SZZtBMXnNBklpWBbCzeBaR6RClubDkE",
+    "ge4UpCYHF0eHbYJTi9nOi-aKwfv4wOSC0gHY3T0PAmY",
   );
 });

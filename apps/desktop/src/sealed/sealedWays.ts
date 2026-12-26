@@ -54,14 +54,25 @@ export async function openDirectWay(
 /**
  * The best way that works now. The server's starts a moment later, so that a machine on the same
  * network is reached without it. Where that one comes first all the same, a direct one that opens
- * after it is handed to `onBetter`.
+ * after it is handed to `onBetter`. With `serverFirst` a direct one is only for when the server's
+ * does not open.
  */
 export function openBestWay(
   options: SealedConnectionOptions,
   addresses: readonly string[],
   onBetter: (way: Way) => void,
+  serverFirst = false,
 ): Promise<Way> {
   if (options.machine.hostname === "") return openDirectWay(options, addresses);
+  if (serverFirst) {
+    return openSealedConnection(options).then(
+      (connection) => ({ connection, direct: false }),
+      (error: unknown) =>
+        openDirectWay(options, addresses).catch(() => {
+          throw error;
+        }),
+    );
+  }
   return new Promise((resolve, reject) => {
     let opened = false;
     const take = (way: Way) => {

@@ -967,12 +967,12 @@ const encryptionListenCommand = Command.make("listen", {
   ...projectLocationFlags,
   address: Argument.String("address").pipe(
     Argument.withDescription(
-      "`off`, or an address and a port of this machine, such as `0.0.0.0:7443` for all it has.",
+      "`off`, or an address and a port of this machine, such as `0.0.0.0:7443` for all it has. For a computer that travels, take its Tailscale address or `off`.",
     ),
   ),
 }).pipe(
   Command.withDescription(
-    "Choose where devices on this machine's own networks reach it without the T3 Connect server.",
+    "Choose where devices on this machine's network reach it without the T3 Connect server. On a café's or a hotel's Wi-Fi, strangers there can try too.",
   ),
   Command.withHandler((flags) =>
     runCloudCommand(
@@ -993,7 +993,7 @@ const encryptionListenCommand = Command.make("listen", {
         yield* Console.log(
           listen === ""
             ? "Encrypted connections come through T3 Connect only."
-            : `Encrypted connections also come to ${listen}, once they are on.`,
+            : `Encrypted connections also come to ${listen}, once they are on.\n\nOn a café's or a hotel's Wi-Fi, strangers there can try to connect too. They can't get in or read anything, but they can keep this machine busy. For a computer that travels, take its Tailscale address, or turn this off with \`t3 connect encryption listen off\`.`,
         );
       }),
     ),

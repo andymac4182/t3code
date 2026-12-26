@@ -22,7 +22,8 @@ const TICKET_HEADER = "x-sealed-ticket";
 /** The server between has no place left for this machine. */
 const ERROR_HEADER = "agent-uplink-error";
 const NO_PLACE_LEFT = "busy";
-const PASS_LABEL = "agentuplink-sealed-pass-0\0";
+const PASS_LABEL = "agentuplink-sealed-pass-1\0";
+const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
 const ALPN = "agentuplink-sealed/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
 const OPEN_TIMEOUT_MS = 15_000;
@@ -97,10 +98,8 @@ function publicPoint(privateKey: NodeCrypto.KeyObject): Buffer {
  */
 export function passFor(options: SealedConnectionOptions, first: Buffer): string {
   const known = options.invite?.secret ?? publicPoint(readAppKey(options.appKey));
-  return NodeCrypto.createHmac("sha256", NodeCrypto.createHash("sha256").update(known).digest())
-    .update(PASS_LABEL)
-    .update(first)
-    .digest("base64url");
+  const key = NodeCrypto.createHash("sha256").update(PASS_KEY_LABEL).update(known).digest();
+  return NodeCrypto.createHmac("sha256", key).update(PASS_LABEL).update(first).digest("base64url");
 }
 
 function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
@@ -427,6 +426,10 @@ async function openOnce(
   }
 }
 
+/** Connections that were open and then answered no more, without a word. */
+const silent = new WeakSet<NodeHttp2.ClientHttp2Session>();
+export const endedInSilence = (session: NodeHttp2.ClientHttp2Session) => silent.has(session);
+
 function openHttp(stream: NodeStream.Duplex, carrier: Carrier): NodeHttp2.ClientHttp2Session {
   const session = NodeHttp2.connect("https://machine.invalid", {
     createConnection: () => stream,
@@ -441,7 +444,10 @@ function openHttp(stream: NodeStream.Duplex, carrier: Carrier): NodeHttp2.Client
   // A link that dies without a word, as when a laptop sleeps, is only seen by asking.
   const pings = setInterval(() => {
     if (session.destroyed) return;
-    const late = setTimeout(() => session.destroy(), PING_TIMEOUT_MS);
+    const late = setTimeout(() => {
+      silent.add(session);
+      session.destroy();
+    }, PING_TIMEOUT_MS);
     session.ping(() => clearTimeout(late));
   }, PING_INTERVAL_MS);
   session.once("close", () => {

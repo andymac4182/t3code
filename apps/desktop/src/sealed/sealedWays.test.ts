@@ -14,7 +14,7 @@ import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
 import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
 import { MACHINE, OTHER_MACHINE, type TestKey } from "./testKeys.ts";
-import { openDirectWay } from "./sealedWays.ts";
+import { openBestWay, openDirectWay } from "./sealedWays.ts";
 
 const ends: Array<() => void> = [];
 afterEach(() => {
@@ -128,4 +128,19 @@ it("serves the app's windows with no server between, and learns where the machin
   while (answer !== "answered /two") answer = await ask("/two");
   expect(first.requests).toEqual(["/one"]);
   expect(next.requests).toEqual(["/two"]);
+});
+
+it("goes the machine's own way after the server's where that comes first, and not without it", async () => {
+  const home = await machine(MACHINE);
+  // Nobody listens at port 1, as when the server cannot be reached.
+  const options = {
+    machine: { hostname: "127.0.0.1:1", key: MACHINE.digest },
+    appKey: generateAppKey(),
+  };
+  const way = await openBestWay(options, [home.address], () => undefined, true);
+  ends.push(() => way.connection.http.destroy());
+  expect(way.direct).toBe(true);
+  await expect(openBestWay(options, [], () => undefined, true)).rejects.toMatchObject({
+    failure: "unreachable",
+  });
 });
