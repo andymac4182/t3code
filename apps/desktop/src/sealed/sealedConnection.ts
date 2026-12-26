@@ -408,15 +408,22 @@ async function openOnce(
   }
 }
 
-function openHttp(stream: NodeStream.Duplex, carrier: Carrier): NodeHttp2.ClientHttp2Session {
+export function openHttp(
+  stream: NodeStream.Duplex,
+  carrier: Pick<NodeStream.Duplex, "destroy">,
+): NodeHttp2.ClientHttp2Session {
   const session = NodeHttp2.connect("https://machine.invalid", {
     createConnection: () => stream,
     settings: { enablePush: false, initialWindowSize: STREAM_WINDOW },
   });
   session.on("error", () => undefined);
-  session.once("connect", () => session.setLocalWindowSize(CONNECTION_WINDOW));
+  // Both throw on a session that was put away first, and nothing is there to catch it.
+  session.once("connect", () => {
+    if (!session.destroyed) session.setLocalWindowSize(CONNECTION_WINDOW);
+  });
   // A link that dies without a word, as when a laptop sleeps, is only seen by asking.
   const pings = setInterval(() => {
+    if (session.destroyed) return;
     const late = setTimeout(() => session.destroy(), PING_TIMEOUT_MS);
     if (!session.ping(() => clearTimeout(late))) clearTimeout(late);
   }, PING_INTERVAL_MS);

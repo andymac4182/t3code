@@ -1,11 +1,12 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the other end of Node's own TLS.
 import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
+import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 
-import { generateAppKey, openTls, passFor } from "./sealedConnection.ts";
+import { generateAppKey, openHttp, openTls, passFor } from "./sealedConnection.ts";
 
 // Made for this test and used nowhere else.
 const KEY = `-----BEGIN PRIVATE KEY-----
@@ -83,6 +84,21 @@ it("survives a broken connection that nobody reads yet", async () => {
     (carrier) => carrier.write(Buffer.from("17030300020000", "hex")),
   );
   await closed;
+});
+
+it("can be put away while it opens", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const stream = new NodeStream.Duplex({ read() {}, write: (_chunk, _encoding, done) => done() });
+    const session = openHttp(stream, stream);
+    const closed = new Promise((resolve) => session.once("close", resolve));
+    // As when a machine is removed. Whatever throws after this shows an error to the person.
+    session.destroy();
+    vi.advanceTimersByTime(60_000);
+    await closed;
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 // agentuplink has the same line in its tests (`tunnel-sealed`, `pass.rs`).
