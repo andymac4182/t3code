@@ -3,6 +3,8 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   cloudMachineRepositories,
   cloudMachineSizeText,
+  cloudMachineSizeValues,
+  cloudMachineTooDear,
   parseCloudMachineRepository,
 } from "@t3tools/client-runtime/relay";
 import {
@@ -14,6 +16,7 @@ import { useState } from "react";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Button } from "../../components/ui/Button";
+import { ErrorBanner } from "../../components/ui/ErrorBanner";
 import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
 import { ListInputRow } from "../../components/ui/ListInputRow";
 import { ListSection } from "../../components/ui/ListSection";
@@ -22,7 +25,11 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { uuidv4 } from "../../lib/uuid";
 import { cloudMachines, useCloudMachines } from "../../state/cloudMachines";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { CloudMachineSizeSections, useCloudMachineSizeForm } from "./CloudMachineSizeSections";
 import { SettingsScreen } from "./components/SettingsScreen";
+
+/** No name that an admin gives a size can be this. */
+const OWN_SIZE = "";
 
 export function SettingsCloudMachineNewRouteScreen() {
   const gt = useGT();
@@ -46,7 +53,16 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
   const choices = cloudMachineRepositories(options);
   const [repository, setRepository] = useState(choices?.[0] ?? "");
   const [branch, setBranch] = useState("");
-  const [size, setSize] = useState(options.sizes[0]?.name ?? "");
+  const [size, setSize] = useState(options.sizes[0]?.name ?? OWN_SIZE);
+  const isOwnSize = size === OWN_SIZE;
+  const sizeForm = useCloudMachineSizeForm(accountId, isOwnSize);
+  const { sizing, asking, error: sizeError } = sizeForm.state;
+  const hasSize =
+    !isOwnSize ||
+    (sizing !== null &&
+      !asking &&
+      sizeError === null &&
+      cloudMachineTooDear(sizing, locale, m) === null);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string>();
   const parsed = parseCloudMachineRepository(repository);
@@ -58,14 +74,14 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
   };
 
   const submit = async () => {
-    if (parsed === null || starting) return;
+    if (parsed === null || starting || !hasSize) return;
     setStarting(true);
     setProblem(undefined);
     const trimmed = branch.trim();
     const result = await start({
       accountId,
       requestId,
-      size,
+      size: isOwnSize ? cloudMachineSizeValues(sizing?.inputs ?? []) : size,
       repository: parsed,
       ...(trimmed === "" ? {} : { branch: trimmed }),
     });
@@ -119,21 +135,45 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
           disabled={starting}
         />
       </ListSection>
-      <ListSection title={gt({ context: "how large a machine is" })`Size`} problem={problem}>
-        {options.sizes.map((choice) => (
-          <ListChoiceRow
-            key={choice.name}
-            label={choice.name}
-            description={cloudMachineSizeText(choice, locale, m)}
-            selected={choice.name === size}
-            disabled={starting}
-            onPress={() => change(setSize)(choice.name)}
-          />
-        ))}
-      </ListSection>
+      {options.sizes.length === 0 ? null : (
+        <ListSection title={gt({ context: "how large a machine is" })`Size`} separated>
+          {options.sizes.map((choice) => (
+            <ListChoiceRow
+              key={choice.name}
+              label={choice.name}
+              description={cloudMachineSizeText(choice, locale, m)}
+              selected={choice.name === size}
+              disabled={starting}
+              onPress={() => change(setSize)(choice.name)}
+            />
+          ))}
+          {options.ownSizes ? (
+            <ListChoiceRow
+              label={gt`Choose your own size`}
+              selected={isOwnSize}
+              disabled={starting}
+              onPress={() => change(setSize)(OWN_SIZE)}
+            />
+          ) : null}
+        </ListSection>
+      )}
+      {isOwnSize ? (
+        <CloudMachineSizeSections
+          form={{
+            ...sizeForm,
+            set: (input, value) => {
+              setRequestId(uuidv4());
+              setProblem(undefined);
+              sizeForm.set(input, value);
+            },
+          }}
+          disabled={starting}
+        />
+      ) : null}
+      {problem === undefined ? null : <ErrorBanner message={problem} />}
       <Button
         label={starting ? gt`Starting…` : gt`Start machine`}
-        disabled={starting || parsed === null || size === ""}
+        disabled={starting || parsed === null || !hasSize}
         onPress={() => void submit()}
       />
     </ScrollView>
