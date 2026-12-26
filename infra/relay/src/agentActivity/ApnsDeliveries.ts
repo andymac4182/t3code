@@ -27,7 +27,8 @@ import {
   sanitizeAgentActivityAggregateState,
   sanitizeApnsNotificationPayload,
 } from "./agentActivityPayloads.ts";
-import { makeAggregateState, statusForPhase } from "./agentActivityAggregate.ts";
+import { makeAggregateState } from "./agentActivityAggregate.ts";
+import { alertForActivityRows, statusForPhase } from "@t3tools/shared/agentAlerts";
 import * as Apns from "./ApnsClient.ts";
 import {
   ApnsDeliveryJobLiveActivityAggregateMissing,
@@ -48,7 +49,6 @@ import { withSpanAttributes } from "../observability.ts";
 
 import {
   alertForAttentionTransition,
-  alertForActivityRows,
   alertForFirstResult,
   alertForNewlyTerminal,
   alertForTerminalAggregate,
