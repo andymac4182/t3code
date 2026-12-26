@@ -54,6 +54,13 @@ vi.mock("./androidNotifications", () => ({
   clearAndroidAgentNotifications: vi.fn(),
 }));
 
+const sealedAlerts = vi.hoisted(() => ({
+  checkSealedAlerts: vi.fn(),
+  startSealedAlerts: vi.fn(),
+  stopSealedAlerts: vi.fn(),
+}));
+vi.mock("./sealedAlerts", () => sealedAlerts);
+
 const secureStore = vi.hoisted(() => new Map<string, string>());
 const widgetMocks = vi.hoisted(() => ({
   dismissEnded: vi.fn(),
@@ -487,6 +494,7 @@ describe("makeRelayDeviceRegistrationRequest", () => {
 
     setAgentAwarenessRelayTokenProvider(null);
 
+    expect(sealedAlerts.stopSealedAlerts).toHaveBeenCalled();
     expect(end).toHaveBeenCalledWith("immediate");
     expect(widgetMocks.dismissEnded).toHaveBeenCalled();
     expect(appStateMock.listeners).toHaveLength(0);
@@ -533,6 +541,10 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         }),
       ).toMatchObject({ ok: true });
       expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
+      expect(sealedAlerts.startSealedAlerts).toHaveBeenLastCalledWith({
+        phone: { platform: "ios", pushToken: "apns-token", apsEnvironment: "production" },
+        preferences: expect.objectContaining({ notificationsEnabled: true }),
+      });
     }).pipe(Effect.provide(layerRelayTest));
   });
 

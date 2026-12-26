@@ -208,6 +208,14 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
   },
 ];
 
+const sealedAlertsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
+  "./plugins/withSealedAlertsExtension.cjs",
+  {
+    bundleIdentifier: `${iosBundleIdentifier}.sealed-alerts`,
+    group: `group.${iosBundleIdentifier}`,
+  },
+];
+
 const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
   "expo-sharing",
   {
@@ -486,6 +494,8 @@ const config: ExpoConfig = {
     ["expo-sensors", { motionPermission: false }],
     // Mods run in reverse order; expo-widgets must create and wipe the target before assets are added.
     ...(!isIosPersonalTeamBuild ? ["./plugins/withWidgetLogoAsset.cjs", widgetsPlugin] : []),
+    // Personal Teams cannot sign App Groups or extensions, and get no pushes to open.
+    ...(!isIosPersonalTeamBuild ? [sealedAlertsPlugin] : []),
     "./plugins/withAndroidNetworkSecurityConfig.cjs",
     "./plugins/withAndroidOptionalHardwareFeatures.cjs",
     "./plugins/withAndroidGradleHeap.cjs",

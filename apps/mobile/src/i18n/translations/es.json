@@ -1529,6 +1529,8 @@
   "63b1d0d5fac389c6": "Actividades en directo no disponibles",
   "afe11ecd36dac56f": "No se pudieron activar las actualizaciones de actividad de agentes.",
   "d54834c9ff78cc32": "No se pudieron desactivar las actualizaciones de actividad de agentes.",
+  "5b13131d13993647": ["Las notificaciones de tus equipos están cifradas y solo este dispositivo puede leerlas. ", ["host"], " no envía actualizaciones de actividad."],
+  "e5276cce24cbb705": ["No se pudieron configurar las notificaciones a través de ", ["host"], ". Comprueba tu conexión. La app lo intenta de nuevo cada vez que la abres."],
   "f1ad7f72bb9d6345": [["host"], " no envía notificaciones ni actualizaciones de actividad, así que estos ajustes aún no tienen efecto."],
   "8550992440d452e9": "Actualizaciones en directo de agentes",
   "6d63f6013a39f986": "Actividad de agentes en curso",

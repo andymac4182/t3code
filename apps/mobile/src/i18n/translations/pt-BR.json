@@ -1529,6 +1529,8 @@
   "63b1d0d5fac389c6": "Live Activities indisponíveis",
   "afe11ecd36dac56f": "Não foi possível ativar as atualizações de atividade dos agentes.",
   "d54834c9ff78cc32": "Não foi possível desativar as atualizações de atividade dos agentes.",
+  "5b13131d13993647": ["As notificações das suas máquinas são criptografadas, e só este dispositivo pode lê-las. ", ["host"], " não envia atualizações de atividade."],
+  "e5276cce24cbb705": ["Não foi possível configurar as notificações por ", ["host"], ". Verifique sua conexão. O app tenta de novo sempre que você o abre."],
   "f1ad7f72bb9d6345": [["host"], " não envia notificações nem atualizações de atividade, então estes ajustes ainda não têm efeito."],
   "8550992440d452e9": "Live Updates dos agentes",
   "6d63f6013a39f986": "Atividade dos agentes em andamento",

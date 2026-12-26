@@ -140,7 +140,7 @@ function outcomeOf(error: unknown): Exclude<Outcome, "delivered"> {
 
 const GIVING_UP: Partial<Record<Outcome, string>> = {
   address_gone:
-    "A phone no longer takes alerts at the address it gave; it gets no more until T3 Code is opened on it",
+    "A phone no longer takes alerts at the address it gave; it gets more once T3 Code is opened on it and asks for a new one, which it does weekly",
   bad_key:
     "A phone gave a key that cannot encrypt an alert; turn notifications off and on again on it",
   unsupported:

@@ -31,6 +31,8 @@ export const ConnectServer = Schema.Struct({
   tokenEndpoint: Schema.String,
   revocationEndpoint: Schema.String,
   pushNotifications: Schema.Boolean,
+  /** Where it passes on alerts that only the phone can read, when it does. */
+  sealedPushGateway: Schema.optionalKey(Schema.String),
 });
 export type ConnectServer = typeof ConnectServer.Type;
 
@@ -140,6 +142,7 @@ const DiscoveryDocument = Schema.Struct({
     version: Schema.Literal(1),
     name: Schema.String,
     push_notifications: Schema.optional(Schema.Boolean),
+    sealed_push_gateway: Schema.optional(Schema.String),
   }),
 });
 
@@ -207,6 +210,7 @@ export const discoverConnectServer = Effect.fn("clientRuntime.connectServer.disc
   if (document.issuer !== url || endpoints.some((endpoint) => !endpoint.startsWith(`${url}/`))) {
     return yield* new ConnectServerUnsupportedError({ host });
   }
+  const sealedPushGateway = normalizeSecureRelayUrl(document.t3_connect.sealed_push_gateway ?? "");
   return {
     url,
     name: document.t3_connect.name.trim(),
@@ -214,6 +218,7 @@ export const discoverConnectServer = Effect.fn("clientRuntime.connectServer.disc
     tokenEndpoint: document.token_endpoint,
     revocationEndpoint: document.revocation_endpoint,
     pushNotifications: document.t3_connect.push_notifications ?? false,
+    ...(sealedPushGateway === null ? {} : { sealedPushGateway }),
   };
 });
 

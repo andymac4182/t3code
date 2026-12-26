@@ -22,6 +22,7 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { SheetHeader } from "../../components/ui/SheetHeader";
+import { canReceiveSealedAlerts } from "../agent-awareness/sealedAlerts";
 import {
   connectServerSession,
   findConnectServer,
@@ -132,7 +133,7 @@ export function ConnectServerSignIn(props: {
                 description={server.name}
               />
             </ListSection>
-            {server.pushNotifications ? null : (
+            {server.pushNotifications || canReceiveSealedAlerts(server.sealedPushGateway) ? null : (
               <Text textRole="footnote" className="px-4 text-foreground-muted">
                 {gt`This server does not send notifications, so this device only shows what agents are doing while the app is open.`}
               </Text>

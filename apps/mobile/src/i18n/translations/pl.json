@@ -1529,6 +1529,8 @@
   "63b1d0d5fac389c6": "Live Activities niedostępne",
   "afe11ecd36dac56f": "Nie udało się włączyć aktualizacji aktywności agenta.",
   "d54834c9ff78cc32": "Nie udało się wyłączyć aktualizacji aktywności agenta.",
+  "5b13131d13993647": ["Powiadomienia z Twoich komputerów są szyfrowane i tylko to urządzenie może je odczytać. ", ["host"], " nie wysyła aktualizacji aktywności."],
+  "e5276cce24cbb705": ["Nie udało się skonfigurować powiadomień przez ", ["host"], ". Sprawdź połączenie. Aplikacja ponawia próbę przy każdym otwarciu."],
   "f1ad7f72bb9d6345": [["host"], " nie wysyła powiadomień ani aktualizacji aktywności, więc te ustawienia nie mają jeszcze żadnego efektu."],
   "8550992440d452e9": "Aktualizacje na żywo agenta",
   "6d63f6013a39f986": "Bieżąca aktywność agenta",

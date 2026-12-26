@@ -1529,6 +1529,8 @@
   "63b1d0d5fac389c6": "Liveaktiviteter är inte tillgängliga",
   "afe11ecd36dac56f": "Kunde inte aktivera uppdateringar av agentaktivitet.",
   "d54834c9ff78cc32": "Kunde inte stänga av uppdateringar av agentaktivitet.",
+  "5b13131d13993647": ["Aviseringar från dina datorer är krypterade, och bara den här enheten kan läsa dem. ", ["host"], " skickar inga aktivitetsuppdateringar."],
+  "e5276cce24cbb705": ["Det gick inte att ställa in aviseringar via ", ["host"], ". Kontrollera anslutningen. Appen försöker igen varje gång du öppnar den."],
   "f1ad7f72bb9d6345": [["host"], " skickar inga aviseringar eller aktivitetsuppdateringar, så de här inställningarna har ingen effekt än."],
   "8550992440d452e9": "Liveuppdateringar från agenter",
   "6d63f6013a39f986": "Pågående agentaktivitet",
