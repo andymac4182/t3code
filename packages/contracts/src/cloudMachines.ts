@@ -8,7 +8,7 @@ import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
  */
 
 /** Open on purpose: a server may gain states and reasons before the apps know them. */
-export const CLOUD_MACHINE_STATES = [
+const CLOUD_MACHINE_STATES = [
   "creating",
   "running",
   "pausing",

@@ -24,7 +24,7 @@ const CHANGE_TIMEOUT_MS = 35_000;
 const OPTIONS_STALE_MS = 60_000;
 const LONGEST_RETRY_SECONDS = 30;
 /** Well within the half hour after which an idle machine is paused. */
-export const CLOUD_MACHINE_EXTEND_MS = 10 * 60_000;
+const CLOUD_MACHINE_EXTEND_MS = 10 * 60_000;
 
 export type CloudMachinesError =
   | ManagedRelay.ManagedRelayClientError
