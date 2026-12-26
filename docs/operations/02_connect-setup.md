@@ -15,6 +15,10 @@ T3CODE_RELAY_URL=https://relay.example.com
 
 `CLERK_SECRET_KEY` belongs only in relay secrets, never in client config. Client and bundled-server builds embed these values at build time; EAS preview/production environments need the publishable key, JWT template, and relay URL.
 
+## Tunnel connector
+
+The relay decides which kind of managed tunnel an environment runs. For `cloudflare_tunnel` the server uses cloudflared, which it can download. For `t3_relay` it runs the relay's own connector, which must already be installed on the environment's machine: set `T3CODE_RELAY_CONNECTOR_PATH` to its path in the server's environment, or put `tunnel-exit-node` on the server's `PATH`. `t3 service install` does not copy the variable from your shell, so add it to the service's own environment. The variable also stops linking from asking to download cloudflared; an install found only on `PATH` does not, because linking checks before the relay has answered.
+
 ## Clerk setup
 
 ### CLI OAuth application

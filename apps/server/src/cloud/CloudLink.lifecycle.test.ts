@@ -799,11 +799,11 @@ describe("releaseManagedTunnelOnShutdown", () => {
     }).pipe(run);
   });
 
-  it.effect("recovers a web-linked tunnel and clears its revoked mark", () => {
+  it.effect("recovers a web-linked tunnel as t3_relay and clears its revoked mark", () => {
     const oldConfig =
       '{"providerKind":"cloudflare_tunnel","connectorToken":"old-token","tunnelId":"old-tunnel"}';
     const nextConfig = {
-      providerKind: "cloudflare_tunnel",
+      providerKind: "t3_relay",
       connectorToken: "new-token",
       tunnelId: "new-tunnel",
     } as const;
@@ -815,7 +815,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
             endpoint: {
               httpBaseUrl: "https://environment.example.test/",
               wsBaseUrl: "wss://environment.example.test/ws",
-              providerKind: "cloudflare_tunnel",
+              providerKind: "t3_relay",
             },
             endpointRuntime: nextConfig,
           }),
