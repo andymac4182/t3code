@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
+  CLOUD_MACHINES_NEED_SAVING,
   cloudMachineDetailText,
   cloudMachineName,
   type CloudMachineQuestion,
@@ -64,7 +65,13 @@ function Machines({ accountId, options }: NonNullable<ReturnType<typeof useCloud
     <ListSection
       title={gt`Cloud machines`}
       separated
-      problem={error === null ? undefined : (errorDisplayMessage(error, m) ?? undefined)}
+      problem={
+        error !== null
+          ? (errorDisplayMessage(error, m) ?? undefined)
+          : options.needsSaving === true
+            ? m(CLOUD_MACHINES_NEED_SAVING)
+            : undefined
+      }
       footer={
         machines === null
           ? gt`Loading…`
@@ -87,6 +94,7 @@ function Machines({ accountId, options }: NonNullable<ReturnType<typeof useCloud
       <ListActionRow
         icon="plus"
         label={gt`New machine`}
+        disabled={options.needsSaving === true}
         onPress={() => navigation.navigate("SettingsCloudMachineNew")}
       />
     </ListSection>
