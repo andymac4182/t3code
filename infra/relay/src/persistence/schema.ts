@@ -272,3 +272,20 @@ export const relayHostRequestAddresses = pgTable("relay_host_request_addresses",
   digests: jsonb("digests").notNull().$type<string[]>(),
   expiresAt: varchar("expires_at", { length: 64 }).notNull(),
 });
+
+/** No account and no device ID: a row says only where a sealed alert for this address goes. */
+export const relaySealedPushAddresses = pgTable(
+  "relay_sealed_push_addresses",
+  {
+    addressHash: varchar("address_hash", { length: 64 }).primaryKey(),
+    platform: varchar("platform", { length: 16 }).notNull().$type<"ios" | "android">(),
+    bundleId: varchar("bundle_id", { length: 255 }),
+    apsEnvironment: varchar("aps_environment", { length: 16 }).$type<"sandbox" | "production">(),
+    pushToken: text("push_token").notNull(),
+    expiresAt: varchar("expires_at", { length: 64 }).notNull(),
+  },
+  (table) => [
+    index("idx_relay_sealed_push_addresses_token").on(table.pushToken, table.expiresAt),
+    index("idx_relay_sealed_push_addresses_expires").on(table.expiresAt),
+  ],
+);

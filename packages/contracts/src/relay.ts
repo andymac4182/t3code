@@ -1510,6 +1510,83 @@ const RelayAccountWebhooksGroup = HttpApiGroup.make("accountWebhooks")
   .add(HttpApiEndpoint.post("clerk", "/v1/webhooks/clerk"))
   .annotate(OpenApi.Description, "Receive Clerk account lifecycle events.");
 
+/** Longest sealed alert a relay takes; `sealPush` makes every one 2868 characters. */
+const RELAY_SEALED_PUSH_MAX_LENGTH = 2_900;
+
+/**
+ * Names one phone to a relay without saying which. Whoever holds it can send that phone sealed
+ * alerts and nothing else, so it is a secret and only ever travels in a body.
+ */
+export const RelaySealedPushAddress = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/));
+
+export const RelaySealedPushAddressRequest = Schema.Struct({
+  platform: RelayAgentAwarenessPlatform,
+  pushToken: TrimmedNonEmptyString.check(Schema.isMaxLength(4_096)),
+  // As in device registration: tokens only work with the build and environment they came from.
+  bundleId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(255))),
+  apsEnvironment: Schema.optionalKey(RelayApnsEnvironment),
+});
+export type RelaySealedPushAddressRequest = typeof RelaySealedPushAddressRequest.Type;
+
+export const RelaySealedPushAddressResponse = Schema.Struct({
+  address: RelaySealedPushAddress,
+  /** The address stops working then. A phone asks for a new one well before. */
+  expiresAt: TrimmedNonEmptyString,
+});
+export type RelaySealedPushAddressResponse = typeof RelaySealedPushAddressResponse.Type;
+
+export const RelaySealedPushRequest = Schema.Struct({
+  address: RelaySealedPushAddress,
+  sealed: Schema.String.check(
+    Schema.isPattern(/^[A-Za-z0-9_-]+$/),
+    Schema.isMaxLength(RELAY_SEALED_PUSH_MAX_LENGTH),
+  ).annotate({ description: "An alert encrypted for the phone (RFC 8291), base64url." }),
+});
+export type RelaySealedPushRequest = typeof RelaySealedPushRequest.Type;
+
+/** The phone cancelled the address, it expired, or the app was removed. Never use it again. */
+export class RelaySealedPushAddressGoneError extends Schema.TaggedError<RelaySealedPushAddressGoneError>()(
+  "RelaySealedPushAddressGoneError",
+  { code: Schema.Literal("sealed_push_address_gone"), traceId: TrimmedNonEmptyString },
+  { httpApiStatus: 410 },
+) {
+  override get message(): string {
+    return "This phone no longer takes alerts at that address.";
+  }
+}
+
+export class RelaySealedPushRateLimitedError extends Schema.TaggedError<RelaySealedPushRateLimitedError>()(
+  "RelaySealedPushRateLimitedError",
+  { code: Schema.Literal("sealed_push_rate_limited"), traceId: TrimmedNonEmptyString },
+  { httpApiStatus: 429 },
+) {
+  override get message(): string {
+    return "Too many sealed push requests.";
+  }
+}
+
+// No account: a phone that signs in to someone else's T3 Connect server has none here. That server
+// passes on what it cannot read, and the address is the only credential.
+const RelaySealedPushGroup = HttpApiGroup.make("sealedPush")
+  .add(
+    HttpApiEndpoint.post("createAddress", "/v1/sealed-push/addresses", {
+      payload: RelaySealedPushAddressRequest,
+      success: RelaySealedPushAddressResponse,
+      error: [RelaySealedPushRateLimitedError, RelayInternalError],
+    }).annotate(OpenApi.Summary, "Get an address that sealed alerts for a phone can be sent to"),
+    HttpApiEndpoint.post("cancelAddress", "/v1/sealed-push/addresses/cancel", {
+      payload: Schema.Struct({ address: RelaySealedPushAddress }),
+      success: RelayOkResponse,
+      error: RelayInternalError,
+    }).annotate(OpenApi.Summary, "Stop an address from working"),
+    HttpApiEndpoint.post("send", "/v1/sealed-push/messages", {
+      payload: RelaySealedPushRequest,
+      success: RelayOkResponse,
+      error: [RelaySealedPushAddressGoneError, RelaySealedPushRateLimitedError, RelayInternalError],
+    }).annotate(OpenApi.Summary, "Deliver an alert the relay cannot read"),
+  )
+  .annotate(OpenApi.Description, "End-to-end encrypted alerts for phones, without an account.");
+
 export const RelayApi = HttpApi.make("RelayApi")
   .add(
     RelayHealthGroup,
@@ -1523,6 +1600,7 @@ export const RelayApi = HttpApi.make("RelayApi")
     RelayHooksGroup,
     RelayMobileTelemetryGroup,
     RelayAccountWebhooksGroup,
+    RelaySealedPushGroup,
   )
   .annotate(OpenApi.Title, "T3 Code Relay API")
   .annotate(OpenApi.Version, "1.0.0")

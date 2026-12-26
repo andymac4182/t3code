@@ -249,6 +249,26 @@ function makePushNotificationRequest(input: {
   };
 }
 
+// `mutable-content` lets the app open the sealed text before iOS shows it. When it cannot, for
+// example before the first unlock after a restart, iOS shows this instead.
+function makeSealedPushRequest(input: {
+  readonly token: string;
+  readonly sealed: string;
+}): ApnsPushNotificationRequest {
+  return {
+    token: input.token,
+    priority: "10",
+    payload: {
+      aps: {
+        alert: { title: "T3 Code", body: "An agent needs your attention" },
+        sound: "default",
+        "mutable-content": 1,
+      },
+      sealed: input.sealed,
+    },
+  };
+}
+
 // The request URL ends in the device token. The client span records the URL,
 // and so does an HTTP client error's message, so neither reaches telemetry.
 const withoutClientSpan = Effect.provideService(HttpClient.TracerDisabledWhen, () => true);
@@ -274,6 +294,7 @@ export class ApnsClient extends Context.Service<
   {
     readonly makeLiveActivityRequest: typeof makeLiveActivityRequest;
     readonly makePushNotificationRequest: typeof makePushNotificationRequest;
+    readonly makeSealedPushRequest: typeof makeSealedPushRequest;
     readonly sendLiveActivityRequest: (input: {
       readonly credentials: ApnsCredentials;
       readonly request: ApnsLiveActivityRequest;
@@ -419,6 +440,7 @@ const make = Effect.gen(function* () {
   return ApnsClient.of({
     makeLiveActivityRequest,
     makePushNotificationRequest,
+    makeSealedPushRequest,
     sendLiveActivityRequest,
     sendPushNotificationRequest,
   });

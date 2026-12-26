@@ -50,6 +50,7 @@ import * as RelayHttpApi from "./http/Api.ts";
 import * as DocsPage from "./http/docsPage.ts";
 import * as MobileTelemetry from "./mobileTelemetry/MobileTelemetry.ts";
 import * as Observability from "./observability.ts";
+import * as SealedPushes from "./sealedPush/SealedPushes.ts";
 import * as T3ChatAccounts from "./t3chat/T3ChatAccounts.ts";
 import * as WebCrypto from "./WebCrypto.ts";
 
@@ -83,6 +84,7 @@ const layerRelayApi = Layer.mergeAll(
   RelayHttpApi.layerDpopClientApi,
   RelayHttpApi.layerServerApi,
   RelayHttpApi.layerHostEnrollmentApi,
+  RelayHttpApi.layerSealedPushApi,
 );
 
 /**
@@ -92,7 +94,7 @@ const layerRelayApi = Layer.mergeAll(
  * `AccountEmails`, `ApnsDeliveryQueueSender`, `FcmDeliveryQueueSender`).
  */
 export const layerRelayRuntime = Layer.empty.pipe(
-  Layer.provideMerge(MobileRegistrations.layer),
+  Layer.provideMerge(Layer.mergeAll(MobileRegistrations.layer, SealedPushes.layer)),
   Layer.provideMerge(AgentActivityPublisher.layer),
   Layer.provideMerge(EnvironmentConnector.layer),
   Layer.provideMerge(
@@ -187,6 +189,7 @@ export const runRelayCronPrune = Effect.partition(
     AgentActivityRows.AgentActivityRows.use((rows) => rows.prune),
     DeliveryAttempts.DeliveryAttempts.use((attempts) => attempts.pruneExpired),
     HostRequests.HostRequests.use((requests) => requests.pruneExpired),
+    SealedPushes.SealedPushes.use((pushes) => pushes.pruneExpired),
     LiveActivities.LiveActivities.use((activities) => activities.clearExpiredAggregates),
     Devices.Devices.use((devices) => devices.pruneTokenless),
     EnvironmentLinks.EnvironmentLinks.use((links) => links.pruneRevoked),

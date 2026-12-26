@@ -48,6 +48,7 @@ import {
 } from "./queues.ts";
 import * as RelayRuntime from "./runtime.ts";
 import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
+import * as SealedPushes from "./sealedPush/SealedPushes.ts";
 
 const ApnsDeliveryJobSigningSecret = Alchemy.makeRandom("ApnsDeliveryJobSigningSecret", {
   bytes: 32,
@@ -213,6 +214,23 @@ export const layer = Api.make(
         },
       },
     );
+    const sealedPushAddressRateLimit = yield* Cloudflare.RateLimit(
+      "SEALED_PUSH_ADDRESS_RATE_LIMIT",
+      {
+        namespaceId: 1006,
+        simple: {
+          limit: SealedPushes.SEALED_PUSH_ADDRESS_RATE_LIMIT.limit,
+          period: SealedPushes.SEALED_PUSH_ADDRESS_RATE_LIMIT.periodSeconds,
+        },
+      },
+    );
+    const sealedPushSendRateLimit = yield* Cloudflare.RateLimit("SEALED_PUSH_SEND_RATE_LIMIT", {
+      namespaceId: 1007,
+      simple: {
+        limit: SealedPushes.SEALED_PUSH_SEND_RATE_LIMIT.limit,
+        period: SealedPushes.SEALED_PUSH_SEND_RATE_LIMIT.periodSeconds,
+      },
+    });
     const mobileSourceMaps = yield* Cloudflare.R2.ReadBucket(observability.mobileSourceMaps);
     const mobileTelemetryToken = yield* observability.mobileTelemetryIngestToken.token;
     const mobileTracesUrl = yield* observability.traces.otelTracesEndpoint;
@@ -412,6 +430,14 @@ export const layer = Api.make(
       },
     );
 
+    const layerSealedPushRateLimiter = Layer.succeed(SealedPushes.SealedPushRateLimiter, {
+      allowAddress: allowWith(
+        sealedPushAddressRateLimit,
+        "relay.sealed_push.rate_limiter_failed_open",
+      ),
+      allowSend: allowWith(sealedPushSendRateLimit, "relay.sealed_push.rate_limiter_failed_open"),
+    });
+
     // `fetch` rebuilds its layers per request; the source map cache must outlive one.
     const mobileSourceMapLookups = yield* MobileTelemetry.SourceMaps.pipe(
       Effect.provide(MobileTelemetry.layerSourceMaps),
@@ -469,6 +495,7 @@ export const layer = Api.make(
           layerHostRequestRateLimiter,
           layerAgentActivityPublishRateLimiter,
           layerHookRateLimiter,
+          layerSealedPushRateLimiter,
           layerMobileTelemetry,
         ),
       ),

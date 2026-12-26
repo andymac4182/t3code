@@ -57,6 +57,8 @@ import {
   RelayHostRequestNotFoundError,
   RelayHostRequestRateLimitedError,
   RelayMobileDeviceNotRegisteredError,
+  RelaySealedPushAddressGoneError,
+  RelaySealedPushRateLimitedError,
 } from "@t3tools/contracts/relay";
 import {
   normalizeRelayIssuer,
@@ -86,6 +88,7 @@ import * as ManagedTunnelLimits from "../environments/ManagedTunnelLimits.ts";
 import * as ManagedEndpointAllocations from "../environments/ManagedEndpointAllocations.ts";
 import * as EnvironmentPublishSignatures from "../environments/EnvironmentPublishSignatures.ts";
 import * as MobileRegistrations from "../agentActivity/MobileRegistrations.ts";
+import * as SealedPushes from "../sealedPush/SealedPushes.ts";
 import * as T3ChatAccounts from "../t3chat/T3ChatAccounts.ts";
 import { withSpanAttributes } from "../observability.ts";
 import { isRelayHookPath, redactRelayHookUrl } from "../hooks/HookForwarder.ts";
@@ -1067,6 +1070,85 @@ export const layerHostEnrollmentApi = HttpApiBuilder.group(
           Effect.tapError(appendCloudflareRetryAfter),
           mapErrorTags({ ...environmentLinkErrorCases, ...hostRequestErrorCases }),
           mapRelayCommonApiErrors("not_authorized"),
+        ),
+      );
+  }),
+);
+
+const sealedPushPersistenceErrorCase = {
+  SealedPushPersistenceError: (_error: unknown, traceId: string) =>
+    new RelayInternalError({ code: "internal_error", reason: "persistence_failed", traceId }),
+} as const;
+
+class SealedPushRateLimited extends Schema.TaggedError<SealedPushRateLimited>()(
+  "SealedPushRateLimited",
+  {},
+) {}
+const sealedPushRateLimitedCase = {
+  SealedPushRateLimited: (_error: SealedPushRateLimited, traceId: string) =>
+    new RelaySealedPushRateLimitedError({ code: "sealed_push_rate_limited", traceId }),
+} as const;
+
+const limitSealedPush = Effect.fnUntraced(function* (allowed: boolean, periodSeconds: number) {
+  if (allowed) return;
+  yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+    Effect.succeed(HttpServerResponse.setHeader(response, "retry-after", String(periodSeconds))),
+  );
+  return yield* new SealedPushRateLimited({});
+});
+
+export const layerSealedPushApi = HttpApiBuilder.group(
+  RelayApi,
+  "sealedPush",
+  Effect.fnUntraced(function* (handlers) {
+    const pushes = yield* SealedPushes.SealedPushes;
+    const rateLimiter = yield* SealedPushes.SealedPushRateLimiter;
+    return handlers
+      .handle(
+        "createAddress",
+        Effect.fn("relay.api.sealedPush.createAddress")(
+          function* ({ payload }) {
+            yield* appendRelayCredentialResponseHeaders;
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* limitSealedPush(
+              yield* rateLimiter.allowAddress(request.headers["cf-connecting-ip"] ?? "unknown"),
+              SealedPushes.SEALED_PUSH_ADDRESS_RATE_LIMIT.periodSeconds,
+            );
+            return yield* pushes.create(payload);
+          },
+          mapErrorTags({ ...sealedPushPersistenceErrorCase, ...sealedPushRateLimitedCase }),
+        ),
+      )
+      .handle(
+        "cancelAddress",
+        Effect.fn("relay.api.sealedPush.cancelAddress")(function* ({ payload }) {
+          yield* pushes.cancel(payload.address);
+          return { ok: true };
+        }, mapErrorTags(sealedPushPersistenceErrorCase)),
+      )
+      .handle(
+        "send",
+        Effect.fn("relay.api.sealedPush.send")(
+          function* ({ payload }) {
+            yield* limitSealedPush(
+              yield* rateLimiter.allowSend(yield* pushes.hashAddress(payload.address)),
+              SealedPushes.SEALED_PUSH_SEND_RATE_LIMIT.periodSeconds,
+            );
+            yield* pushes.send(payload);
+            return { ok: true };
+          },
+          mapErrorTags({
+            ...sealedPushPersistenceErrorCase,
+            ...sealedPushRateLimitedCase,
+            SealedPushAddressGone: (_error, traceId) =>
+              new RelaySealedPushAddressGoneError({ code: "sealed_push_address_gone", traceId }),
+            SealedPushDeliveryError: (_error, traceId) =>
+              new RelayInternalError({
+                code: "internal_error",
+                reason: "upstream_unavailable",
+                traceId,
+              }),
+          }),
         ),
       );
   }),
