@@ -1786,6 +1786,14 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("start new remote sandbox vm container pause resume delete provider")],
   },
   {
+    id: "cloud-machines-team",
+    title: msg("Cloud machines for your team"),
+    to: "/settings/connections",
+    searchTerms: [
+      msg("admin cloud provider key size limit budget repositories github app anthropic"),
+    ],
+  },
+  {
     id: "load-balancing",
     title: msg("Load balancing"),
     to: "/settings/connections",
