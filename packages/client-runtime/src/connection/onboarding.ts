@@ -41,7 +41,11 @@ import {
   SshConnectionRegistration,
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
-import { mapRemoteDpopEnvironmentError, mapRemoteEnvironmentError } from "./errors.ts";
+import {
+  mapRemoteDpopEnvironmentError,
+  mapRemoteEnvironmentError,
+  sealedMachineError,
+} from "./errors.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
@@ -287,7 +291,13 @@ const prepareSealedRegistration = Effect.fn(
     ...(input.expectedEnvironmentId === undefined
       ? {}
       : { expectedEnvironmentId: input.expectedEnvironmentId }),
-  });
+  }).pipe(
+    // Both halves of the link work once. The machine lets a known app repeat only the first.
+    Effect.catchIf(
+      (error) => error._tag === "ConnectionBlockedError" && error.reason === "authentication",
+      () => Effect.fail(sealedMachineError("link-invalid")),
+    ),
+  );
   return new BearerConnectionRegistration({
     target: paired.target,
     profile: paired.profile,

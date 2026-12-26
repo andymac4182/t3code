@@ -12,6 +12,7 @@ import {
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  connectionPrivacyText,
   connectionRouteId,
   connectionRouteKind,
   connectionRouteLabelText,
@@ -84,6 +85,19 @@ describe("connection routes", () => {
     expect(routeKeepsItsHost(LAN)).toBe(false);
     expect(routeKeepsItsHost(direct("http", "http://desk.example.com/"))).toBe(false);
     expect(routeKeepsItsHost(RELAY)).toBe(false);
+  });
+
+  it("calls only a connection that ends on the machine encrypted to it", () => {
+    const sealed = direct("sealed:environment-1:desk", "https://desk.sealed.invalid/");
+    expect(
+      [sealed, RELAY, PUBLIC, LAN, TAILNET].map((route) => connectionPrivacyText(route)),
+    ).toEqual([
+      "Encrypted to the machine",
+      "T3 Connect can read it",
+      "Encrypted to this address only",
+      "Not encrypted",
+      null,
+    ]);
   });
 
   it("takes large uploads on direct loopback, LAN and Tailscale routes", () => {
