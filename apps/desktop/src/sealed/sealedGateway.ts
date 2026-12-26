@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- a loopback HTTP listener in front of Node's own HTTP/2 client.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- a loopback HTTP listener in front of Node's own HTTP/2 client.
 // The loopback address through which the app's windows reach one machine over sealed connections,
 // as an SSH tunnel's local port does. Requests, pictures and WebSockets need nothing else.
 import * as NodeCrypto from "node:crypto";
@@ -8,11 +8,9 @@ import type * as NodeNet from "node:net";
 import type * as NodeStream from "node:stream";
 
 import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
-import {
-  openSealedConnection,
-  type SealedConnection,
-  type SealedConnectionOptions,
-} from "./sealedConnection.ts";
+import type { KnownAddresses } from "./sealedAddresses.ts";
+import type { SealedConnectionOptions } from "./sealedConnection.ts";
+import { openBestWay, openDirectWay, watchNetwork, type Way } from "./sealedWays.ts";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -34,6 +32,15 @@ const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
  * behind whatever a large download has already put on the wire.
  */
 type Lane = "sockets" | "requests";
+const LANES: readonly Lane[] = ["sockets", "requests"];
+/** For a connection to answer after this computer changed networks. */
+const STILL_THERE_MS = 3_000;
+
+type Request = (
+  session: NodeHttp2.ClientHttp2Session,
+  headers: NodeHttp2.OutgoingHttpHeaders,
+  endStream: boolean,
+) => NodeHttp2.ClientHttp2Stream;
 
 export interface SealedGateway {
   readonly port: number;
@@ -64,41 +71,126 @@ const responseHeaders = (incoming: NodeHttp2.IncomingHttpHeaders) =>
     ),
   );
 
-export async function openSealedGateway(options: SealedConnectionOptions): Promise<SealedGateway> {
+export async function openSealedGateway(
+  options: SealedConnectionOptions & { readonly addresses: KnownAddresses },
+): Promise<SealedGateway> {
+  const { addresses } = options;
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
-  const lanes = new Map<Lane, Promise<SealedConnection>>();
+  const lanes = new Map<Lane, Promise<Way>>();
+  /** All that are open, and what each still carries. */
+  const sessions = new Map<NodeHttp2.ClientHttp2Session, Set<NodeHttp2.ClientHttp2Stream>>();
+  /** These made way for a better one, and end with the last that they carry. */
+  const retired = new WeakSet<NodeHttp2.ClientHttp2Session>();
   /** Connections whose machine said that it unpacks bodies. */
   const unpacking = new WeakSet<NodeHttp2.ClientHttp2Session>();
   let closed = false;
 
-  const open = (lane: Lane): Promise<SealedConnection> => {
-    const current = lanes.get(lane);
-    if (current !== undefined) return current;
-    const { invite: _spent, ...known } = options;
-    const opening = openSealedConnection(invite === undefined ? known : { ...known, invite });
+  const known = () => {
+    const { invite: _spent, ...rest } = options;
+    return invite === undefined ? rest : { ...rest, invite };
+  };
+
+  /** Let `way` serve what `lane` asks for from now on, for as long as it is open. */
+  const use = (lane: Lane, opening: Promise<Way>) => {
     lanes.set(lane, opening);
-    // A window that comes back wants both, and two at once cost no more time than one.
-    if (invite === undefined)
-      void open(lane === "sockets" ? "requests" : "sockets").catch(() => {});
     const forget = () => {
       if (lanes.get(lane) === opening) lanes.delete(lane);
     };
-    opening.then(({ http, welcomed }) => {
+    opening.then(({ connection: { http, welcomed }, direct }) => {
       welcomed.then(
-        ({ unpacks, tickets }) => {
+        (said) => {
           invite = undefined;
-          options.tickets?.put(tickets);
-          if (unpacks) unpacking.add(http);
+          options.tickets?.put(said.tickets);
+          if (said.unpacks) unpacking.add(http);
+          // The machine may have said for the first time where it is.
+          if (addresses.put(said.direct) && !direct) void lookForDirect();
         },
         () => undefined,
       );
-      http.once("close", forget);
+      sessions.set(http, new Set());
+      http.once("close", () => {
+        sessions.delete(http);
+        forget();
+      });
       http.once("goaway", forget);
       if (closed) http.destroy();
     }, forget);
     return opening;
   };
+
+  const request: Request = (http, headers, endStream) => {
+    const stream = http.request(headers, { endStream });
+    const carried = sessions.get(http);
+    carried?.add(stream);
+    stream.once("close", () => {
+      carried?.delete(stream);
+      if (carried?.size === 0 && retired.has(http)) http.close();
+    });
+    return stream;
+  };
+
+  /**
+   * What is under way on the old connection ends there, and nothing is cut off for this. So a
+   * window's socket moves when it next opens, which it does after every change of network.
+   */
+  const improve = (lane: Lane, better: Way) => {
+    const current = lanes.get(lane);
+    if (closed || current === undefined) return better.connection.http.destroy();
+    current.then(
+      (old) => {
+        if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
+        void use(lane, Promise.resolve(better));
+        // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
+        const { http } = old.connection;
+        retired.add(http);
+        if (sessions.get(http)?.size === 0) http.close();
+      },
+      () => better.connection.http.destroy(),
+    );
+  };
+
+  const open = (lane: Lane): Promise<Way> => {
+    const current = lanes.get(lane);
+    if (current !== undefined) return current;
+    const opening = use(
+      lane,
+      openBestWay(known(), addresses.get(), (better) => improve(lane, better)),
+    );
+    // A window that comes back wants both, and two at once cost no more time than one.
+    if (invite === undefined)
+      void open(lane === "sockets" ? "requests" : "sockets").catch(() => {});
+    return opening;
+  };
+
+  /** One that takes requests: what opened a moment ago may have ended, or made way for a better one. */
+  const session = async (lane: Lane): Promise<NodeHttp2.ClientHttp2Session> => {
+    for (;;) {
+      const opening = open(lane);
+      const { http } = (await opening).connection;
+      if (!http.closed && !http.destroyed) return http;
+      if (lanes.get(lane) === opening) lanes.delete(lane);
+    }
+  };
+
+  const lookForDirect = () =>
+    Promise.all(
+      LANES.map(async (lane) => {
+        const way = await lanes.get(lane)?.catch(() => undefined);
+        if (way === undefined || way.direct || invite !== undefined) return;
+        const better = await openDirectWay(known(), addresses.get()).catch(() => undefined);
+        if (better !== undefined) improve(lane, better);
+      }),
+    );
+
+  const stopWatching = watchNetwork(() => {
+    for (const http of sessions.keys()) {
+      if (http.destroyed) continue;
+      const late = setTimeout(() => http.destroy(), STILL_THERE_MS);
+      http.ping(() => clearTimeout(late));
+    }
+    void lookForDirect();
+  });
 
   const server = NodeHttp.createServer({ requestTimeout: 0 });
   // The address the app asked for: the machine checks its signed requests against it.
@@ -106,34 +198,47 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
   // A web page elsewhere can point a name of its own at this port. The browser then sends that name.
   const isForUs = (request: NodeHttp.IncomingMessage) => request.headers.host === address();
 
-  server.on("request", (request, response) => {
-    if (!isForUs(request)) {
+  server.on("request", (asked, response) => {
+    if (!isForUs(asked)) {
       response.writeHead(421).end();
       return;
     }
+    // One that only reads is sent once more when its connection ends under it, as on a move.
+    let again = asked.method === "GET" || asked.method === "HEAD";
     const failed = () => {
-      if (response.headersSent) response.destroy();
-      else response.writeHead(502, { "cache-control": "no-store" }).end();
+      if (response.headersSent || response.destroyed) response.destroy();
+      else if (again) {
+        again = false;
+        session("requests").then(send).catch(failed);
+      } else response.writeHead(502, { "cache-control": "no-store" }).end();
     };
-    open("requests").then(({ http: session }) => {
+    const send = (session: NodeHttp2.ClientHttp2Session) => {
       const hasBody =
-        request.headers["content-length"] !== undefined ||
-        request.headers["transfer-encoding"] !== undefined;
-      const headers = requestHeaders(request.headers);
+        asked.headers["content-length"] !== undefined ||
+        asked.headers["transfer-encoding"] !== undefined;
+      const headers = requestHeaders(asked.headers);
       const packs =
-        hasBody && unpacking.has(session) && packsRequest(request.url ?? "/", request.headers);
-      const stream = session.request(
+        hasBody && unpacking.has(session) && packsRequest(asked.url ?? "/", asked.headers);
+      const stream = request(
+        session,
         {
           ...(packs ? withPackedBody(headers) : headers),
-          ":method": request.method,
+          ":method": asked.method,
           ":scheme": "http",
           ":authority": address(),
-          ":path": request.url,
+          ":path": asked.url,
         },
-        { endStream: !hasBody },
+        !hasBody,
       );
       let whole = false;
       stream.once("end", () => (whole = true));
+      // An error comes along with the end of the stream, and is one failure.
+      let over = false;
+      const lost = () => {
+        if (over) return;
+        over = true;
+        failed();
+      };
       stream.once("response", (answered) => {
         let answer;
         try {
@@ -154,34 +259,34 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
         unpacked.pipe(response);
         stream.pipe(unpacked);
       });
-      stream.once("error", failed);
-      stream.once("aborted", failed);
+      stream.once("error", lost);
+      stream.once("aborted", lost);
       stream.once("close", () => {
         // What came whole may still be on its way out.
-        if (!whole && !response.writableEnded) failed();
+        if (!whole && !response.writableEnded) lost();
       });
       response.once("close", () => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
       if (packs) {
         const packed = packer();
         packed.once("error", () => stream.destroy());
         packed.pipe(stream);
-        request.pipe(packed);
-      } else if (hasBody) request.pipe(stream);
-    }, failed);
+        asked.pipe(packed);
+      } else if (hasBody) asked.pipe(stream);
+    };
+    session("requests").then(send).catch(failed);
   });
 
-  server.on("upgrade", (request, socket: NodeNet.Socket, head: Buffer) => {
+  server.on("upgrade", (asked, socket: NodeNet.Socket, head: Buffer) => {
     socket.on("error", () => socket.destroy());
     socket.setNoDelay(true);
-    const key = request.headers["sec-websocket-key"];
-    if (!isForUs(request) || request.headers.upgrade?.toLowerCase() !== "websocket" || !key) {
+    const key = asked.headers["sec-websocket-key"];
+    if (!isForUs(asked) || asked.headers.upgrade?.toLowerCase() !== "websocket" || !key) {
       socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
       return;
     }
-    open("sockets").then(
-      ({ http }) => carryWebSocket(http, address(), request, key, socket, head),
-      () => socket.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n"),
-    );
+    session("sockets")
+      .then((http) => carryWebSocket(request, http, address(), asked, key, socket, head))
+      .catch(() => socket.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n"));
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -194,24 +299,21 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
     open: async () => {
       await (
         await open("requests")
-      ).welcomed;
+      ).connection.welcomed;
     },
     close: () => {
       closed = true;
+      stopWatching();
       server.close();
       server.closeAllConnections();
-      for (const lane of lanes.values()) {
-        lane.then(
-          ({ http }) => http.destroy(),
-          () => undefined,
-        );
-      }
+      for (const http of sessions.keys()) http.destroy();
     },
   };
 }
 
 /** RFC 6455 from the window, RFC 8441 to the machine, and the same frames between them. */
 function carryWebSocket(
+  send: Request,
   session: NodeHttp2.ClientHttp2Session,
   address: string,
   request: NodeHttp.IncomingMessage,
@@ -221,7 +323,8 @@ function carryWebSocket(
 ) {
   const start = () => {
     const { "sec-websocket-key": _key, ...headers } = requestHeaders(request.headers);
-    const stream = session.request(
+    const stream = send(
+      session,
       {
         ...headers,
         ":method": "CONNECT",
@@ -230,7 +333,7 @@ function carryWebSocket(
         ":authority": address,
         ":path": request.url,
       },
-      { endStream: false },
+      false,
     );
     stream.once("response", (answer) => {
       const status = answer[":status"] ?? 502;

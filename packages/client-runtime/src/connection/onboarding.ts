@@ -148,7 +148,7 @@ function bearerConnectionId(environmentId: EnvironmentId, httpBaseUrl: string): 
 
 /** For whatever would use a sealed machine's saved address, an older T3 Code included: it fails. */
 function addressOfNothing(machine: SealedMachine) {
-  const nowhere = `${machine.hostname.split(":", 1)[0]}.sealed.invalid`;
+  const nowhere = `${machine.hostname.split(":", 1)[0] || "direct"}.sealed.invalid`;
   return { httpBaseUrl: `https://${nowhere}/`, wsBaseUrl: `wss://${nowhere}/` };
 }
 

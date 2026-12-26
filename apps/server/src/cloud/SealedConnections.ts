@@ -1,8 +1,13 @@
-import type { SealedConnectionsMode } from "@t3tools/contracts/settings";
+import * as NodeNet from "node:net";
+
+import type {
+  SealedConnectionsMode,
+  ServerSettings as Settings,
+} from "@t3tools/contracts/settings";
 import type { SealedDevice, SealedLinkUnavailableReason } from "@t3tools/contracts/auth";
 import { AuthStandardClientScopes, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { buildSealedPairingLink } from "@t3tools/shared/remote";
+import { buildSealedPairingLink, isDirectAddress } from "@t3tools/shared/remote";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -24,12 +29,28 @@ import * as RelayConnector from "./RelayConnector.ts";
 
 /** What the user chose, for the connector to be started with. */
 export class SealedConnectionsChoice extends Context.Reference<{
-  readonly mode: Effect.Effect<SealedConnectionsMode>;
+  readonly current: Effect.Effect<RelayConnector.SealedChoice>;
   /** Also emits when another setting changed. */
-  readonly changes: Stream.Stream<SealedConnectionsMode>;
+  readonly changes: Stream.Stream<RelayConnector.SealedChoice>;
 }>("t3/cloud/SealedConnections/SealedConnectionsChoice", {
-  defaultValue: () => ({ mode: Effect.succeed("off" as const), changes: Stream.empty }),
+  defaultValue: () => ({
+    current: Effect.succeed(RelayConnector.UNSEALED),
+    changes: Stream.empty,
+  }),
 }) {}
+
+const choiceIn = (settings: Settings): RelayConnector.SealedChoice => ({
+  mode: settings.sealedConnections,
+  listen: isListenAddress(settings.sealedConnectionsListen)
+    ? settings.sealedConnectionsListen
+    : null,
+});
+
+/** An address of this machine, which has no name, and a port. */
+export const isListenAddress = (value: string): boolean => {
+  const host = value.slice(0, value.lastIndexOf(":"));
+  return isDirectAddress(value) && NodeNet.isIP(host.replace(/^\[(.+)\]$/, "$1")) !== 0;
+};
 
 export const chosenMode = (serverSettings: ServerSettings.ServerSettingsService["Service"]) =>
   serverSettings.getSettings.pipe(
@@ -42,10 +63,11 @@ export const layerChoice = Layer.effect(
   Effect.gen(function* () {
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     return {
-      mode: chosenMode(serverSettings),
-      changes: serverSettings.streamChanges.pipe(
-        Stream.map((settings) => settings.sealedConnections),
+      current: serverSettings.getSettings.pipe(
+        Effect.map(choiceIn),
+        Effect.orElseSucceed(() => RelayConnector.UNSEALED),
       ),
+      changes: serverSettings.streamChanges.pipe(Stream.map(choiceIn)),
     };
   }),
 );

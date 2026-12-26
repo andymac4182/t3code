@@ -5,7 +5,8 @@ import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
 
-import { readTickets, SealedTicketsFile, ticketOfLink } from "./sealedTickets.ts";
+import { MachineLists } from "./machineLists.ts";
+import { readTickets, ticketOfLink, ticketsOf } from "./sealedTickets.ts";
 
 const ticket = (n: number) => `ticket-number-${String(n).padStart(8, "0")}`;
 
@@ -13,27 +14,27 @@ it("shows a ticket once, also after a restart, and the newest first", () => {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sealed-tickets-"));
   try {
     const path = NodePath.join(directory, "state", "sealed-tickets.json");
-    const first = new SealedTicketsFile(path);
-    expect(first.of("a").take()).toBeUndefined();
-    first.of("a").put([ticket(1), ticket(2)]);
-    first.of("a").put([ticket(3)]);
-    first.of("b").put(Array.from({ length: 40 }, (_, n) => ticket(100 + n)));
-    expect(first.of("a").take()).toBe(ticket(3));
+    const first = new MachineLists(path, readTickets);
+    expect(ticketsOf(first, "a").take()).toBeUndefined();
+    ticketsOf(first, "a").put([ticket(1), ticket(2)]);
+    ticketsOf(first, "a").put([ticket(3)]);
+    ticketsOf(first, "b").put(Array.from({ length: 40 }, (_, n) => ticket(100 + n)));
+    expect(ticketsOf(first, "a").take()).toBe(ticket(3));
 
-    const second = new SealedTicketsFile(path);
-    expect(second.of("a").take()).toBe(ticket(1));
-    expect(second.of("a").take()).toBe(ticket(2));
-    expect(second.of("a").take()).toBeUndefined();
+    const second = new MachineLists(path, readTickets);
+    expect(ticketsOf(second, "a").take()).toBe(ticket(1));
+    expect(ticketsOf(second, "a").take()).toBe(ticket(2));
+    expect(ticketsOf(second, "a").take()).toBeUndefined();
     let left = 0;
-    while (second.of("b").take() !== undefined) left++;
+    while (ticketsOf(second, "b").take() !== undefined) left++;
     expect(left).toBe(16);
 
-    second.of("b").put([ticket(5)]);
+    ticketsOf(second, "b").put([ticket(5)]);
     second.forget("b");
-    expect(new SealedTicketsFile(path).of("b").take()).toBeUndefined();
+    expect(ticketsOf(new MachineLists(path, readTickets), "b").take()).toBeUndefined();
 
     NodeFS.writeFileSync(path, "\0\0");
-    expect(new SealedTicketsFile(path).of("a").take()).toBeUndefined();
+    expect(ticketsOf(new MachineLists(path, readTickets), "a").take()).toBeUndefined();
   } finally {
     NodeFS.rmSync(directory, { recursive: true });
   }

@@ -417,7 +417,13 @@ export type DesktopSshEnvironmentTarget = typeof DesktopSshEnvironmentTargetSche
 
 /** A machine that takes connections the T3 Connect server between them cannot read. */
 export const SealedMachineSchema = Schema.Struct({
+  /** At a T3 Connect server. Empty for a machine that has none. */
   hostname: Schema.String,
+  /**
+   * Where its link says that the machine itself takes connections, each a host and a port. Another
+   * network can have another machine there, so only `key` tells which one answers.
+   */
+  direct: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The SHA-256 of the machine's public key, base64url. Only the machine itself may say it. */
   key: Schema.String,
 });

@@ -1,32 +1,10 @@
-// oxlint-disable effecttsgo/node-builtin-import -- the other end of Node's own TLS.
-import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 
 import { expect, it } from "@effect/vitest";
 
 import { generateAppKey, openTls, passFor } from "./sealedConnection.ts";
-
-// Made for this test and used nowhere else.
-const KEY = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgDVbfQ9g1RkHVQEUs
-x1jw/XM/K6d7t0BU43xWpypWznKhRANCAAQAUWeag7gMCNrTU9tGsdOknnPYf66k
-2szqf2Hhx3Aja7UNKb9avuNSvjtpAb4YiL3nmHNLBQ/C8yQVr23S3dqB
------END PRIVATE KEY-----`;
-const CERTIFICATE = `-----BEGIN CERTIFICATE-----
-MIIBizCCATGgAwIBAgIUYyWZP0YgiKZFA0k7o6XZxzYMPDYwCgYIKoZIzj0EAwIw
-GjEYMBYGA1UEAwwPbWFjaGluZS5pbnZhbGlkMCAXDTI2MTIyNjA4NDAzMloYDzIx
-MjYxMjAyMDg0MDMyWjAaMRgwFgYDVQQDDA9tYWNoaW5lLmludmFsaWQwWTATBgcq
-hkjOPQIBBggqhkjOPQMBBwNCAAQAUWeag7gMCNrTU9tGsdOknnPYf66k2szqf2Hh
-x3Aja7UNKb9avuNSvjtpAb4YiL3nmHNLBQ/C8yQVr23S3dqBo1MwUTAdBgNVHQ4E
-FgQUa20PSx7K7Spz7AWWPdiK8mUa4iMwHwYDVR0jBBgwFoAUa20PSx7K7Spz7AWW
-PdiK8mUa4iMwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBgJrYR
-AjnNBHMuSgoPxSK6NCyY/gmR5/Wem+f+Q/NxeQIhALaDvqut/ayaCP+m1gYRoMix
-Z7Uyzfd3mt3ojM8Y4zUr
------END CERTIFICATE-----`;
-const digest = NodeCrypto.createHash("sha256")
-  .update(NodeCrypto.createPublicKey(KEY).export({ type: "spki", format: "der" }))
-  .digest("base64url");
+import { MACHINE } from "./testKeys.ts";
 
 /** Lets `use` connect to the machine, and says what reached it inside the encryption. */
 async function heardBy(
@@ -39,8 +17,8 @@ async function heardBy(
     server.once("connection", (carrier) => {
       const socket = new NodeTls.TLSSocket(carrier, {
         isServer: true,
-        key: KEY,
-        cert: CERTIFICATE,
+        key: MACHINE.key,
+        cert: MACHINE.certificate,
         ALPNProtocols: ["agentuplink-sealed/0"],
         ecdhCurve: "X25519MLKEM768",
       });
@@ -67,7 +45,7 @@ it("sends nothing to a machine whose key is another one than the link said", asy
   expect(toOther).toBe("");
 
   const toKnown = await heardBy(async (carrier) =>
-    (await openTls(carrier, { hostname: "machine.invalid", key: digest })).end("hello"),
+    (await openTls(carrier, { hostname: "machine.invalid", key: MACHINE.digest })).end("hello"),
   );
   expect(toKnown).toBe("hello");
 });
@@ -76,7 +54,7 @@ it("survives a broken connection that nobody reads yet", async () => {
   let closed: Promise<unknown> | undefined;
   await heardBy(
     async (carrier) => {
-      const socket = await openTls(carrier, { hostname: "machine.invalid", key: digest });
+      const socket = await openTls(carrier, { hostname: "machine.invalid", key: MACHINE.digest });
       // An error without a listener would end the app, and this test.
       closed = new Promise((resolve) => socket.once("close", resolve));
     },
@@ -88,7 +66,7 @@ it("survives a broken connection that nobody reads yet", async () => {
 // agentuplink has the same line in its tests (`tunnel-sealed`, `pass.rs`).
 it("tells the machine that a connection comes from a link it made", () => {
   const options = {
-    machine: { hostname: "machine.invalid", key: digest },
+    machine: { hostname: "machine.invalid", key: MACHINE.digest },
     appKey: generateAppKey(),
     invite: { secret: "a link", name: "Test" },
   };

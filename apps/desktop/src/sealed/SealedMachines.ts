@@ -7,7 +7,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { generateAppKey, SealedConnectionError } from "./sealedConnection.ts";
 import { openSealedGateway, type SealedGateway } from "./sealedGateway.ts";
-import { SealedTicketsFile } from "./sealedTickets.ts";
+import { MachineLists } from "./machineLists.ts";
+import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
+import { readTickets, ticketsOf } from "./sealedTickets.ts";
 
 interface OpenMachine {
   readonly appKey: string;
@@ -26,9 +28,9 @@ export class SealedMachines extends Context.Service<
 const make = Effect.gen(function* () {
   const deviceName = yield* HostProcess.Hostname;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
-  const tickets = new SealedTicketsFile(
-    environment.path.join(environment.stateDir, "sealed-tickets.json"),
-  );
+  const file = (name: string) => environment.path.join(environment.stateDir, name);
+  const tickets = new MachineLists(file("sealed-tickets.json"), readTickets);
+  const addresses = new MachineLists(file("sealed-addresses.json"), readKeptAddresses);
   const machines = new Map<string, OpenMachine>();
   // A machine may let this app in and the answer get lost. The same link then works again, but
   // only for the same key.
@@ -56,7 +58,8 @@ const make = Effect.gen(function* () {
         gateway: openSealedGateway({
           machine,
           appKey,
-          tickets: tickets.of(id(machine)),
+          tickets: ticketsOf(tickets, id(machine)),
+          addresses: addressesOf(addresses, id(machine), machine.direct),
           ...(inviteSecret === undefined
             ? {}
             : { invite: { secret: inviteSecret, name: deviceName } }),
@@ -120,6 +123,7 @@ const make = Effect.gen(function* () {
         void stop(machines.get(id(machine)));
         machines.delete(id(machine));
         tickets.forget(id(machine));
+        addresses.forget(id(machine));
       }),
     ),
   });

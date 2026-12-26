@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildPairingAppLink, readPairingAppLink, resolveRemotePairingTarget } from "./remote.ts";
+import {
+  buildPairingAppLink,
+  readPairingAppLink,
+  readSealedPairingLink,
+  resolveRemotePairingTarget,
+  sealedMachineAddress,
+} from "./remote.ts";
 
 describe("remote", () => {
   it("derives backend urls and token from a pairing url", () => {
@@ -81,4 +87,33 @@ describe("remote", () => {
       readPairingAppLink(`https://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`),
     ).toBeNull();
   });
+});
+
+it("reads where a machine itself takes connections, and refuses a link that says it badly", () => {
+  const [key, secret] = ["k".repeat(43), "s".repeat(43)];
+  const link = (host: string, direct: string) =>
+    readSealedPairingLink(`agentuplink-sealed-0://${host}/${key}.${secret}${direct}#token=code`);
+  expect(link("desk.example.com", "")?.machine).toEqual({ hostname: "desk.example.com", key });
+  expect(link("desk.example.com", "?direct=192.168.1.5:7443,[fd00::5]:7443")?.machine).toEqual({
+    hostname: "desk.example.com",
+    key,
+    direct: ["192.168.1.5:7443", "[fd00::5]:7443"],
+  });
+  const alone = link("", "?direct=desk.lan:7443")!.machine;
+  expect(alone).toEqual({ hostname: "", key, direct: ["desk.lan:7443"] });
+  expect(sealedMachineAddress(alone)).toBe("desk.lan:7443");
+  for (const [host, direct] of [
+    ["", ""],
+    ["a.test", "?direct="],
+    ["a.test", "?direct=192.168.1.5"],
+    ["a.test", "?direct=192.168.1.5:0"],
+    ["a.test", "?direct=192.168.1.5:65536"],
+    ["a.test", "?direct=user@desk.lan:1"],
+    ["a.test", "?direct=desk.lan/x:1"],
+    ["a.test", "?direct=a:1,"],
+    ["a.test", `?direct=${Array.from({ length: 9 }, () => "a:1").join()}`],
+    ["a.test", "?other=a:1"],
+  ] as const) {
+    expect(link(host, direct), `${host} ${direct}`).toBeNull();
+  }
 });

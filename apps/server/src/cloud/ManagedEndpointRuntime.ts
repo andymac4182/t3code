@@ -3,7 +3,6 @@ import {
   type RelayManagedEndpointRuntimeConfig,
   type RelayManagedTunnelProviderKind,
 } from "@t3tools/contracts/relay";
-import type { SealedConnectionsMode } from "@t3tools/contracts/settings";
 import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -143,7 +142,7 @@ interface CloudflaredConnector extends ConnectorProcess {
 interface StructuredConnector extends ConnectorProcess {
   readonly providerKind: "t3_relay";
   readonly report: Ref.Ref<RelayConnector.ConnectorReport>;
-  readonly sealed: SealedConnectionsMode;
+  readonly sealed: RelayConnector.SealedChoice;
 }
 
 type ActiveConnector = CloudflaredConnector | StructuredConnector;
@@ -1208,10 +1207,10 @@ export const make = Effect.gen(function* () {
     if (Result.isFailure(prepared)) {
       return { failure: "spawn-failed", reason: String(prepared.failure) };
     }
-    const sealed = { mode: yield* sealedConnections.mode, port };
+    const sealed = yield* sealedConnections.current;
     return {
       command: RelayConnector.command({
-        sealed,
+        sealed: { ...sealed, port },
         executablePath,
         token: config.connectorToken,
         stateDir: connectorStateDir,
@@ -1224,7 +1223,7 @@ export const make = Effect.gen(function* () {
         const connector: StructuredConnector = {
           ...process,
           providerKind: "t3_relay",
-          sealed: sealed.mode,
+          sealed,
           report: yield* Ref.make(RelayConnector.emptyReport),
         };
         const heartbeats = yield* Queue.sliding<void>(1);
@@ -1434,10 +1433,11 @@ export const make = Effect.gen(function* () {
 
   // The connector reads the setting when it starts. Its supervisor starts the next one.
   yield* sealedConnections.changes.pipe(
-    Stream.runForEach((mode) =>
+    Stream.runForEach((choice) =>
       Effect.gen(function* () {
         const active = yield* Ref.get(activeRef);
-        if (active?.providerKind !== "t3_relay" || active.sealed === mode) return;
+        if (active?.providerKind !== "t3_relay") return;
+        if (active.sealed.mode === choice.mode && active.sealed.listen === choice.listen) return;
         yield* active.child
           .kill({ forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER })
           .pipe(Effect.ignore);

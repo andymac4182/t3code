@@ -1592,6 +1592,11 @@ export const ServerSettings = Schema.Struct({
   sealedConnections: SealedConnectionsMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
   ),
+  /**
+   * Where this machine takes those connections itself, from its own networks and with no server
+   * between, such as `0.0.0.0:7443`. Empty for nowhere.
+   */
+  sealedConnectionsListen: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 
   enableAgentBrowserAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
@@ -2407,6 +2412,7 @@ export const ServerSettingsPatch = Schema.Struct({
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
   sealedConnections: Schema.optionalKey(SealedConnectionsMode),
+  sealedConnectionsListen: Schema.optionalKey(Schema.String),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),
   enablePreviewTunnel: Schema.optionalKey(Schema.Boolean),
   cloudSpeechCredentials: Schema.optionalKey(
@@ -2620,6 +2626,7 @@ export function requiredScopesForServerSettingsPatch(
     if (
       key === "requireConnectDeviceApproval" ||
       key === "sealedConnections" ||
+      key === "sealedConnectionsListen" ||
       key === "enablePreviewTunnel"
     ) {
       changesAccess = true;

@@ -11,6 +11,7 @@ import * as NodeTls from "node:tls";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
+import { readDirectAddresses } from "@t3tools/shared/remote";
 import { readTickets, ticketOfLink, type SealedTickets } from "./sealedTickets.ts";
 
 const PATH = "/agentuplink/sealed/0";
@@ -138,6 +139,7 @@ function readAnswer(answer: Buffer): MachineAbilities | SealedFailure {
     return {
       unpacks: "zstd" in said && said.zstd === true,
       tickets: readTickets("tickets" in said ? said.tickets : undefined),
+      direct: readDirectAddresses("direct" in said ? said.direct : undefined) ?? [],
     };
   }
   const why = "why" in said ? said.why : undefined;
@@ -264,6 +266,8 @@ export interface MachineAbilities {
   readonly unpacks: boolean;
   /** For the next time that the server between has no place left. */
   readonly tickets: readonly string[];
+  /** Where it takes connections itself now. */
+  readonly direct: readonly string[];
 }
 
 export interface SealedConnection {
@@ -338,8 +342,12 @@ function openWebSocket(
   options: SealedConnectionOptions,
   first: Buffer,
   ticket: string | undefined,
+  direct: string | undefined,
 ): NodeWS.WebSocket {
-  const webSocket = new NodeWS.WebSocket(`wss://${options.machine.hostname}${PATH}`, {
+  // What goes out before the machine has proved its key says nothing about it or this app, so
+  // whoever has its address on this network may have it.
+  const address = direct === undefined ? `wss://${options.machine.hostname}` : `ws://${direct}`;
+  const webSocket = new NodeWS.WebSocket(`${address}${PATH}`, {
     headers: {
       [FIRST_MESSAGE_HEADER]: first.toString("base64url"),
       [PASS_HEADER]: passFor(options, first),
@@ -358,6 +366,13 @@ function openWebSocket(
   return webSocket;
 }
 
+/** The same at an address of the machine itself, with no server between. */
+export const openDirectConnection = (
+  options: SealedConnectionOptions,
+  address: string,
+  signal: AbortSignal,
+): Promise<SealedConnection> => openOnce(options, { direct: address, signal });
+
 /** Resolves once the far end has proved that it holds the machine's key. */
 export async function openSealedConnection(
   options: SealedConnectionOptions,
@@ -370,7 +385,7 @@ export async function openSealedConnection(
     const ticket =
       options.invite === undefined ? options.tickets?.take() : ticketOfLink(options.invite.secret);
     if (ticket === undefined) throw error;
-    return openOnce(options, ticket);
+    return openOnce(options, { ticket });
   }
 }
 
@@ -382,12 +397,14 @@ class NoPlaceLeftError extends SealedConnectionError {
 
 async function openOnce(
   options: SealedConnectionOptions,
-  ticket?: string,
+  way: { readonly ticket?: string; readonly direct?: string; readonly signal?: AbortSignal } = {},
 ): Promise<SealedConnection> {
-  const carrier = new Carrier((first) => openWebSocket(options, first, ticket));
+  const carrier = new Carrier((first) => openWebSocket(options, first, way.ticket, way.direct));
   // Whoever reads the stream hears of an error too; without a listener here one would end the app.
   carrier.on("error", () => undefined);
   const timer = setTimeout(() => carrier.destroy(), OPEN_TIMEOUT_MS);
+  const giveUp = () => carrier.destroy();
+  way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
     const socket = await openTls(carrier, options.machine);
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));
@@ -405,6 +422,8 @@ async function openOnce(
     throw error instanceof SealedConnectionError
       ? error
       : new SealedConnectionError("unreachable", error);
+  } finally {
+    way.signal?.removeEventListener("abort", giveUp);
   }
 }
 
@@ -413,12 +432,17 @@ function openHttp(stream: NodeStream.Duplex, carrier: Carrier): NodeHttp2.Client
     createConnection: () => stream,
     settings: { enablePush: false, initialWindowSize: STREAM_WINDOW },
   });
-  session.on("error", () => undefined);
-  session.once("connect", () => session.setLocalWindowSize(CONNECTION_WINDOW));
+  // Node says that a session is closed only once its stream is.
+  session.on("error", () => carrier.destroy());
+  // Both throw on a session that ended first, and nothing is there to catch it.
+  session.once("connect", () => {
+    if (!session.destroyed) session.setLocalWindowSize(CONNECTION_WINDOW);
+  });
   // A link that dies without a word, as when a laptop sleeps, is only seen by asking.
   const pings = setInterval(() => {
+    if (session.destroyed) return;
     const late = setTimeout(() => session.destroy(), PING_TIMEOUT_MS);
-    if (!session.ping(() => clearTimeout(late))) clearTimeout(late);
+    session.ping(() => clearTimeout(late));
   }, PING_INTERVAL_MS);
   session.once("close", () => {
     clearInterval(pings);

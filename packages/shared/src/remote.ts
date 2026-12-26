@@ -202,10 +202,32 @@ export const readPairingAppLink = (value: string): string | null => {
   return url.searchParams.get(PAIRING_APP_LINK_PARAM)?.trim() || null;
 };
 
-const SEALED_LINK = /^agentuplink-sealed-0:\/\/([a-z0-9.:-]{1,260})\/([\w-]{43})\.([\w-]{43})$/i;
+const SEALED_LINK =
+  /^agentuplink-sealed-0:\/\/([a-z0-9.:-]{0,260})\/([\w-]{43})\.([\w-]{43})(?:\?direct=(.{1,2200}))?$/i;
+const MOST_DIRECT_ADDRESSES = 8;
+const DIRECT_ADDRESS = /^(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):(\d{1,5})$/i;
+
+/** Where a machine takes connections itself: a host and a port, such as `192.168.1.5:7443`. */
+export const isDirectAddress = (value: string): boolean => {
+  const port = Number(DIRECT_ADDRESS.exec(value)?.[1] ?? 0);
+  return port > 0 && port <= 65_535;
+};
+
+/** The addresses a machine says it has, or `null` for anything else. */
+export const readDirectAddresses = (said: unknown): string[] | null =>
+  Array.isArray(said) &&
+  said.length <= MOST_DIRECT_ADDRESSES &&
+  said.every((one): one is string => typeof one === "string" && isDirectAddress(one))
+    ? said
+    : null;
 
 export interface SealedPairingLink {
-  readonly machine: { readonly hostname: string; readonly key: string };
+  /** Without a hostname it is not at any T3 Connect server. */
+  readonly machine: {
+    readonly hostname: string;
+    readonly key: string;
+    readonly direct?: readonly string[];
+  };
   /** Lets one app in at the machine, once. */
   readonly secret: string;
   readonly pairingCode: string;
@@ -217,11 +239,22 @@ export interface SealedPairingLink {
  */
 export const readSealedPairingLink = (value: string): SealedPairingLink | null => {
   const [link = "", fragment = ""] = value.trim().split("#", 2);
-  const [, hostname, key, secret] = SEALED_LINK.exec(link) ?? [];
+  const [, hostname = "", key, secret, addresses] = SEALED_LINK.exec(link) ?? [];
+  const direct = addresses === undefined ? [] : readDirectAddresses(addresses.split(","));
   const pairingCode = new URLSearchParams(fragment).get(PAIRING_TOKEN_PARAM)?.trim();
-  if (!hostname || !key || !secret || !pairingCode) return null;
-  return { machine: { hostname: hostname.toLowerCase(), key }, secret, pairingCode };
+  if (!key || !secret || !pairingCode || direct === null) return null;
+  if (hostname === "" && direct.length === 0) return null;
+  const machine = { hostname: hostname.toLowerCase(), key };
+  return {
+    machine: direct.length === 0 ? machine : { ...machine, direct },
+    secret,
+    pairingCode,
+  };
 };
+
+/** What to call the place of such a machine. */
+export const sealedMachineAddress = (machine: SealedPairingLink["machine"]): string =>
+  machine.hostname || (machine.direct?.[0] ?? "");
 
 export const buildSealedPairingLink = (invite: string, pairingCode: string): string =>
   `${invite.trim()}#${new URLSearchParams([[PAIRING_TOKEN_PARAM, pairingCode]])}`;

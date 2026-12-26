@@ -963,6 +963,43 @@ const encryptionSetCommand = Command.make("set", {
   ),
 );
 
+const encryptionListenCommand = Command.make("listen", {
+  ...projectLocationFlags,
+  address: Argument.String("address").pipe(
+    Argument.withDescription(
+      "`off`, or an address and a port of this machine, such as `0.0.0.0:7443` for all it has.",
+    ),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Choose where devices on this machine's own networks reach it without the T3 Connect server.",
+  ),
+  Command.withHandler((flags) =>
+    runCloudCommand(
+      flags,
+      Effect.gen(function* () {
+        const listen = flags.address === "off" ? "" : flags.address;
+        if (listen !== "" && !SealedConnections.isListenAddress(listen)) {
+          return yield* new CliError.UserError({
+            cause: flags.address,
+            userMessage: `${flags.address} is not an address and a port, such as 0.0.0.0:7443.`,
+          });
+        }
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        yield* updateSettingsFile(settingsPath, (settings) => ({
+          ...settings,
+          sealedConnectionsListen: listen,
+        }));
+        yield* Console.log(
+          listen === ""
+            ? "Encrypted connections come through T3 Connect only."
+            : `Encrypted connections also come to ${listen}, once they are on.`,
+        );
+      }),
+    ),
+  ),
+);
+
 const encryptionLinkCommand = Command.make("link", projectLocationFlags).pipe(
   Command.withDescription("Make a link that lets one device in, once, within ten minutes."),
   Command.withHandler((flags) =>
@@ -1025,6 +1062,7 @@ const connectEncryptionCommand = Command.make("encryption").pipe(
   ),
   Command.withSubcommands([
     encryptionSetCommand,
+    encryptionListenCommand,
     encryptionLinkCommand,
     encryptionDevicesCommand,
     encryptionRemoveCommand,

@@ -5,6 +5,7 @@ import {
   isTailnetHost,
   normalizeHostname,
 } from "@t3tools/shared/hostClassification";
+import { sealedMachineAddress } from "@t3tools/shared/remote";
 import { parseUrl } from "@t3tools/shared/url";
 import type { DesktopSshEnvironmentTarget, SealedMachine } from "@t3tools/contracts/ipc";
 import * as Option from "effect/Option";
@@ -40,7 +41,7 @@ const RELAY_ROUTE_ID = "relay";
 const SEALED_ROUTE_PREFIX = "sealed:";
 
 export const sealedConnectionId = (environmentId: string, machine: SealedMachine): string =>
-  `${SEALED_ROUTE_PREFIX}${environmentId}:${machine.hostname}`;
+  `${SEALED_ROUTE_PREFIX}${environmentId}:${machine.hostname || machine.key}`;
 
 export const isSealedTarget = (target: ConnectionTarget): boolean =>
   target._tag === "BearerConnectionTarget" && target.connectionId.startsWith(SEALED_ROUTE_PREFIX);
@@ -369,7 +370,7 @@ export function connectionRouteAddress(route: ConnectionRoute): string | null {
   }
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag === "BearerConnectionProfile" && profile.sealed !== undefined) {
-    return profile.sealed.hostname;
+    return sealedMachineAddress(profile.sealed);
   }
   return routeHttpBaseUrl(route);
 }

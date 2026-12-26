@@ -93,9 +93,16 @@ export const resolveExecutable = Effect.fn("RelayConnector.resolveExecutable")(f
   return (yield* Effect.promise(async () => resolve(command, platform, env))) ?? null;
 });
 
-/** Whether connections that the relay cannot read are taken, and the port they lead to. */
-export interface SealedStart {
+/** Whether connections that the relay cannot read are taken, and where besides at the relay. */
+export interface SealedChoice {
   readonly mode: SealedConnectionsMode;
+  readonly listen: string | null;
+}
+
+export const UNSEALED: SealedChoice = { mode: "off", listen: null };
+
+export interface SealedStart extends SealedChoice {
+  /** What they lead to. */
   readonly port: number;
 }
 
@@ -119,6 +126,9 @@ export const command = (input: {
         : {
             RELAY_CONNECTOR_SEALED: input.sealed.mode,
             RELAY_CONNECTOR_SEALED_ORIGIN: `127.0.0.1:${input.sealed.port}`,
+            ...(input.sealed.listen === null
+              ? {}
+              : { RELAY_CONNECTOR_DIRECT: input.sealed.listen }),
           }),
     },
     shell: false,
