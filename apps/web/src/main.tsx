@@ -7,10 +7,11 @@ import "./index.css";
 
 import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
 import { launchConnectServerRecord } from "./cloud/connectServerRecord";
-import { resolveCloudPublicConfig, usesClerk } from "./cloud/publicConfig";
+import { canHaveAccount, resolveCloudPublicConfig, usesClerk } from "./cloud/publicConfig";
 import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
+import { preloadConnectOnboardingDialog } from "./components/cloud/ConnectOnboardingDialogHost";
 import { whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
 
@@ -47,6 +48,7 @@ if (isElectron) {
 
 export const startup = Promise.all([
   managedAuthShellModule?.then((module) => module.default) ?? null,
+  canHaveAccount ? preloadConnectOnboardingDialog().catch(() => undefined) : null,
   // Chained so settings have usually hydrated; English resolves without a chunk load.
   initialRouteLoad.then(whenLocaleReady),
 ])

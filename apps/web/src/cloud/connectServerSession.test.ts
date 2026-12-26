@@ -55,6 +55,18 @@ describe("the user's own T3 Connect server", () => {
     expect(built.clerkPublishableKey).not.toBeNull();
   });
 
+  it("can have an account at launch only with a server in use", async () => {
+    vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "");
+    vi.stubEnv("VITE_CLERK_JWT_TEMPLATE", "");
+    vi.stubEnv("VITE_T3CODE_RELAY_URL", "");
+
+    openPage(null);
+    expect((await import("./publicConfig")).canHaveAccount).toBe(false);
+
+    openPage({ server: SERVER, account: null, replacedServer: false });
+    expect((await import("./publicConfig")).canHaveAccount).toBe(true);
+  });
+
   it("refuses an answer this tab did not ask for and takes its code out of the address", async () => {
     const { location } = openPage(
       null,

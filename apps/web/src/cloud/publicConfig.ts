@@ -184,6 +184,9 @@ export function hasClerkConfig(): boolean {
 /** Settled at launch, like Clerk's provider: its hooks throw on a page where this is false. */
 export const usesClerk = hasClerkConfig();
 
+/** Whether this page can have an account without reloading, as naming another server reloads it. */
+export const canHaveAccount = usesClerk || launchConnectServerRecord !== null;
+
 export function resolveRelayClerkTokenOptions() {
   const { clerkJwtTemplate } = resolveCloudPublicConfig();
   if (!clerkJwtTemplate) {
