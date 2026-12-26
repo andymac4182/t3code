@@ -215,7 +215,7 @@ Each part above says what keeps it safe and what is still open. Two things apply
 - Commercial sign-in providers such as Entra or Okta
 - Linking or using a machine through the relay from 65698, where I tested only sign-in
 
-The sign-in and machine tests were repeated after I brought my fork up to date with T3’s main, and passed. The recovery check is from before that. The alert tests and the last two rows are from the branch linked below.
+The sign-in and machine tests were repeated after I brought my fork up to date with T3’s main, and passed. The recovery check is from before that. The alert tests and the last two rows are from the branch linked below. After its latest merge of T3’s main I repeated only the web app’s sign-in and use of a machine, and the automated checks.
 
 ## What I’d change before it went in
 
