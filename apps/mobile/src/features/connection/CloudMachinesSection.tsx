@@ -113,6 +113,7 @@ function MachineRow({
   const resume = useAtomCommand(cloudMachines.resume, quiet);
   const remove = useAtomCommand(cloudMachines.remove, quiet);
   const answerSetup = useAtomCommand(cloudMachines.answerSetup, quiet);
+  const waitForLink = useAtomCommand(cloudMachines.waitForLink, quiet);
   const register = useAtomCommand(environmentCatalog.register, quiet);
   const forget = useAtomCommand(environmentCatalog.remove, quiet);
   const refreshEnvironments = useAtomCommand(relayEnvironmentDiscovery.refreshAfterMutation, quiet);
@@ -150,6 +151,8 @@ function MachineRow({
   };
 
   const open = async (environmentId: EnvironmentId) => {
+    const linked = await attempt(waitForLink({ accountId, environmentId }));
+    if (!linked.done) return fail(gt`Could not open ${{ name }}`, linked.error);
     const result = await attempt(
       register(
         new RelayConnectionRegistration({
