@@ -202,6 +202,33 @@ export const readPairingAppLink = (value: string): string | null => {
   return url.searchParams.get(PAIRING_APP_LINK_PARAM)?.trim() || null;
 };
 
+const SEALED_LINK = /^agentuplink-sealed-0:\/\/([a-z0-9.:-]{1,260})\/([\w-]{43})\.([\w-]{43})$/i;
+
+export interface SealedPairingLink {
+  readonly machine: { readonly hostname: string; readonly key: string };
+  /** Lets one app in at the machine, once. */
+  readonly secret: string;
+  readonly pairingCode: string;
+}
+
+/**
+ * Reads the link a machine shows for a connection that the T3 Connect server cannot read. It is no
+ * web address on purpose: a page that server sends could read one that a browser opened.
+ */
+export const readSealedPairingLink = (value: string): SealedPairingLink | null => {
+  const [link = "", fragment = ""] = value.trim().split("#", 2);
+  const [, hostname, key, secret] = SEALED_LINK.exec(link) ?? [];
+  const pairingCode = new URLSearchParams(fragment).get(PAIRING_TOKEN_PARAM)?.trim();
+  if (!hostname || !key || !secret || !pairingCode) return null;
+  return { machine: { hostname: hostname.toLowerCase(), key }, secret, pairingCode };
+};
+
+export const buildSealedPairingLink = (invite: string, pairingCode: string): string =>
+  `${invite.trim()}#${new URLSearchParams([[PAIRING_TOKEN_PARAM, pairingCode]])}`;
+
+export const isSealedPairingLink = (value: string): boolean =>
+  value.trim().toLowerCase().startsWith("agentuplink-sealed-");
+
 export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;
   readonly host?: string;

@@ -1,4 +1,5 @@
 import type { ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OpenSealedMachineResult } from "@t3tools/contracts/ipc";
 import type { EnvironmentAuthInvalidError } from "@t3tools/contracts/environmentHttp";
 import type { RelayProtectedError } from "@t3tools/contracts/relay";
 import type { ManagedRelayClientError } from "../relay/managedRelay.ts";
@@ -32,6 +33,56 @@ export function credentialMissingError(connectionId: string): ConnectionBlockedE
     ...translatableDetail(msg`Connection credential ${{ connectionId }} is unavailable.`),
     hop: "device",
   });
+}
+
+/** None of these offers a way to go on without encryption: that is what a dishonest carrier wants. */
+export function sealedMachineError(
+  failure: Extract<OpenSealedMachineResult, { readonly type: "failed" }>["failure"],
+): ConnectionAttemptError {
+  switch (failure) {
+    case "wrong-key":
+      return new ConnectionBlockedError({
+        reason: "configuration",
+        hop: "server",
+        failureCause: "sealed_key_changed",
+        ...translatableDetail(
+          msg(
+            "This machine's key has changed, so T3 Code sent it nothing. If you set the machine up again, remove it here and add it with a new link from it. If you didn't, something else may be answering in its place.",
+          ),
+        ),
+      });
+    case "not-approved":
+      return new ConnectionBlockedError({
+        reason: "configuration",
+        hop: "server",
+        failureCause: "sealed_not_approved",
+        ...translatableDetail(
+          msg(
+            "This device was removed on the machine. To use it again, make a new link there and add it here.",
+          ),
+        ),
+      });
+    case "link-invalid":
+      return new ConnectionBlockedError({
+        reason: "configuration",
+        hop: "server",
+        failureCause: "sealed_link_used",
+        ...translatableDetail(
+          msg("That link was already used or has run out. Make a new one on the machine."),
+        ),
+      });
+    case "unreachable":
+      return new ConnectionTransientError({
+        reason: "remote-unavailable",
+        hop: "server",
+        failureCause: "sealed_unreachable",
+        ...translatableDetail(
+          msg(
+            "No encrypted connection to the machine right now. T3 Code keeps trying and won't connect without encryption.",
+          ),
+        ),
+      });
+  }
 }
 
 /** The host itself answered and refused this device's credential, which pairing again fixes. */

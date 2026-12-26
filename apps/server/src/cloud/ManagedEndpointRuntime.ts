@@ -3,6 +3,7 @@ import {
   type RelayManagedEndpointRuntimeConfig,
   type RelayManagedTunnelProviderKind,
 } from "@t3tools/contracts/relay";
+import type { SealedConnectionsMode } from "@t3tools/contracts/settings";
 import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -37,6 +38,7 @@ import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as RelayClientLedger from "./RelayClientLedger.ts";
 import * as RelayConnector from "./RelayConnector.ts";
+import * as SealedConnections from "./SealedConnections.ts";
 
 export type CloudManagedEndpointRuntimeStatus =
   | {
@@ -141,6 +143,7 @@ interface CloudflaredConnector extends ConnectorProcess {
 interface StructuredConnector extends ConnectorProcess {
   readonly providerKind: "t3_relay";
   readonly report: Ref.Ref<RelayConnector.ConnectorReport>;
+  readonly sealed: SealedConnectionsMode;
 }
 
 type ActiveConnector = CloudflaredConnector | StructuredConnector;
@@ -411,7 +414,8 @@ export const make = Effect.gen(function* () {
     superseded?: CloudflaredConnector | null,
   ) => Effect.Effect<CloudManagedEndpointRuntimeStatus>;
 
-  const { logsDir, stateDir } = yield* ServerConfig.ServerConfig;
+  const { logsDir, port, stateDir } = yield* ServerConfig.ServerConfig;
+  const sealedConnections = yield* SealedConnections.SealedConnectionsChoice;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
   const relayClientLogPath = path.join(logsDir, RELAY_CLIENT_LOG_FILE);
@@ -1193,7 +1197,7 @@ export const make = Effect.gen(function* () {
     if (executablePath === null) {
       return { failure: "not-installed", reason: RelayConnector.NOT_INSTALLED_REASON };
     }
-    const connectorStateDir = path.join(stateDir, "relay-connector");
+    const connectorStateDir = path.join(stateDir, RelayConnector.STATE_DIRECTORY);
     const prepared = yield* fileSystem
       .makeDirectory(connectorStateDir, { recursive: true, mode: 0o700 })
       .pipe(
@@ -1204,8 +1208,10 @@ export const make = Effect.gen(function* () {
     if (Result.isFailure(prepared)) {
       return { failure: "spawn-failed", reason: String(prepared.failure) };
     }
+    const sealed = { mode: yield* sealedConnections.mode, port };
     return {
       command: RelayConnector.command({
+        sealed,
         executablePath,
         token: config.connectorToken,
         stateDir: connectorStateDir,
@@ -1218,6 +1224,7 @@ export const make = Effect.gen(function* () {
         const connector: StructuredConnector = {
           ...process,
           providerKind: "t3_relay",
+          sealed: sealed.mode,
           report: yield* Ref.make(RelayConnector.emptyReport),
         };
         const heartbeats = yield* Queue.sliding<void>(1);
@@ -1238,6 +1245,19 @@ export const make = Effect.gen(function* () {
               onReadinessChanged,
               onRejected: offerRecovery(config, { rejected: true }),
               onHeartbeat: Queue.offer(heartbeats, undefined).pipe(Effect.asVoid),
+              sealed: sealed.mode,
+              onUnsealed: Effect.logError(
+                "The relay connector does not take sealed connections as set; update it",
+                { path: executablePath, setting: sealed.mode },
+              ).pipe(
+                Effect.andThen(
+                  sealed.mode === "only"
+                    ? connector.child
+                        .kill({ forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER })
+                        .pipe(Effect.ignore)
+                    : Effect.void,
+                ),
+              ),
             }),
             RelayConnector.awaitHang(heartbeats).pipe(
               Effect.andThen(
@@ -1411,6 +1431,20 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
   }, reconcileSemaphore.withPermits(1));
+
+  // The connector reads the setting when it starts. Its supervisor starts the next one.
+  yield* sealedConnections.changes.pipe(
+    Stream.runForEach((mode) =>
+      Effect.gen(function* () {
+        const active = yield* Ref.get(activeRef);
+        if (active?.providerKind !== "t3_relay" || active.sealed === mode) return;
+        yield* active.child
+          .kill({ forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER })
+          .pipe(Effect.ignore);
+      }).pipe(reconcileSemaphore.withPermits(1)),
+    ),
+    Effect.forkIn(runtimeScope),
+  );
 
   const readMetrics = <S extends Schema.Decoder<unknown>>(url: string, schema: S) =>
     httpClient.get(url).pipe(

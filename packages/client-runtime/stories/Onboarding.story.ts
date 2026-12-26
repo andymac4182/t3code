@@ -451,4 +451,69 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
       );
     },
   );
+
+  it.effect("leaves a sealed machine no way back to a connection that can be read", () => {
+    const desk = Story.Host.define("env-sealed", {
+      label: "Desk",
+      httpBaseUrl: "https://desk.example.test",
+      aliasOrigins: ["http://127.0.0.1:5123", "http://192.168.1.90:3773"],
+      dpopEnabled: true,
+      capabilities: {
+        repositoryIdentity: true,
+        connectionProbe: true,
+        accessTokenRenewal: true,
+        sessionKeyPairing: true,
+      },
+    });
+
+    return Story.make({
+      name: "sealed-machine-has-no-way-back",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [desk],
+    })(
+      // It was reached in the clear before.
+      Story.Relay.linkHost(desk, { httpBaseUrl: "https://desk.example.test" }),
+      Story.Client.registerRelay(desk),
+      Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+
+      Onboarding.configureSealed({
+        httpBaseUrl: "http://127.0.0.1:5123/",
+        wsBaseUrl: "ws://127.0.0.1:5123/",
+      }),
+      Onboarding.markTraffic(desk),
+      Onboarding.pairSealed(desk),
+      Onboarding.expectSealedOnly(desk),
+      Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+      Onboarding.expectOnlySealedTraffic(desk, { from: "http://127.0.0.1:5123" }),
+
+      // Whatever is offered to it since, it stays.
+      Connection.pushDiscovery(desk, {
+        directEndpoints: [{ httpBaseUrl: "http://192.168.1.90:3773", kind: "lan" }],
+      }),
+      Story.settle(12),
+      Onboarding.expectSealedOnly(desk),
+      Onboarding.expectPairBlocked(desk, {
+        pairingCode: "plain-code",
+        expectedEnvironmentId: desk.environmentId,
+        reason: "configuration",
+      }),
+      Onboarding.expectRelayRefused(desk),
+      Onboarding.expectSealedOnly(desk),
+
+      // A new link from the same machine lets a removed device in again, without "Add route".
+      Onboarding.pairSealed(desk, { anew: true }),
+      Onboarding.expectSealedOnly(desk),
+
+      // Another key stands in its place, also after a restart: it stops, and says so.
+      Onboarding.configureSealed({ failure: "wrong-key" }),
+      Onboarding.markTraffic(desk),
+      Story.Client.restart(),
+      Story.Client.awaitPhase(
+        desk,
+        "blocked",
+        ({ lastFailure }) => lastFailure?.message.includes("key has changed") === true,
+      ),
+      Onboarding.expectOnlySealedTraffic(desk, { from: null }),
+    );
+  });
 });

@@ -1,4 +1,9 @@
-import { AuthRelayReadScope, AuthRelayWriteScope } from "@t3tools/contracts/auth";
+import {
+  AuthRelayReadScope,
+  AuthRelayWriteScope,
+  type SealedLinkUnavailableReason,
+} from "@t3tools/contracts/auth";
+import { SealedConnectionsMode } from "@t3tools/contracts/settings";
 import {
   type EnvironmentConnectReachability,
   EnvironmentHttpApi,
@@ -27,6 +32,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
+import * as Schema from "effect/Schema";
+import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
@@ -47,6 +54,7 @@ import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
 import { formatReachabilityFailure, PUBLICATION_WAIT } from "../cloud/ConnectReachability.ts";
+import * as SealedConnections from "../cloud/SealedConnections.ts";
 import * as RelayConnector from "../cloud/RelayConnector.ts";
 import { filterRelayResponse } from "../cloud/relayResponse.ts";
 import {
@@ -72,6 +80,8 @@ import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as RunningServer from "./runningServer.ts";
 import { resolveHostCliHint } from "./invocation.ts";
 import * as CliService from "./service.ts";
+import { readSettingsObject, updateSettingsFile } from "./theme.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import { printJson } from "./thread.ts";
 
 const jsonFlag = Flag.Boolean("json").pipe(
@@ -556,6 +566,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     | ServerConfig.ServerConfig
     | ServerEnvironment.ServerEnvironmentIdentity
     | ManagedPolicy.ManagedPolicy
+    | ProcessRunner.ProcessRunner
   >,
   options?: {
     readonly quietLogs?: boolean;
@@ -573,6 +584,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     RelayClient.layerCloudflared({ baseDir: config.baseDir }),
     EnvironmentAuth.layerRuntime,
     CliService.layer(config),
+    ProcessRunner.layer,
     RelayTracing.layerHeadlessRelayClient.pipe(Layer.provide(ManagedPolicy.layer)),
   ).pipe(
     Layer.provideMerge(ServerConfig.layer(config)),
@@ -907,6 +919,118 @@ const connectPublishCommand = Command.make("publish", {
   ),
 );
 
+const describeUnavailableLink = (reason: SealedLinkUnavailableReason): string => {
+  switch (reason) {
+    case "off":
+      return "Encrypted connections are off. Turn them on first: `t3 connect encryption set on`.";
+    case "no-connector":
+      return RelayConnector.NOT_INSTALLED_REASON;
+    case "not-serving":
+    case "not-at-the-machine":
+      return "This machine does not take encrypted connections yet. Start T3 Code with T3 Connect linked, and check that its relay connector is up to date.";
+  }
+};
+
+const isSealedConnectionsMode = Schema.is(SealedConnectionsMode);
+const readSealedConnectionsMode = Effect.gen(function* () {
+  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const { settings } = yield* readSettingsObject(settingsPath);
+  return isSealedConnectionsMode(settings.sealedConnections) ? settings.sealedConnections : "off";
+});
+
+const encryptionSetCommand = Command.make("set", {
+  ...projectLocationFlags,
+  mode: Argument.Literals("mode", SealedConnectionsMode.literals).pipe(
+    Argument.withDescription(
+      "`on` also keeps the way the server can read, for apps that need it. `only` refuses it.",
+    ),
+  ),
+}).pipe(
+  Command.withDescription("Choose whether devices can connect in a way the server cannot read."),
+  Command.withHandler((flags) =>
+    runCloudCommand(
+      flags,
+      Effect.gen(function* () {
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        // A running server watches this file and restarts its connector.
+        yield* updateSettingsFile(settingsPath, (settings) => ({
+          ...settings,
+          sealedConnections: flags.mode,
+        }));
+        yield* Console.log(`Encrypted connections: ${flags.mode}.`);
+      }),
+    ),
+  ),
+);
+
+const encryptionLinkCommand = Command.make("link", projectLocationFlags).pipe(
+  Command.withDescription("Make a link that lets one device in, once, within ten minutes."),
+  Command.withHandler((flags) =>
+    runCloudCommand(
+      flags,
+      Effect.gen(function* () {
+        const made = yield* SealedConnections.createLink({
+          mode: yield* readSealedConnectionsMode,
+        });
+        if (made.type === "unavailable") {
+          return yield* new CliError.UserError({
+            cause: made.reason,
+            userMessage: describeUnavailableLink(made.reason),
+          });
+        }
+        yield* Console.log(
+          `Paste this in T3 Code on your computer, under Add environment. Whoever has it can use it, once, for ten minutes.\n\n${made.link}\n`,
+        );
+      }),
+    ),
+  ),
+);
+
+const encryptionDevicesCommand = Command.make("devices", projectLocationFlags).pipe(
+  Command.withDescription("List the devices that connect in a way the server cannot read."),
+  Command.withHandler((flags) =>
+    runCloudCommand(
+      flags,
+      Effect.gen(function* () {
+        const devices = yield* SealedConnections.listDevices;
+        yield* Console.log(
+          devices.length === 0
+            ? "No devices yet."
+            : devices.map(({ id, name }) => `${name}\n  ${id}`).join("\n"),
+        );
+      }),
+    ),
+  ),
+);
+
+const encryptionRemoveCommand = Command.make("remove", {
+  ...projectLocationFlags,
+  id: Argument.String("id").pipe(Argument.withDescription("The device's ID from `devices`.")),
+}).pipe(
+  Command.withDescription("End a device's encrypted connections and let it in no longer."),
+  Command.withHandler((flags) =>
+    runCloudCommand(
+      flags,
+      Effect.gen(function* () {
+        const removed = yield* SealedConnections.removeDevice(flags.id);
+        yield* Console.log(removed ? "Removed." : "No such device.");
+      }),
+    ),
+  ),
+);
+
+const connectEncryptionCommand = Command.make("encryption").pipe(
+  Command.withDescription(
+    "Connections that the T3 Connect server cannot read. Experimental: nobody outside has reviewed them.",
+  ),
+  Command.withSubcommands([
+    encryptionSetCommand,
+    encryptionLinkCommand,
+    encryptionDevicesCommand,
+    encryptionRemoveCommand,
+  ]),
+);
+
 const connectUnlinkCommand = Command.make("unlink", {
   ...projectLocationFlags,
 }).pipe(
@@ -933,4 +1057,5 @@ export const connectSubcommands = [
   connectStatusCommand,
   connectUnlinkCommand,
   connectLogoutCommand,
+  connectEncryptionCommand,
 ] as const;

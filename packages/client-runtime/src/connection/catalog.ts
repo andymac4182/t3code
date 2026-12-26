@@ -1,5 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { DesktopSshEnvironmentTargetSchema } from "@t3tools/contracts/ipc";
+import { DesktopSshEnvironmentTargetSchema, SealedMachineSchema } from "@t3tools/contracts/ipc";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -35,6 +35,12 @@ export class BearerConnectionProfile extends Schema.TaggedClass<BearerConnection
      * holds it for the signed-in account, so signing out or switching accounts removes it.
      */
     pairedOver: Schema.optionalKey(Schema.Literal("t3-connect")),
+    /**
+     * Reached only over connections that the server between cannot read. The base URLs then name
+     * nothing that answers: the address to use exists while the app runs, and a client that does
+     * not know this field must not reach the machine in the clear instead.
+     */
+    sealed: Schema.optionalKey(SealedMachineSchema),
   },
 ) {}
 
@@ -64,10 +70,14 @@ export interface ConnectionCatalogEntry {
   readonly serverUpdateRequired?: boolean;
 }
 
+/** This app's private key at a machine it reaches over sealed connections. */
+const SealedAppKey = { sealedAppKey: Schema.optionalKey(Schema.String) };
+
 export class BearerConnectionCredential extends Schema.TaggedClass<BearerConnectionCredential>()(
   "BearerConnectionCredential",
   {
     token: Schema.String,
+    ...SealedAppKey,
   },
 ) {}
 
@@ -77,6 +87,7 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   {
     accessToken: Schema.String,
     expiresAtEpochMs: Schema.Number,
+    ...SealedAppKey,
   },
 ) {}
 

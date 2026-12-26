@@ -54,6 +54,7 @@ import {
   findRouteToSameAddress,
   hasSavedBearerRoute,
   isRelayLearnedRoute,
+  isSealedTarget,
   mergeLearnedRoutes,
   routesAfterRemoving,
   routesAfterSignOut,
@@ -258,6 +259,7 @@ export const make = Effect.gen(function* () {
   const driver = yield* ConnectionDriver.ConnectionDriver;
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
+  const sealedMachines = yield* ClientCapabilities.SealedMachineGateway;
   const persistedTargets = yield* storage.list;
   const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
   const initialPinnedEnvironmentIds = new Set(yield* storage.listPinned);
@@ -705,7 +707,18 @@ export const make = Effect.gen(function* () {
         ) {
           return false;
         }
-        const existing = previous === undefined ? [] : connectionRoutes(previous);
+        const saved = previous === undefined ? [] : connectionRoutes(previous);
+        const sealed = isSealedTarget(incoming.target);
+        if (!sealed && saved.some((route) => isSealedTarget(route.target))) {
+          return yield* new ConnectionBlockedError({
+            reason: "configuration",
+            ...translatableDetail(
+              msg`${{ host: reported }} is linked with encryption. Remove it first if you want to reach it without.`,
+            ),
+          });
+        }
+        // Any other route would be a way back to one that can be read.
+        const existing = sealed ? saved.filter((route) => isSealedTarget(route.target)) : saved;
         const sameAddress = findRouteToSameAddress(existing, incoming);
         const pairing = options?.directPairing;
         if (pairing !== undefined) {
@@ -1067,6 +1080,9 @@ export const make = Effect.gen(function* () {
       const profile = Option.getOrNull(route.profile);
       if (profile !== null && isSshConnectionProfile(profile)) {
         yield* disconnectSsh(environmentId, profile);
+      }
+      if (profile?._tag === "BearerConnectionProfile" && profile.sealed !== undefined) {
+        yield* sealedMachines.close(profile.sealed);
       }
     }
   });

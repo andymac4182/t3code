@@ -17,6 +17,7 @@ import {
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
+  sealedMachineError,
   sshTargetKey,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
@@ -540,13 +541,29 @@ const layerCapabilities = Layer.effectContext(
       }),
     });
 
-    return Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
+    const capabilities = Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
       Context.add(ClientCapabilities.AnalyticsDevice, analyticsDevice),
       Context.add(ClientCapabilities.PrimaryEnvironmentAuth, primaryAuth),
       Context.add(ClientCapabilities.RelayDeviceIdentity, identity),
       Context.add(ClientCapabilities.ClientPresentation, presentation),
       Context.add(ClientCapabilities.SshEnvironmentGateway, ssh),
     );
+    const { openSealedMachine, closeSealedMachine } = window.desktopBridge ?? {};
+    if (openSealedMachine === undefined) return capabilities;
+    return Context.add(capabilities, ClientCapabilities.SealedMachineGateway, {
+      open: Effect.fn("web.connectionPlatform.sealed.open")(function* (input) {
+        const result = yield* Effect.tryPromise({
+          try: () => openSealedMachine(input),
+          catch: () => sealedMachineError("unreachable"),
+        });
+        if (result.type === "failed") return yield* sealedMachineError(result.failure);
+        return result;
+      }),
+      close: (machine) =>
+        Effect.promise(async () => {
+          await closeSealedMachine?.(machine).catch(() => undefined);
+        }),
+    });
   }),
 );
 

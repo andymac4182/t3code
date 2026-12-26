@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts/environment";
 import { findVoiceDecoder } from "@t3tools/shared/m4a";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as RelayConnector from "../cloud/RelayConnector.ts";
 import { MAX_SOCKET_ACK_WINDOW } from "@t3tools/shared/socketFrameParts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -294,6 +295,9 @@ export const make = Effect.gen(function* () {
       threadWorkspaceMoves: true,
       ...(hostPlatform === "win32" ? {} : { localServerStop: true }),
       previewTunnelSetting: true,
+      ...((yield* RelayConnector.resolveExecutable(yield* HostProcess.Environment)) === null
+        ? {}
+        : { sealedConnections: true }),
       environmentIcon: true,
       environmentName: true,
       projectCloneTracking: true,

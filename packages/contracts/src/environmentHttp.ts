@@ -48,6 +48,10 @@ import {
   AuthApproveConnectDeviceInput,
   AuthApproveConnectDeviceResult,
   AuthRevokeConnectDeviceInput,
+  CreateSealedLinkResult,
+  RemoveSealedDeviceInput,
+  RemoveSealedDeviceResult,
+  SealedDeviceList,
   AuthRevokeConnectDeviceResult,
   AuthEnvironmentScope,
   AuthTokenExchangeRequest,
@@ -620,6 +624,28 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       headers: OptionalBearerHeaders,
       payload: AuthRevokeConnectDeviceInput,
       success: AuthRevokeConnectDeviceResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("createSealedLink", "/api/auth/sealed-devices/link", {
+      headers: OptionalBearerHeaders,
+      success: CreateSealedLinkResult,
+      error: EnvironmentPairingCredentialErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("sealedDevices", "/api/auth/sealed-devices", {
+      headers: OptionalBearerHeaders,
+      success: SealedDeviceList,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("removeSealedDevice", "/api/auth/sealed-devices/remove", {
+      headers: OptionalBearerHeaders,
+      payload: RemoveSealedDeviceInput,
+      success: RemoveSealedDeviceResult,
       error: EnvironmentScopedOperationErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )

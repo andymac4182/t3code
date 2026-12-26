@@ -13,6 +13,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { isSealedPairingLink } from "@t3tools/shared/remote";
 import * as Option from "effect/Option";
 
 import { cn } from "../../lib/utils";
@@ -452,14 +453,14 @@ export function AddEnvironmentDialog({
             value={savedBackendPairingCode}
             onChange={(event) => setSavedBackendPairingCode(event.target.value)}
             placeholder={gt`PAIRCODE`}
-            disabled={isAddingSavedBackend}
+            disabled={isAddingSavedBackend || isSealedPairingLink(savedBackendHost)}
             spellCheck={false}
           />
         </label>
       </div>
       <div>
         <span className="mt-1 block text-2xs text-muted-foreground">
-          <T>Paste a full pairing URL here to fill both fields automatically.</T>
+          <T>Paste a full pairing URL or an encrypted link under Host to fill in everything.</T>
         </span>
       </div>
     </div>

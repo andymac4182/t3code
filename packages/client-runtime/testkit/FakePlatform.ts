@@ -1,6 +1,10 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { VcsListRefsResult } from "@t3tools/contracts/git";
-import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
+import type {
+  DesktopSshEnvironmentTarget,
+  OpenSealedMachineInput,
+  SealedMachine,
+} from "@t3tools/contracts/ipc";
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
@@ -569,6 +573,11 @@ export interface FakePlatform {
       handler: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"],
     ) => void;
   };
+  readonly sealed: {
+    readonly opened: Array<OpenSealedMachineInput>;
+    readonly closed: Array<SealedMachine>;
+    setOpenHandler: (handler: ClientCapabilities.SealedMachineGatewayShape["open"]) => void;
+  };
   readonly makeLayer: () => Layer.Layer<
     | Connectivity.Connectivity
     | ConnectionWakeups.ConnectionWakeups
@@ -659,6 +668,11 @@ export const makeFakePlatform = Effect.fn("ClientTestkit.makeFakePlatform")(func
   let prepareHandler: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"] = () =>
     Effect.die(new Error("SSH prepare handler not configured for this test"));
 
+  const opened: Array<OpenSealedMachineInput> = [];
+  const closed: Array<SealedMachine> = [];
+  let openHandler: ClientCapabilities.SealedMachineGatewayShape["open"] = () =>
+    Effect.die(new Error("Sealed machine handler not configured for this test"));
+
   const clientMetadata = options.clientMetadata ?? {
     surface: "web",
     deviceType: "desktop",
@@ -717,6 +731,14 @@ export const makeFakePlatform = Effect.fn("ClientTestkit.makeFakePlatform")(func
         ClientCapabilities.ClientPresentation,
         ClientCapabilities.ClientPresentation.of({ metadata: clientMetadata }),
       ),
+      Layer.succeed(ClientCapabilities.SealedMachineGateway, {
+        open: (input) =>
+          Effect.suspend(() => {
+            opened.push(input);
+            return openHandler(input);
+          }),
+        close: (machine) => Effect.sync(() => void closed.push(machine)),
+      }),
       Layer.succeed(
         ClientCapabilities.SshEnvironmentGateway,
         ClientCapabilities.SshEnvironmentGateway.of({
@@ -765,6 +787,13 @@ export const makeFakePlatform = Effect.fn("ClientTestkit.makeFakePlatform")(func
       primaryBearerToken = token;
     },
     appState,
+    sealed: {
+      opened,
+      closed,
+      setOpenHandler: (handler) => {
+        openHandler = handler;
+      },
+    },
     ssh: {
       disconnectCalls,
       tunnelClaims,

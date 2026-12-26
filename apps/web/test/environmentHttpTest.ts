@@ -120,6 +120,9 @@ export async function installEnvironmentHttpTest(scenario: EnvironmentHttpTestSc
             .handle("revokeClient", () => unexpectedEndpoint("auth.revokeClient"))
             .handle("revokeOtherClients", () => unexpectedEndpoint("auth.revokeOtherClients"))
             .handle("approveConnectDevice", () => unexpectedEndpoint("auth.approveConnectDevice"))
+            .handle("createSealedLink", () => unexpectedEndpoint("auth.createSealedLink"))
+            .handle("sealedDevices", () => unexpectedEndpoint("auth.sealedDevices"))
+            .handle("removeSealedDevice", () => unexpectedEndpoint("auth.removeSealedDevice"))
             .handle("revokeConnectDevice", () => unexpectedEndpoint("auth.revokeConnectDevice")),
         ),
       ]),

@@ -12,10 +12,16 @@ import {
   BearerConnectionCredential,
   BearerConnectionProfile,
   BearerConnectionRegistration,
+  RelayConnectionRegistration,
   SshConnectionProfile,
   type ConnectionCatalogEntry,
 } from "../../src/connection/catalog.ts";
-import { BearerConnectionTarget, type ConnectionBlockedError } from "../../src/connection/model.ts";
+import { sealedMachineError } from "../../src/connection/errors.ts";
+import {
+  BearerConnectionTarget,
+  type ConnectionBlockedError,
+  RelayConnectionTarget,
+} from "../../src/connection/model.ts";
 import { prepareBearerConnectionUpdate } from "../../src/connection/onboarding.ts";
 import { doStep, expectStep } from "./Actors.ts";
 import { createStoryStore, type ClientStoryState, type HostRef, type StoryStep } from "./Runner.ts";
@@ -26,6 +32,9 @@ const SSH_TARGET: DesktopSshEnvironmentTarget = {
   username: "julius",
   port: 22,
 };
+
+const SEALED_MACHINE = { hostname: "desk.example.test", key: "k".repeat(43) };
+const SEALED_LINK = `agentuplink-sealed-0://${SEALED_MACHINE.hostname}/${SEALED_MACHINE.key}.${"s".repeat(43)}#token=sealed-code`;
 
 const onboardingStore = createStoryStore(() => ({
   rememberedRelayGenerations: new Map<
@@ -251,6 +260,88 @@ export const Onboarding = {
           );
           expect(registered).toBe(false);
         }),
+    );
+  },
+
+  /** Where the host's sealed connections come out on this device, or why there are none. */
+  configureSealed(
+    outcome:
+      | { readonly httpBaseUrl: string; readonly wsBaseUrl: string }
+      | { readonly failure: "wrong-key" | "unreachable" },
+  ): StoryStep {
+    return doStep("configure the sealed connections", (state) => {
+      state.platform.sealed.setOpenHandler((input) =>
+        "failure" in outcome
+          ? Effect.fail(sealedMachineError(outcome.failure))
+          : Effect.succeed({ ...outcome, appKey: input.appKey ?? "app-key-1" }),
+      );
+    });
+  },
+
+  /** From the machine's own settings, or `anew` as if this app did not know it. */
+  pairSealed(ref: HostRef, options?: { readonly anew: true }): StoryStep {
+    return doStep(`pair ${ref.environmentId} with a sealed link`, (state) =>
+      Effect.gen(function* () {
+        yield* state.onboarding().registerPairing({
+          pairingUrl: SEALED_LINK,
+          ...(options?.anew ? {} : { expectedEnvironmentId: ref.environmentId }),
+        });
+        expect(state.platform.sealed.opened.at(-1)).toEqual({
+          machine: SEALED_MACHINE,
+          inviteSecret: "s".repeat(43),
+        });
+      }),
+    );
+  },
+
+  expectSealedOnly(ref: HostRef): StoryStep {
+    return expectStep(`${ref.environmentId} has its sealed route and no other`, (state) =>
+      Effect.gen(function* () {
+        const routes = allRoutes(yield* requireEntry(state, ref));
+        expect(routes).toHaveLength(1);
+        const profile = Option.getOrThrow(routes[0]!.profile);
+        // What another version of the app would dial leads nowhere.
+        expect(profile).toMatchObject({
+          sealed: SEALED_MACHINE,
+          httpBaseUrl: "https://desk.example.test.sealed.invalid/",
+        });
+        const { connectionId } = routes[0]!.target as BearerConnectionTarget;
+        expect(state.storage.credentials.get(connectionId)).toMatchObject({
+          sealedAppKey: "app-key-1",
+        });
+      }),
+    );
+  },
+
+  markTraffic(ref: HostRef): StoryStep {
+    return doStep(`forget what ${ref.environmentId} got so far`, (state) => {
+      state.host(ref).httpRequests.length = 0;
+    });
+  },
+
+  /** Since the mark, the host heard from `from` and nowhere else; `null` for nothing at all. */
+  expectOnlySealedTraffic(ref: HostRef, { from }: { readonly from: string | null }): StoryStep {
+    return expectStep(`${ref.environmentId} was only reached from ${from}`, (state) => {
+      const origins = state.host(ref).httpRequests.map(({ url }) => new URL(url).origin);
+      expect(new Set(origins)).toEqual(new Set(from === null ? [] : [from]));
+    });
+  },
+
+  expectRelayRefused(ref: HostRef): StoryStep {
+    return expectStep(`${ref.environmentId} takes no T3 Connect route`, (state) =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          state.registry().register(
+            new RelayConnectionRegistration({
+              target: new RelayConnectionTarget({
+                environmentId: ref.environmentId,
+                label: "Desk",
+              }),
+            }),
+          ),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+      }),
     );
   },
 
