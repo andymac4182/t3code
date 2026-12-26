@@ -430,14 +430,17 @@ async function openOnce(
 const silent = new WeakSet<NodeHttp2.ClientHttp2Session>();
 export const endedInSilence = (session: NodeHttp2.ClientHttp2Session) => silent.has(session);
 
-function openHttp(stream: NodeStream.Duplex, carrier: Carrier): NodeHttp2.ClientHttp2Session {
+export function openHttp(
+  stream: NodeStream.Duplex,
+  carrier: Pick<NodeStream.Duplex, "destroy">,
+): NodeHttp2.ClientHttp2Session {
   const session = NodeHttp2.connect("https://machine.invalid", {
     createConnection: () => stream,
     settings: { enablePush: false, initialWindowSize: STREAM_WINDOW },
   });
   // Node says that a session is closed only once its stream is.
   session.on("error", () => carrier.destroy());
-  // Both throw on a session that ended first, and nothing is there to catch it.
+  // Both throw on a session that was put away first, and nothing is there to catch it.
   session.once("connect", () => {
     if (!session.destroyed) session.setLocalWindowSize(CONNECTION_WINDOW);
   });
