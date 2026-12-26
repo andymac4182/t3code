@@ -1,0 +1,113 @@
+import type { SealedConnectionsMode } from "@t3tools/contracts/settings";
+import type { SealedDevice, SealedLinkUnavailableReason } from "@t3tools/contracts/auth";
+import { AuthStandardClientScopes, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { buildSealedPairingLink } from "@t3tools/shared/remote";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
+
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as RelayConnector from "./RelayConnector.ts";
+
+/**
+ * Connections that the T3 Connect server carries and cannot read. The relay connector ends them on
+ * this machine and keeps its key and the devices it let in; T3 asks it to make links and lists.
+ */
+
+/** What the user chose, for the connector to be started with. */
+export class SealedConnectionsChoice extends Context.Reference<{
+  readonly mode: Effect.Effect<SealedConnectionsMode>;
+  /** Also emits when another setting changed. */
+  readonly changes: Stream.Stream<SealedConnectionsMode>;
+}>("t3/cloud/SealedConnections/SealedConnectionsChoice", {
+  defaultValue: () => ({ mode: Effect.succeed("off" as const), changes: Stream.empty }),
+}) {}
+
+export const chosenMode = (serverSettings: ServerSettings.ServerSettingsService["Service"]) =>
+  serverSettings.getSettings.pipe(
+    Effect.map((settings) => settings.sealedConnections),
+    Effect.orElseSucceed(() => "off" as const),
+  );
+
+export const layerChoice = Layer.effect(
+  SealedConnectionsChoice,
+  Effect.gen(function* () {
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    return {
+      mode: chosenMode(serverSettings),
+      changes: serverSettings.streamChanges.pipe(
+        Stream.map((settings) => settings.sealedConnections),
+      ),
+    };
+  }),
+);
+
+/** As long as the connector lets its own half of the link work. */
+const LINK_LASTS = Duration.minutes(10);
+
+const apps = Effect.fn("SealedConnections.apps")(function* (args: ReadonlyArray<string>) {
+  const executable = yield* RelayConnector.resolveExecutable(yield* HostProcess.Environment);
+  if (executable === null) return Result.fail("no-connector" as const);
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const runner = yield* ProcessRunner.ProcessRunner;
+  const output = yield* runner
+    .run({
+      command: executable,
+      args: ["apps", ...args, "--state-dir", path.join(stateDir, RelayConnector.STATE_DIRECTORY)],
+    })
+    .pipe(Effect.result);
+  return Result.isSuccess(output) && output.success.code === 0
+    ? Result.succeed(output.success.stdout)
+    : Result.fail("not-serving" as const);
+});
+
+/**
+ * One link that lets a device in at the machine and pairs it with T3 Code. Whoever holds it can use
+ * it, so callers must not hand it to a client that reaches them by way of the server between.
+ */
+export const createLink = Effect.fn("SealedConnections.createLink")(function* (input: {
+  readonly mode: SealedConnectionsMode;
+  readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
+}) {
+  if (input.mode === "off") return unavailable("off");
+  const invite = yield* apps(["invite"]);
+  if (Result.isFailure(invite)) return unavailable(invite.failure);
+  const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
+  const issued = yield* environmentAuth.createPairingLink({
+    scopes: input.scopes ?? AuthStandardClientScopes,
+    subject: "one-time-token",
+    ttl: LINK_LASTS,
+  });
+  return {
+    type: "link" as const,
+    link: buildSealedPairingLink(invite.success, issued.credential),
+    expiresAt: issued.expiresAt,
+  };
+});
+
+const unavailable = (reason: SealedLinkUnavailableReason) =>
+  ({ type: "unavailable", reason }) as const;
+
+export const listDevices = apps(["list"]).pipe(
+  Effect.map((listed) =>
+    Result.isFailure(listed)
+      ? []
+      : listed.success.split("\n").flatMap((line): Array<SealedDevice> => {
+          const [id, ...name] = line.trim().split("  ");
+          return id ? [{ id, name: name.join("  ") }] : [];
+        }),
+  ),
+);
+
+/** Whether it was let in until now. What it has open ends within seconds. */
+export const removeDevice = (id: string) =>
+  apps(["remove", id]).pipe(Effect.map((removed) => Result.isSuccess(removed)));

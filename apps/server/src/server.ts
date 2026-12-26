@@ -233,6 +233,7 @@ import * as HostEnrollment from "./cloud/HostEnrollment.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
 import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
+import * as SealedConnections from "./cloud/SealedConnections.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
 import {
@@ -659,6 +660,7 @@ const layerAuth = EnvironmentAuth.layer.pipe(
 const layerCloudManagedEndpointRuntime = Layer.mergeAll(
   layerRelayClient,
   CloudManagedEndpointRuntime.layer.pipe(
+    Layer.provide(SealedConnections.layerChoice.pipe(Layer.provide(layerServerSettings))),
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(layerRelayClient),
     Layer.provide(

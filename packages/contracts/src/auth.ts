@@ -516,6 +516,42 @@ export const AuthRevokeConnectDeviceResult = Schema.Struct({
 });
 export type AuthRevokeConnectDeviceResult = typeof AuthRevokeConnectDeviceResult.Type;
 
+/** A device that this machine lets in over connections the T3 Connect server cannot read. */
+export const SealedDevice = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  name: Schema.String,
+});
+export type SealedDevice = typeof SealedDevice.Type;
+
+export const SealedDeviceList = Schema.Struct({ devices: Schema.Array(SealedDevice) });
+export type SealedDeviceList = typeof SealedDeviceList.Type;
+
+export const RemoveSealedDeviceInput = Schema.Struct({ id: TrimmedNonEmptyString });
+export type RemoveSealedDeviceInput = typeof RemoveSealedDeviceInput.Type;
+
+export const RemoveSealedDeviceResult = Schema.Struct({ removed: Schema.Boolean });
+export type RemoveSealedDeviceResult = typeof RemoveSealedDeviceResult.Type;
+
+export const SealedLinkUnavailableReason = Schema.Literals([
+  "off",
+  "no-connector",
+  /** The connector has not started with the setting on yet, or is too old to know it. */
+  "not-serving",
+  /** The request came by way of a server that could read the link in the answer. */
+  "not-at-the-machine",
+]);
+export type SealedLinkUnavailableReason = typeof SealedLinkUnavailableReason.Type;
+
+export const CreateSealedLinkResult = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("link"),
+    link: TrimmedNonEmptyString,
+    expiresAt: Schema.DateTimeUtc,
+  }),
+  Schema.Struct({ type: Schema.Literal("unavailable"), reason: SealedLinkUnavailableReason }),
+]);
+export type CreateSealedLinkResult = typeof CreateSealedLinkResult.Type;
+
 const pairingCredentialFields = {
   label: Schema.optionalKey(TrimmedNonEmptyString),
   scopes: Schema.optionalKey(AuthGrantScopes),

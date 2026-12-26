@@ -2,8 +2,12 @@ import { msg } from "gt-i18n";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
-import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import type { DesktopSshEnvironmentTarget, SealedMachine } from "@t3tools/contracts/ipc";
+import {
+  isSealedPairingLink,
+  readSealedPairingLink,
+  resolveRemotePairingTarget,
+} from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -54,7 +58,9 @@ import {
   connectionRouteId,
   connectionRoutes,
   isRelayLearnedRoute,
+  isSealedTarget,
   routeEntry,
+  sealedConnectionId,
   signsInThroughConnect,
   sshTargetKey,
 } from "./routes.ts";
@@ -136,6 +142,12 @@ function bearerConnectionId(environmentId: EnvironmentId, httpBaseUrl: string): 
   return `bearer:${environmentId}:${new URL(httpBaseUrl).origin}`;
 }
 
+/** For whatever would use a sealed machine's saved address, an older T3 Code included: it fails. */
+function addressOfNothing(machine: SealedMachine) {
+  const nowhere = `${machine.hostname.split(":", 1)[0]}.sealed.invalid`;
+  return { httpBaseUrl: `https://${nowhere}/`, wsBaseUrl: `wss://${nowhere}/` };
+}
+
 function differentMachineError(label: string) {
   return new ConnectionBlockedError({
     reason: "configuration",
@@ -147,8 +159,9 @@ function differentMachineError(label: string) {
 
 const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
-)(function* (input: PairingConnectionInput) {
+)(function* (input: PairingConnectionInput & { readonly sealed?: SealedMachine }) {
   const target = yield* resolvePairingTarget(input);
+  const { sealed } = input;
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
     httpBaseUrl: target.httpBaseUrl,
@@ -160,7 +173,10 @@ const preparePairingRegistration = Effect.fn(
   ) {
     return yield* differentMachineError(descriptor.label);
   }
-  const connectionId = bearerConnectionId(descriptor.environmentId, target.httpBaseUrl);
+  const connectionId =
+    sealed === undefined
+      ? bearerConnectionId(descriptor.environmentId, target.httpBaseUrl)
+      : sealedConnectionId(descriptor.environmentId, sealed);
   const route = {
     target: new BearerConnectionTarget({
       environmentId: descriptor.environmentId,
@@ -171,8 +187,9 @@ const preparePairingRegistration = Effect.fn(
       connectionId,
       environmentId: descriptor.environmentId,
       label: descriptor.label,
-      httpBaseUrl: target.httpBaseUrl,
-      wsBaseUrl: target.wsBaseUrl,
+      ...(sealed === undefined
+        ? { httpBaseUrl: target.httpBaseUrl, wsBaseUrl: target.wsBaseUrl }
+        : { ...addressOfNothing(sealed), sealed }),
     }),
   };
   // The registry checks again under its lease; this early check keeps a refused code unspent.
@@ -233,10 +250,60 @@ const preparePairingRegistration = Effect.fn(
   });
 });
 
+/**
+ * Pairs over a connection that the server between cannot read. The link came from the machine by
+ * another way, so it is the only thing that says which key the machine has.
+ */
+const prepareSealedRegistration = Effect.fn(
+  "clientRuntime.connection.onboarding.prepareSealedRegistration",
+)(function* (input: PairingConnectionInput) {
+  const link = readSealedPairingLink(input.pairingUrl ?? "");
+  if (link === null) {
+    return yield* new ConnectionBlockedError({
+      reason: "configuration",
+      ...translatableDetail(msg("That link is incomplete. Copy the whole link from the machine.")),
+    });
+  }
+  const gateway = yield* ClientCapabilities.SealedMachineGateway;
+  const opened = yield* gateway.open({ machine: link.machine, inviteSecret: link.secret }).pipe(
+    Effect.catchTags({
+      ConnectionTransientError: () =>
+        Effect.fail(
+          new ConnectionTransientError({
+            reason: "remote-unavailable",
+            ...translatableDetail(
+              msg(
+                "Could not reach the machine over an encrypted connection. Check that it is online, then try the same link again.",
+              ),
+            ),
+          }),
+        ),
+    }),
+  );
+  const paired = yield* preparePairingRegistration({
+    host: opened.httpBaseUrl,
+    pairingCode: link.pairingCode,
+    sealed: link.machine,
+    ...(input.expectedEnvironmentId === undefined
+      ? {}
+      : { expectedEnvironmentId: input.expectedEnvironmentId }),
+  });
+  return new BearerConnectionRegistration({
+    target: paired.target,
+    profile: paired.profile,
+    credential:
+      paired.credential._tag === "DpopConnectionCredential"
+        ? new DpopConnectionCredential({ ...paired.credential, sealedAppKey: opened.appKey })
+        : new BearerConnectionCredential({ ...paired.credential, sealedAppKey: opened.appKey }),
+  });
+});
+
 const registerPairingConnection = Effect.fn(
   "clientRuntime.connection.onboarding.registerPairingConnection",
 )(function* (input: PairingConnectionInput) {
-  const registration = yield* preparePairingRegistration(input);
+  const registration = yield* isSealedPairingLink(input.pairingUrl ?? "")
+    ? prepareSealedRegistration(input)
+    : preparePairingRegistration(input);
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const knownAddressOnly = input.expectedEnvironmentId === undefined;
   if (!(yield* registry.register(registration, { knownAddressOnly }))) {
@@ -401,7 +468,8 @@ const updateBearerConnection = Effect.fn(
     saved === undefined
       ? undefined
       : connectionRoutes(saved).find(
-          (candidate) => candidate.target._tag === "BearerConnectionTarget",
+          (candidate) =>
+            candidate.target._tag === "BearerConnectionTarget" && !isSealedTarget(candidate.target),
         );
   const entry = saved === undefined || route === undefined ? saved : routeEntry(saved, route);
   const credential =
@@ -551,6 +619,7 @@ export const make = Effect.gen(function* () {
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const httpClient = yield* HttpClient.HttpClient;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
+  const sealed = yield* ClientCapabilities.SealedMachineGateway;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const pairingDenial = yield* ClientCapabilities.DirectPairingDenial;
   // Checked before a one-time pairing code is spent.
@@ -571,6 +640,7 @@ export const make = Effect.gen(function* () {
         yield* requirePairingAllowed;
         return yield* registerPairingConnection(input);
       },
+      Effect.provideService(ClientCapabilities.SealedMachineGateway, sealed),
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
       Effect.provideService(ClientCapabilities.ClientPresentation, presentation),
       Effect.provideService(HttpClient.HttpClient, httpClient),

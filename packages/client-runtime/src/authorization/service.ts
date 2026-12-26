@@ -664,6 +664,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           Effect.withSpan("environment.authorization.directRenewal"),
         );
         const renewed = new DpopConnectionCredential({
+          ...current,
           accessToken: access.access_token,
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
         });

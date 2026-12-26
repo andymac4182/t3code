@@ -47,7 +47,7 @@ import {
   appendOrchestrationProtocol,
   orchestrationProtocolCompatibilityError,
 } from "./compatibility.ts";
-import { credentialConnectionId } from "./routes.ts";
+import { credentialConnectionId, isSealedTarget } from "./routes.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 export class ConnectionResolver extends Context.Service<
@@ -114,6 +114,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const pairingDenial = yield* ClientCapabilities.DirectPairingDenial;
+  const sealed = yield* ClientCapabilities.SealedMachineGateway;
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -157,18 +158,28 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         }),
       ),
     );
+    if (isSealedTarget(target) !== (profile.sealed !== undefined)) {
+      return yield* profileMissingError(target.connectionId);
+    }
+    let endpoint: { readonly httpBaseUrl: string; readonly wsBaseUrl: string } = profile;
+    if (profile.sealed !== undefined) {
+      if (credential.sealedAppKey === undefined) {
+        return yield* credentialMissingError(target.connectionId);
+      }
+      endpoint = yield* sealed.open({ machine: profile.sealed, appKey: credential.sealedAppKey });
+    }
     const authorized =
       credential._tag === "DpopConnectionCredential"
         ? yield* remote.authorizeDirectDpop({
             expectedEnvironmentId: target.environmentId,
             connectionId: credentialConnectionId(target.connectionId),
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
+            httpBaseUrl: endpoint.httpBaseUrl,
+            wsBaseUrl: endpoint.wsBaseUrl,
           })
         : yield* remote.authorizeBearer({
             expectedEnvironmentId: target.environmentId,
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
+            httpBaseUrl: endpoint.httpBaseUrl,
+            wsBaseUrl: endpoint.wsBaseUrl,
             bearerToken: credential.token,
             connectionMethod: "direct",
           });

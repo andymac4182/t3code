@@ -153,6 +153,14 @@ function headline(
       return resolve(msg`${{ host }}'s tunnel refused the connection`);
     case "timeout":
       return resolve(msg`${{ host }} did not answer in time`);
+    case "sealed_key_changed":
+      return resolve(msg`The key of ${{ host }} has changed`);
+    case "sealed_not_approved":
+      return resolve(msg`This device was removed on ${{ host }}`);
+    case "sealed_link_used":
+      return resolve(msg("That link was already used or has run out"));
+    case "sealed_unreachable":
+      return resolve(msg`No encrypted connection to ${{ host }} right now`);
     case "unknown":
     case null:
       break;
@@ -298,6 +306,25 @@ function steps(
           msg`A VPN or Tailscale exit node on ${{ host }} can block the tunnel (port 7844). Turn it off or allow the tunnel.`,
         ),
       ];
+    case "sealed_key_changed":
+      return [
+        resolve(
+          msg`If you set ${{ host }} up again, remove it here and add it with a new link from it.`,
+        ),
+        resolve(
+          msg`If you didn't, something else may be answering in its place. T3 Code sent it nothing.`,
+        ),
+      ];
+    case "sealed_not_approved":
+    case "sealed_link_used":
+      return [resolve(msg`Make a new link on ${{ host }}, then add it here.`)];
+    case "sealed_unreachable":
+      return [
+        resolve(msg("T3 Code keeps trying and won't connect without encryption.")),
+        resolve(
+          msg`Make sure ${{ host }} is awake, and that encrypted connections are still on there.`,
+        ),
+      ];
     case "origin_unreachable":
     case "invalid_response":
       return [resolve(msg`Open or restart T3 Code on ${{ host }}.`), checkHost];
@@ -382,7 +409,12 @@ function helpSection(
     case "dpop_proof_rejected":
     case "not_linked":
     case "tunnel_not_enabled":
+    case "sealed_key_changed":
+    case "sealed_not_approved":
+    case "sealed_link_used":
       return "sign-in-account-or-link-problems";
+    case "sealed_unreachable":
+      return "the-hosts-tunnel-is-offline";
     case "relay_error":
       return "t3-connect-returned-an-error";
     case "released":

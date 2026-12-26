@@ -6,7 +6,7 @@ import {
   normalizeHostname,
 } from "@t3tools/shared/hostClassification";
 import { parseUrl } from "@t3tools/shared/url";
-import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
+import type { DesktopSshEnvironmentTarget, SealedMachine } from "@t3tools/contracts/ipc";
 import * as Option from "effect/Option";
 
 import {
@@ -32,9 +32,25 @@ export type ConnectionRouteKind =
   | "tailnet"
   | "vpn"
   | "public"
-  | "ssh";
+  | "ssh"
+  | "sealed";
 
 const RELAY_ROUTE_ID = "relay";
+
+const SEALED_ROUTE_PREFIX = "sealed:";
+
+export const sealedConnectionId = (environmentId: string, machine: SealedMachine): string =>
+  `${SEALED_ROUTE_PREFIX}${environmentId}:${machine.hostname}`;
+
+export const isSealedTarget = (target: ConnectionTarget): boolean =>
+  target._tag === "BearerConnectionTarget" && target.connectionId.startsWith(SEALED_ROUTE_PREFIX);
+
+/** Whether this environment was linked to be reached over sealed connections, and nothing else. */
+export const isSealedEntry = (
+  entry: Pick<ConnectionCatalogEntry, "target" | "alternateRoutes">,
+): boolean =>
+  isSealedTarget(entry.target) ||
+  (entry.alternateRoutes ?? []).some((route) => isSealedTarget(route.target));
 
 export function connectionRouteId(target: ConnectionTarget): string {
   switch (target._tag) {
@@ -106,7 +122,9 @@ export function entryWithLabel(
   return routes === null ? entry : entryWithRoutes(entry, routes);
 }
 
+/** `null` also for a sealed route, whose address exists only while it is open. */
 export function routeHttpBaseUrl(route: ConnectionRoute): string | null {
+  if (isSealedTarget(route.target)) return null;
   if (route.target._tag === "PrimaryConnectionTarget") return route.target.httpBaseUrl;
   const profile = Option.getOrNull(route.profile);
   return profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : null;
@@ -140,6 +158,7 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
       return "ssh";
     case "PrimaryConnectionTarget":
     case "BearerConnectionTarget": {
+      if (isSealedTarget(route.target)) return "sealed";
       const hostname = routeHostname(route);
       if (hostname === null) return "public";
       const profile = Option.getOrNull(route.profile);
@@ -174,6 +193,8 @@ export function isDirectUploadConnection(
 ): boolean {
   const tag = connection?.target._tag;
   if (tag !== "PrimaryConnectionTarget" && tag !== "BearerConnectionTarget") return false;
+  // Its address is this device's end of a tunnel.
+  if (isSealedTarget(connection!.target)) return false;
   try {
     const kind = directAddressKind(new URL(connection!.httpBaseUrl).hostname, tailscalePeer);
     return kind === "loopback" || kind === "lan" || kind === "tailnet" || kind === "vpn";
@@ -210,6 +231,7 @@ const ROUTE_KIND_RANK: Record<ConnectionRouteKind, number> = {
   vpn: 2,
   public: 3,
   ssh: 4,
+  sealed: 4,
   relay: 5,
 };
 
@@ -253,6 +275,10 @@ function routeAddressKey(route: ConnectionRoute): string | null {
   const profile = Option.getOrNull(route.profile);
   switch (profile?._tag) {
     case "BearerConnectionProfile":
+      // Another key is another machine, whatever its name.
+      if (profile.sealed !== undefined) {
+        return `sealed:${profile.sealed.hostname}:${profile.sealed.key}`;
+      }
       return `bearer:${profile.httpBaseUrl.replace(/\/+$/, "")}`;
     case "SshConnectionProfile":
       return `ssh:${sshTargetKey(profile.target)}`;
@@ -302,6 +328,8 @@ export function connectionRouteLabelText(route: ConnectionRoute, resolve: M = mS
         ? `SSH ${profile.target.username ? `${profile.target.username}@` : ""}${profile.target.hostname}`
         : "SSH";
     }
+    case "sealed":
+      return resolve(msg("Encrypted to the machine"));
     default:
       return addressLabelText(kind, routeHttpBaseUrl(route), resolve);
   }
@@ -311,6 +339,10 @@ export function connectionRouteAddress(route: ConnectionRoute): string | null {
   if (route.target._tag === "SshConnectionTarget") {
     const profile = Option.getOrNull(route.profile);
     return profile?._tag === "SshConnectionProfile" ? profile.target.alias : null;
+  }
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag === "BearerConnectionProfile" && profile.sealed !== undefined) {
+    return profile.sealed.hostname;
   }
   return routeHttpBaseUrl(route);
 }
@@ -337,6 +369,8 @@ export function mergeLearnedRoutes(input: {
   const { entry } = input;
   const active = input.activeRoute.target;
   const saved = connectionRoutes(entry);
+  // An address the machine reports leads there in the clear, or by way of the server between.
+  if (isSealedEntry(entry)) return null;
   if (active._tag !== "RelayConnectionTarget" && active._tag !== "BearerConnectionTarget") {
     return null;
   }
@@ -477,6 +511,7 @@ export function sendsTokenInClear(
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */
 export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
   const routes = connectionRoutes(entry);
+  if (isSealedEntry(entry)) return routes.filter((route) => isSealedTarget(route.target));
   return routes.filter((route) => !sendsTokenInClear(routes, route));
 }
 

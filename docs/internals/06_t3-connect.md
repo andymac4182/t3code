@@ -236,6 +236,16 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
 - **The relay writes the visible text**, "An agent needs your attention". iOS shows it when the app
   cannot open the alert, so it must never depend on the sealed part.
 
+## Sealed connections
+
+With `sealedConnections` set to `on` or `only`, the host's relay connector also takes connections that the relay carries and cannot read: TLS 1.3 to the host's own key, inside a WebSocket. The protocol and its limits are agentuplink's (`docs/end-to-end-encryption.md` there). It is off by default, needs a [`t3_relay`](#servers-other-than-t3s) connector that knows it, and nobody outside has reviewed it yet. Only the desktop app speaks it so far: a web page comes from a server and cannot keep a promise about its own code.
+
+- **The link is the only proof of the host's key.** `agentuplink-sealed-0://HOST/KEY.SECRET#token=CODE` lets one device in at the connector and pairs it with T3. It is made on the host and refused over the relay, which would read it.
+- **There is no way back.** A sealed environment has its sealed route and no other. Pairing it replaces the routes it had, `EnvironmentRegistry.register` refuses any other, and learned addresses are ignored. Its saved address is `https://HOST.sealed.invalid/`, so code that misses the rule, or an older app, reaches nothing. Do not add a "continue anyway".
+- **`packages/client-runtime` never sees the encryption.** `SealedMachineGateway` gives it a loopback address, as SSH does. In the desktop app that is `apps/desktop/src/sealed/`, in the main process. The device's key lies with the connection's credential, which the system's keychain protects.
+- **The old way stays open with `on`**, so the host then asks for approval of every new device there, whatever `requireConnectDeviceApproval` says. With `only` the relay's own requests are refused too, and T3 Connect shows the host as offline. A connector too old for `only` is stopped, not run without it.
+- **A lost device has two entries**: its key at the connector, and its T3 session under authorized clients, which with `on` still works the old way.
+
 ## OAuth traps
 
 - Interactive clients use Clerk session-template JWTs; the headless CLI uses a public PKCE OAuth

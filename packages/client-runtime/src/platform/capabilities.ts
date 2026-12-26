@@ -3,13 +3,16 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   DesktopSshEnvironmentBootstrap,
   DesktopSshEnvironmentTarget,
+  OpenSealedMachineInput,
+  SealedMachine,
 } from "@t3tools/contracts/ipc";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
+import { msg } from "gt-i18n";
 
-import type { ConnectionAttemptError } from "../connection/model.ts";
-import type { MarkedText } from "../errors/translatable.ts";
+import { type ConnectionAttemptError, ConnectionBlockedError } from "../connection/model.ts";
+import { type MarkedText, translatableDetail } from "../errors/translatable.ts";
 
 export interface PreparedSshEnvironment {
   readonly bootstrap: DesktopSshEnvironmentBootstrap;
@@ -22,6 +25,43 @@ export interface ProvisionedSshEnvironment extends PreparedSshEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
 }
+
+export interface OpenSealedMachine {
+  /** Where the machine answers on this device, for as long as the app runs. */
+  readonly httpBaseUrl: string;
+  readonly wsBaseUrl: string;
+  readonly appKey: string;
+}
+
+export interface SealedMachineGatewayShape {
+  /** Fails unless the far end proves that it holds `machine.key` and lets this app in. */
+  readonly open: (
+    input: OpenSealedMachineInput,
+  ) => Effect.Effect<OpenSealedMachine, ConnectionAttemptError>;
+  readonly close: (machine: SealedMachine) => Effect.Effect<void>;
+}
+
+/**
+ * Connections that the T3 Connect server between app and machine carries and cannot read. Only the
+ * desktop app can make them: a web page has no TLS of its own.
+ */
+export const SealedMachineGateway = Context.Reference<SealedMachineGatewayShape>(
+  "@t3tools/client-runtime/platform/capabilities/SealedMachineGateway",
+  {
+    defaultValue: () => ({
+      open: () =>
+        Effect.fail(
+          new ConnectionBlockedError({
+            reason: "unsupported",
+            ...translatableDetail(
+              msg("Encrypted machine links only work in the desktop app for now. Open it there."),
+            ),
+          }),
+        ),
+      close: () => Effect.void,
+    }),
+  },
+);
 
 /** Stable for one signed-in session, including same-account token refreshes. */
 export interface CloudSessionIdentity {

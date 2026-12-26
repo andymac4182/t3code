@@ -1,3 +1,4 @@
+import { isSealedPairingLink } from "@t3tools/shared/remote";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { mSource, msg } from "gt-react";
@@ -188,7 +189,7 @@ export function parsePairingUrlFields(
   input: string,
 ): { readonly host: string; readonly pairingCode: string } | null {
   const trimmed = input.trim();
-  if (!trimmed) return null;
+  if (!trimmed || isSealedPairingLink(trimmed)) return null;
 
   try {
     const urlLikeInput =
@@ -221,10 +222,8 @@ export function parseRemotePairingFields(
     readonly pairingCode: string;
   },
   resolve: MessageResolver = mSource,
-): {
-  readonly host: string;
-  readonly pairingCode: string;
-} {
+): { readonly host: string; readonly pairingCode: string } | { readonly pairingUrl: string } {
+  if (isSealedPairingLink(input.host)) return { pairingUrl: input.host.trim() };
   const parsedPairingUrl = parsePairingUrlFields(input.host);
   if (parsedPairingUrl) return parsedPairingUrl;
 

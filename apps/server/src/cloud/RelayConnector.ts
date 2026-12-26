@@ -1,4 +1,5 @@
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
+import type { SealedConnectionsMode } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { RelayClientStatus } from "@t3tools/shared/relayClient";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -18,6 +19,8 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
  */
 
 const PATH_VARIABLE = "T3CODE_RELAY_CONNECTOR_PATH";
+/** Under the server's state directory. */
+export const STATE_DIRECTORY = "relay-connector";
 const EXECUTABLE_NAME = "tunnel-exit-node";
 const HEARTBEAT_INTERVAL = Duration.seconds(15);
 const MISSED_HEARTBEATS_BEFORE_RESTART = 3;
@@ -44,6 +47,8 @@ const ConnectorEvent = Schema.Union([
   Schema.Struct({ event: Schema.Literal("origin"), origin: Schema.String }),
   Schema.Struct({ event: Schema.Literal("rejected"), code: Schema.String }),
   Schema.Struct({ event: Schema.Literal("heartbeat"), connected: Schema.Boolean }),
+  Schema.Struct({ event: Schema.Literal("sealed"), key: Schema.String, only: Schema.Boolean }),
+  Schema.Struct({ event: Schema.Literal("app_approved"), id: Schema.String, name: Schema.String }),
 ]);
 const decodeEvent = Schema.decodeUnknownOption(Schema.fromJsonString(ConnectorEvent));
 
@@ -88,12 +93,19 @@ export const resolveExecutable = Effect.fn("RelayConnector.resolveExecutable")(f
   return (yield* Effect.promise(async () => resolve(command, platform, env))) ?? null;
 });
 
+/** Whether connections that the relay cannot read are taken, and the port they lead to. */
+export interface SealedStart {
+  readonly mode: SealedConnectionsMode;
+  readonly port: number;
+}
+
 export const command = (input: {
   readonly executablePath: string;
   readonly token: string;
   readonly stateDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly forceKillAfter: Duration.Input;
+  readonly sealed: SealedStart;
 }) =>
   ChildProcess.make(input.executablePath, ["connector"], {
     detached: false,
@@ -102,6 +114,12 @@ export const command = (input: {
       ...input.env,
       RELAY_CONNECTOR_TOKEN: input.token,
       RELAY_CONNECTOR_STATE_DIR: input.stateDir,
+      ...(input.sealed.mode === "off"
+        ? {}
+        : {
+            RELAY_CONNECTOR_SEALED: input.sealed.mode,
+            RELAY_CONNECTOR_SEALED_ORIGIN: `127.0.0.1:${input.sealed.port}`,
+          }),
     },
     shell: false,
     stdin: "ignore",
@@ -121,7 +139,11 @@ export const observe = Effect.fnUntraced(function* (input: {
   readonly onReadinessChanged: Effect.Effect<void>;
   readonly onRejected: Effect.Effect<void>;
   readonly onHeartbeat: Effect.Effect<void>;
+  readonly sealed: SealedConnectionsMode;
+  /** The connector connects without taking sealed connections as it was told to. */
+  readonly onUnsealed: Effect.Effect<void>;
 }) {
+  let sealed: SealedConnectionsMode = "off";
   const attributes = {
     pid: Number(input.child.pid),
     tunnelId: input.config.tunnelId,
@@ -153,7 +175,17 @@ export const observe = Effect.fnUntraced(function* (input: {
           protocol: event.protocol,
           version: event.version,
         });
+      case "sealed":
+        sealed = event.only ? "only" : "on";
+        return;
+      case "app_approved":
+        return yield* Effect.logInfo("A device was let in over a sealed connection", {
+          ...attributes,
+          deviceName: event.name,
+        });
       case "connected":
+        // An older connector ignores what it does not know, and would serve in the clear.
+        if (sealed !== input.sealed) yield* input.onUnsealed;
         yield* Ref.set(input.report, {
           connected: true,
           hostname: event.hostname,

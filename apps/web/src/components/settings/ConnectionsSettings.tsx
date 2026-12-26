@@ -9,6 +9,7 @@ import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime
 
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { SessionPermissions } from "./SessionPermissions";
+import { SealedConnectionsRow } from "./SealedConnectionsRow";
 import { Navigate, useLocation, useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon, EllipsisIcon, PencilIcon, PinIcon, PinOffIcon } from "lucide-react";
 import { useAtom, useAtomValue } from "@effect/atom-react";
@@ -1282,10 +1283,23 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                   accessServerConfig?.settings.requireConnectDeviceApproval === undefined
                     ? null
                     : {
-                        required: accessServerConfig.settings.requireConnectDeviceApproval,
-                        canManage: canWriteAccess,
+                        // Encrypted connections come with it: without, the server between could
+                        // sign itself in the old way.
+                        required:
+                          accessServerConfig.settings.requireConnectDeviceApproval ||
+                          accessServerConfig.settings.sealedConnections !== "off",
+                        canManage:
+                          canWriteAccess && accessServerConfig.settings.sealedConnections === "off",
                       }
                 }
+              />
+            ) : null}
+            {accessEnvironmentId !== null &&
+            accessServerConfig?.environment.capabilities.sealedConnections ? (
+              <SealedConnectionsRow
+                environmentId={accessEnvironmentId}
+                mode={accessServerConfig.settings.sealedConnections}
+                canManage={canWriteAccess}
               />
             ) : null}
             {isPrimaryAccess && accessEnvironment ? (
