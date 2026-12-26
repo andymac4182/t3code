@@ -9,7 +9,9 @@ import * as Layer from "effect/Layer";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { followCloudMachines, mergeCloudMachines } from "./cloudMachines.ts";
+import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import { parseCloudMachineRepository } from "./cloudMachinesPresentation.ts";
+import { type CloudMachineQuestion, deleteCloudMachine } from "./cloudMachinesQuestions.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import { setManagedRelaySession } from "./managedRelayState.ts";
 
@@ -116,6 +118,42 @@ describe("cloud machines", () => {
   it("keeps the list as it is when nothing changed", () => {
     const known = [machine("1")];
     expect(mergeCloudMachines(known, [])).toBe(known);
+  });
+
+  it("asks about the agent and then the work before a machine is deleted", async () => {
+    const refuse = (code: string, work: ReadonlyArray<string> = []) =>
+      new CloudMachinesRefusedError({ code, work });
+    const run = async (refusals: ReadonlyArray<CloudMachinesRefusedError>, noTo?: string) => {
+      const asked: CloudMachineQuestion["kind"][] = [];
+      const tried: ReadonlyArray<string>[] = [];
+      const { outcome } = await deleteCloudMachine(machine("1"), {
+        ask: async ({ kind }) => {
+          asked.push(kind);
+          return kind !== noTo;
+        },
+        attempt: async ({ confirmed = [] }) => {
+          const error = refusals[tried.length];
+          tried.push(confirmed);
+          return error === undefined ? { done: true } : { done: false, error };
+        },
+      });
+      return { outcome, asked, tried };
+    };
+    const refusals = [refuse("busy"), refuse("unsaved_work", ["app: 1 file"])];
+
+    expect(await run(refusals)).toEqual({
+      outcome: "done",
+      asked: ["delete", "delete-busy", "delete-work"],
+      tried: [[], ["busy"], ["busy", "unsaved_work"]],
+    });
+    expect(await run(refusals, "delete-work")).toMatchObject({
+      outcome: "kept",
+      tried: [[], ["busy"]],
+    });
+    expect(await run([refuse("unsaved_work")])).toMatchObject({
+      asked: ["delete", "delete-unchecked"],
+    });
+    expect(await run([refuse("changed")])).toMatchObject({ outcome: "failed", tried: [[]] });
   });
 
   it.each([

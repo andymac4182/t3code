@@ -1,4 +1,8 @@
-import type { AvailableCloudMachineOptions, CloudMachine } from "@t3tools/contracts/cloudMachines";
+import type {
+  AvailableCloudMachineOptions,
+  CloudMachine,
+  CloudMachineSize,
+} from "@t3tools/contracts/cloudMachines";
 import { formatUsd } from "@t3tools/shared/usageFormat";
 import { type M, msg } from "gt-i18n";
 
@@ -80,6 +84,20 @@ export function cloudMachineDetailText(
     machine.size,
     ...(machine.estimatedCostUsd === 0 ? [] : [m(msg`about ${{ cost }} so far`)]),
   ].join(" · ");
+}
+
+/** What a size has, and what it costs when it costs something. */
+export function cloudMachineSizeText(
+  { cpus, memoryGb, diskGb, estimatedUsdPerHour }: Omit<CloudMachineSize, "name">,
+  locale: string | undefined,
+  m: M,
+): string {
+  const price = formatUsd(estimatedUsdPerHour, locale);
+  return m(
+    estimatedUsdPerHour === 0
+      ? msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory, ${{ disk: diskGb }} GB disk`
+      : msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory, ${{ disk: diskGb }} GB disk, about ${{ price }} an hour`,
+  );
 }
 
 /** Whether a pattern of the admin's list stands for more than one repository. */

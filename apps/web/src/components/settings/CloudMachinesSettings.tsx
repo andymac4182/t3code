@@ -11,11 +11,13 @@ import {
   cloudMachineStatusText,
   type CloudMachineTone,
   cloudMachineTone,
-  isCloudMachinesRefusedError,
+  type CloudMachineQuestion,
+  cloudMachineQuestionText,
+  deleteCloudMachine,
+  pauseCloudMachine,
 } from "@t3tools/client-runtime/relay";
 import {
   type AtomCommandResult,
-  isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { CloudMachine } from "@t3tools/contracts/cloudMachines";
@@ -99,7 +101,7 @@ function CloudMachinesSection({
         ) : null
       ) : shown.length === 0 ? (
         <p className="px-3 py-4 text-sm text-muted-foreground sm:px-4">
-          <T>You have no cloud machines. Start one to work away from this computer.</T>
+          <T>You have no cloud machines. Start one to run T3 Code in the cloud.</T>
         </p>
       ) : (
         shown.map((machine) => (
@@ -165,125 +167,74 @@ function CloudMachineRow({
   const name = cloudMachineName(machine);
   const target = { accountId, machineId: machine.id };
 
-  /** Whether it was done. Says why not, unless `ask` has an answer to that. */
-  const run = async <A, E>(
-    title: string,
-    action: () => Promise<AtomCommandResult<A, E>>,
-    ask?: (code: string, work: ReadonlyArray<string>) => Promise<boolean> | null,
-  ): Promise<boolean> => {
-    setAsking(true);
-    const result = await action();
-    setAsking(false);
-    if (result._tag === "Success") return true;
-    if (isAtomCommandInterrupted(result)) return false;
-    const cause = squashAtomCommandFailure(result);
-    const answer = isCloudMachinesRefusedError(cause)
-      ? (ask?.(cause.code, cause.work) ?? null)
-      : null;
-    if (answer !== null) return await answer;
+  const fail = (title: string, error: unknown) =>
     toastManager.add(
       stackedThreadToast({
         type: "error",
         title,
-        description: thrownErrorMessage(cause, m) ?? gt`An error occurred.`,
+        description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
       }),
     );
-    return false;
+
+  const attempt = async <A, E>(action: Promise<AtomCommandResult<A, E>>) => {
+    setAsking(true);
+    const result = await action;
+    setAsking(false);
+    return result._tag === "Success"
+      ? { done: true as const }
+      : { done: false as const, error: squashAtomCommandFailure(result) };
+  };
+
+  const ask = async (question: CloudMachineQuestion) => {
+    const { title, detail, lost } = cloudMachineQuestionText(question, name, m);
+    const details = lost.length === 0 ? undefined : <WorkList work={lost} />;
+    return (
+      (await requestConfirmDialog(`${title}\n${detail}`, { variant: "destructive", details })) ===
+      true
+    );
   };
 
   const open = async (environmentId: EnvironmentId) => {
-    const opened = await run(gt`Could not open ${{ name }}`, () =>
+    const result = await attempt(
       register(
         new RelayConnectionRegistration({
           target: new RelayConnectionTarget({ environmentId, label: name }),
         }),
       ),
     );
-    if (opened) {
-      // It is looked at from now on, like any other environment.
-      void refreshEnvironments();
-      toastManager.add({ type: "success", title: gt`Connecting to ${{ name }}` });
-    }
+    if (!result.done) return fail(gt`Could not open ${{ name }}`, result.error);
+    // It is looked at from now on, like any other environment.
+    void refreshEnvironments();
+    toastManager.add({ type: "success", title: gt`Connecting to ${{ name }}` });
   };
 
   const close = async (environmentId: EnvironmentId) => {
-    await run(gt`Could not close ${{ name }}`, () => forget(environmentId));
+    const result = await attempt(forget(environmentId));
+    if (!result.done) fail(gt`Could not close ${{ name }}`, result.error);
   };
 
-  const handlePause = () =>
-    void run(
-      gt`Could not pause ${{ name }}`,
-      () => pause(target),
-      (code) =>
-        code === "busy"
-          ? (async () =>
-              (await requestConfirmDialog(
-                gt`Pause ${{ name }} while an agent is working?
-The agent stops where it is.`,
-                { variant: "destructive" },
-              )) === true &&
-              (await run(gt`Could not pause ${{ name }}`, () =>
-                pause({ ...target, confirmed: ["busy"] }),
-              )))()
-          : null,
-    );
+  const handleResume = async () => {
+    const result = await attempt(resume(target));
+    if (!result.done) fail(gt`Could not resume ${{ name }}`, result.error);
+  };
 
-  const deleteAnyway = async (work: ReadonlyArray<string>, version?: number) => {
-    const confirmed = await requestConfirmDialog(
-      work.length > 0
-        ? gt`Delete ${{ name }} and the work on it?
-This work is saved nowhere else, and nobody can bring it back:`
-        : gt`Delete ${{ name }} and whatever is on it?
-It could not be checked for unsaved work, and nobody can bring that back.`,
-      { variant: "destructive", details: work.length > 0 ? <WorkList work={work} /> : undefined },
-    );
-    if (confirmed !== true) return false;
-    return await run(gt`Could not delete ${{ name }}`, () =>
-      remove({
-        ...target,
-        confirmed: ["busy", "unsaved_work"],
-        ...(version === undefined ? {} : { version }),
-      }),
-    );
+  const handlePause = async () => {
+    const result = await pauseCloudMachine({
+      attempt: (change) => attempt(pause({ ...target, ...change })),
+      ask,
+    });
+    if (result.outcome === "failed") fail(gt`Could not pause ${{ name }}`, result.error);
   };
 
   const handleDelete = async () => {
-    const isStopped = machine.state === "paused";
-    let deleted: boolean;
-    if (isStopped && machine.unsaved !== 0) {
-      // Nothing can look at it now, so what the pause found is what there is to say.
-      deleted = await deleteAnyway(machine.work, machine.version);
-    } else {
-      const confirmed = await requestConfirmDialog(
-        gt`Delete ${{ name }}?
-Its T3 Code conversations are deleted with it. It is checked for unsaved work first.`,
-        { variant: "destructive" },
-      );
-      if (confirmed !== true) return;
-      deleted = await run(
-        gt`Could not delete ${{ name }}`,
-        () => remove(target),
-        (code, work) =>
-          code === "unsaved_work" ? deleteAnyway(work) : code === "busy" ? deleteWhileBusy() : null,
-      );
-    }
-    if (deleted && machine.environmentId !== undefined && environment !== null) {
+    const result = await deleteCloudMachine(machine, {
+      attempt: (change) => attempt(remove({ ...target, ...change })),
+      ask,
+    });
+    if (result.outcome === "failed") fail(gt`Could not delete ${{ name }}`, result.error);
+    if (result.outcome === "done" && machine.environmentId !== undefined && environment !== null) {
       await forget(machine.environmentId);
     }
-  };
-
-  const deleteWhileBusy = async () => {
-    const confirmed = await requestConfirmDialog(
-      gt`Delete ${{ name }} while an agent is working?
-Whatever the agent has not pushed is lost.`,
-      { variant: "destructive" },
-    );
-    return (
-      confirmed === true &&
-      (await run(gt`Could not delete ${{ name }}`, () =>
-        remove({ ...target, confirmed: ["busy", "unsaved_work"] }),
-      ))
-    );
   };
 
   const tone = cloudMachineTone(machine);
@@ -332,7 +283,7 @@ Whatever the agent has not pushed is lost.`,
               size="sm"
               variant="outline"
               disabled={asking}
-              onClick={() => void run(gt`Could not resume ${{ name }}`, () => resume(target))}
+              onClick={() => void handleResume()}
             >
               <T context="verb, starts a paused machine again">Resume</T>
             </Button>
@@ -357,7 +308,7 @@ Whatever the agent has not pushed is lost.`,
                 </MenuItem>
               ) : null}
               {isRunning && canPause ? (
-                <MenuItem onClick={handlePause}>
+                <MenuItem onClick={() => void handlePause()}>
                   <T context="verb, stops a machine for now">Pause</T>
                 </MenuItem>
               ) : null}

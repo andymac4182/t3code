@@ -13,6 +13,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 
 import { SettingsScreen } from "./components/SettingsScreen";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
+import { CloudMachinesSection } from "../connection/CloudMachinesSection";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
 import { PullRequestRoutingSettings } from "../connection/PullRequestRoutingSettings";
 import { splitEnvironmentSections } from "../connection/environmentSections";
@@ -206,6 +207,7 @@ export function SettingsEnvironmentsRouteScreen() {
               }
             : {})}
         />
+        <CloudMachinesSection />
         <PullRequestRoutingSettings />
       </ScrollView>
     </SettingsScreen>

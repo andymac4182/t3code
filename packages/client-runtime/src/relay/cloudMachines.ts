@@ -19,6 +19,8 @@ import { type ManagedRelaySessionError, requireSessionClerkToken } from "./manag
 
 /** The server answers a wait for changes within 25 seconds. */
 const CHANGES_TIMEOUT_MS = 40_000;
+/** Before a machine is deleted or paused, the server has it look for unsaved work. */
+const CHANGE_TIMEOUT_MS = 35_000;
 const OPTIONS_STALE_MS = 60_000;
 const LONGEST_RETRY_SECONDS = 30;
 /** Well within the half hour after which an idle machine is paused. */
@@ -150,6 +152,7 @@ const change =
       method: action === "delete" ? "DELETE" : "POST",
       path: query.size === 0 ? path : `${path}?${query}`,
       schema: CloudMachineSchema,
+      timeoutMs: CHANGE_TIMEOUT_MS,
     });
   };
 
