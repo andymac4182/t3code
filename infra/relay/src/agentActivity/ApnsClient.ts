@@ -43,6 +43,8 @@ interface ApnsLiveActivityRequest {
 interface ApnsPushNotificationRequest {
   readonly token: string;
   readonly priority: "10";
+  /** Apple drops the push then, instead of keeping it for a phone that is off. */
+  readonly expiresAtUnixSeconds?: number;
   readonly payload: unknown;
 }
 
@@ -254,10 +256,12 @@ function makePushNotificationRequest(input: {
 function makeSealedPushRequest(input: {
   readonly token: string;
   readonly sealed: string;
+  readonly expiresAtUnixSeconds: number;
 }): ApnsPushNotificationRequest {
   return {
     token: input.token,
     priority: "10",
+    expiresAtUnixSeconds: input.expiresAtUnixSeconds,
     payload: {
       aps: {
         alert: { title: "T3 Code", body: "An agent needs your attention" },
@@ -393,6 +397,9 @@ const make = Effect.gen(function* () {
           "apns-priority": input.request.priority,
           "apns-push-type": "alert",
           "apns-topic": input.credentials.bundleId,
+          ...(input.request.expiresAtUnixSeconds === undefined
+            ? {}
+            : { "apns-expiration": String(input.request.expiresAtUnixSeconds) }),
         }),
         HttpClientRequest.bodyJson(input.request.payload),
         Effect.flatMap(httpClient.execute),

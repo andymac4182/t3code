@@ -7,6 +7,7 @@
  */
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  RELAY_SEALED_PUSH_LIFETIME_SECONDS,
   type RelayAgentActivityState,
   RelaySealedPushAddressGoneError,
   RelaySealedPushRateLimitedError,
@@ -35,6 +36,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
+import * as Digest from "effect/crypto/Digest";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 
@@ -154,6 +156,7 @@ export const makeWithAuth = Effect.fn("SealedAlerts.makeWithAuth")(function* (
 ) {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const httpClient = yield* HttpClient.HttpClient;
+  const digest = yield* Digest.Digest;
   const environmentId: EnvironmentId = yield* (yield* ServerEnvironment.ServerEnvironmentIdentity)
     .getEnvironmentId;
   const saved = yield* secrets.get(SEALED_ALERTS_SECRET).pipe(
@@ -280,15 +283,20 @@ export const makeWithAuth = Effect.fn("SealedAlerts.makeWithAuth")(function* (
     yield* Queue.offer(wake, undefined);
   });
 
-  const alertTextFor = (alerts: ReadonlyArray<PendingAlert>) => {
+  const alertTextFor = Effect.fnUntraced(function* (alerts: ReadonlyArray<PendingAlert>) {
     const [first] = alerts;
     const text = alertForActivityRows(
       alerts.map(({ state }) => ({ ...state, status: statusForPhase(state.phase) })),
     );
     if (first === undefined || text === null) return null;
+    const events = alerts.map(({ state, event }) => `${state.threadId}:${event}`).toSorted();
+    const id = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(events.join("\n")));
+    const sentAt = yield* Clock.currentTimeMillis;
     return {
       version: 1 as const,
-      id: `${first.state.threadId}:${first.event}:${alerts.length}`,
+      id,
+      sentAt,
+      expiresAt: sentAt + RELAY_SEALED_PUSH_LIFETIME_SECONDS * 1_000,
       title: shorten(text.title, MAX_TITLE_CHARACTERS),
       body: shorten(text.body, MAX_BODY_CHARACTERS),
       environmentId,
@@ -296,14 +304,14 @@ export const makeWithAuth = Effect.fn("SealedAlerts.makeWithAuth")(function* (
         ? { threadId: first.state.threadId, deepLink: first.state.deepLink }
         : {}),
     };
-  };
+  });
 
   const deliver = Effect.fn("SealedAlerts.deliver")(function* (
     connection: NonNullable<Effect.Success<typeof readRelayConnection>>,
     phone: Phone,
     alerts: ReadonlyArray<PendingAlert>,
   ) {
-    const alert = alertTextFor(alerts);
+    const alert = yield* alertTextFor(alerts);
     if (alert === null) return;
     const outcome: Outcome = yield* Effect.gen(function* () {
       const text = yield* encodeAlert(alert);

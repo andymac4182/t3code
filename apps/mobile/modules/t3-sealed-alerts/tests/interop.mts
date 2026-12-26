@@ -3,8 +3,13 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { RELAY_SEALED_PUSH_LIFETIME_SECONDS } from "@t3tools/contracts/relay";
+import { SealedAlert } from "@t3tools/contracts/sealedAlerts";
 import { sealPush } from "@t3tools/shared/sealedPush";
+import * as Schema from "effect/Schema";
 
+const encodeAlert = Schema.encodeSync(Schema.fromJsonString(SealedAlert));
 const opener = process.argv[2];
 if (!opener) throw new Error("usage: interop.mts <opener>");
 const run = (...args: ReadonlyArray<string>) =>
@@ -43,6 +48,41 @@ for (const [name, message] of Object.entries(damaged)) {
 NodeAssert.equal(run("open", other.privateKey, phone.auth, sealed), "refused", "another key");
 NodeAssert.equal(run("open", phone.privateKey, other.auth, sealed), "refused", "another secret");
 
+// The same alert again, whether carried twice or sealed twice, and one that was held back.
+const minute = 60_000;
+const alert = (id: string, sentAt: number) =>
+  sealPush(
+    encodeAlert({
+      version: 1,
+      id,
+      sentAt,
+      expiresAt: sentAt + RELAY_SEALED_PUSH_LIFETIME_SECONDS * 1_000,
+      title: "Title",
+      body: "Body",
+      environmentId: EnvironmentId.make("home"),
+    }),
+    phone,
+  );
+const first = await alert("first", 0);
+const arrivals: ReadonlyArray<readonly [number, string, string]> = [
+  [minute, first, "news"],
+  [2 * minute, first, "old"],
+  [3 * minute, await alert("first", 2 * minute), "old"],
+  [3 * minute, await alert("second", 2 * minute), "news"],
+  [90 * minute, await alert("third", 0), "old"],
+  [90 * minute, first, "old"],
+];
+const verdicts = run(
+  "news",
+  phone.privateKey,
+  phone.auth,
+  ...arrivals.flatMap(([at, message]) => [String(at), message]),
+);
+NodeAssert.deepEqual(
+  verdicts.split("\n"),
+  arrivals.map(([, , verdict]) => verdict),
+);
+
 // RFC 8291, appendix A.
 const rfc = run(
   "open",
@@ -51,4 +91,4 @@ const rfc = run(
   "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN",
 );
 NodeAssert.equal(rfc, opened("When I grow up, I want to be a watermelon"));
-console.log(`ok: ${texts.length + Object.keys(damaged).length + 3} messages`);
+console.log(`ok: ${texts.length + Object.keys(damaged).length + 3 + arrivals.length} messages`);

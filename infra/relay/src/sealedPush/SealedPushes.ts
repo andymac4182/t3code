@@ -1,7 +1,8 @@
-import type {
-  RelaySealedPushAddressRequest,
-  RelaySealedPushAddressResponse,
-  RelaySealedPushRequest,
+import {
+  RELAY_SEALED_PUSH_LIFETIME_SECONDS,
+  type RelaySealedPushAddressRequest,
+  type RelaySealedPushAddressResponse,
+  type RelaySealedPushRequest,
 } from "@t3tools/contracts/relay";
 import { and, desc, eq, gt, inArray, lte } from "drizzle-orm";
 import * as Context from "effect/Context";
@@ -171,6 +172,7 @@ const make = Effect.gen(function* () {
         gone = result.unregistered;
       } else {
         if (config.apns === null) return yield* new SealedPushDeliveryError({ platform: "ios" });
+        const nowUnixSeconds = Math.floor(now.epochMilliseconds / 1_000);
         const result = yield* apns
           .sendPushNotificationRequest({
             credentials: {
@@ -178,8 +180,12 @@ const make = Effect.gen(function* () {
               ...(target.bundleId ? { bundleId: target.bundleId } : {}),
               ...(target.apsEnvironment ? { environment: target.apsEnvironment } : {}),
             },
-            request: apns.makeSealedPushRequest({ token: target.pushToken, sealed: input.sealed }),
-            issuedAtUnixSeconds: Math.floor(now.epochMilliseconds / 1_000),
+            request: apns.makeSealedPushRequest({
+              token: target.pushToken,
+              sealed: input.sealed,
+              expiresAtUnixSeconds: nowUnixSeconds + RELAY_SEALED_PUSH_LIFETIME_SECONDS,
+            }),
+            issuedAtUnixSeconds: nowUnixSeconds,
           })
           .pipe(undelivered);
         gone =

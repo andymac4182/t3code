@@ -7,6 +7,8 @@ import {
   RelaySealedPushRequest,
   type RelayAgentAwarenessPreferences,
 } from "@t3tools/contracts/relay";
+import { SealedAlert } from "@t3tools/contracts/sealedAlerts";
+import { makeSealedPushPhone, openSealedPush } from "@t3tools/shared/testing/sealedPushPhone";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -33,6 +35,7 @@ const ALL: RelayAgentAwarenessPreferences = {
   notifyOnCompletion: true,
   notifyOnFailure: true,
 };
+const decodeAlert = Schema.decodeUnknownSync(Schema.fromJsonString(SealedAlert));
 const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(RelaySealedPushRequest));
 
 const phone = (address: string, preferences: Partial<RelayAgentAwarenessPreferences> = {}) =>
@@ -255,6 +258,35 @@ describe("SealedAlerts", () => {
       assert.lengthOf(sent, 4);
       assert.include(logs.join(), "rate_limited");
       assert.include(logs.join(), "encrypted phone alert delivered");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives a retried alert the same id, and says when each was sent", () =>
+    Effect.gen(function* () {
+      const { alerts, deliver, sent } = yield* setup((_request, attempt) =>
+        attempt === 1 ? new Response("oops", { status: 503 }) : Response.json({ ok: true }),
+      );
+      const { phone: device, auth, keys } = makeSealedPushPhone();
+      yield* alerts.setPhone(PHONE, { ...(yield* phone("a")), keys });
+      const observe = Effect.fnUntraced(function* (name: string, eventId: string) {
+        const threadId = ThreadId.make(name);
+        yield* alerts.observe({ threadId, state: yield* activity("failed", threadId), eventId });
+      });
+      yield* observe("thread-1", "run-1");
+      yield* observe("thread-2", "run-1");
+      yield* deliver;
+      yield* TestClock.adjust("1 minute");
+      yield* deliver;
+      yield* observe("thread-1", "run-2");
+      yield* observe("thread-2", "run-1b");
+      yield* deliver;
+      const opened = sent.map(({ body }) => decodeAlert(openSealedPush(body.sealed, device, auth)));
+      const [failed, retried, next] = opened;
+      assert.lengthOf(opened, 3);
+      assert.strictEqual(retried?.id, failed?.id);
+      assert.notStrictEqual(next?.id, failed?.id);
+      assert.strictEqual((retried?.sentAt ?? 0) - (failed?.sentAt ?? 0), 60_000);
+      for (const { sentAt, expiresAt } of opened) assert.strictEqual(expiresAt - sentAt, 3_600_000);
     }).pipe(Effect.scoped),
   );
 

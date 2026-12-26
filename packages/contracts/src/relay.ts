@@ -1510,6 +1510,12 @@ const RelayAccountWebhooksGroup = HttpApiGroup.make("accountWebhooks")
   .add(HttpApiEndpoint.post("clerk", "/v1/webhooks/clerk"))
   .annotate(OpenApi.Description, "Receive Clerk account lifecycle events.");
 
+/**
+ * How long a sealed alert is news. A machine writes it into the alert, where only the phone reads
+ * it, and the relay asks Apple to drop the push then.
+ */
+export const RELAY_SEALED_PUSH_LIFETIME_SECONDS = 60 * 60;
+
 /** Longest sealed alert a relay takes; `sealPush` makes every one 2868 characters. */
 const RELAY_SEALED_PUSH_MAX_LENGTH = 2_900;
 

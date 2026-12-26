@@ -137,6 +137,7 @@
     "./HostProcess": "./src/HostProcess.ts",
     "./testing/gitRepositoryEnv": "./src/testing/gitRepositoryEnv.ts",
     "./testing/longTempDir": "./src/testing/longTempDir.ts",
+    "./testing/sealedPushPhone": "./src/testing/sealedPushPhone.ts",
     "./testing/symlinks": "./src/testing/symlinks.ts",
     "./databaseMigrationLog": "./src/databaseMigrationLog.ts",
     "./httpReadiness": "./src/httpReadiness.ts",

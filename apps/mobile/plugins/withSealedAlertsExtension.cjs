@@ -15,6 +15,7 @@ const {
 const TARGET_NAME = "T3SealedAlertsExtension";
 const SOURCES = [
   "SealedAlertCrypto.swift",
+  "SealedAlertHistory.swift",
   "SealedAlertKeys.swift",
   "extension/NotificationService.swift",
 ];

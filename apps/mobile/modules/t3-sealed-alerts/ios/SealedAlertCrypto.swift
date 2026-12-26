@@ -8,11 +8,17 @@ enum SealedAlertCrypto {
   struct Alert: Decodable {
     let version: Int
     let id: String
+    /// Unix milliseconds.
+    let sentAt: Double
+    let expiresAt: Double
     let title: String
     let body: String
     let environmentId: String
     let threadId: String?
     let deepLink: String?
+
+    /// Tells one alert from every other on the phone.
+    var name: String { "\(environmentId):\(id)" }
   }
 
   enum Failure: Error { case malformed, unsupportedVersion }

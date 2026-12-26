@@ -1,6 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Node's ECDH stands in for the phone, apart from the Web Crypto under test.
 import { describe, expect, it } from "@effect/vitest";
+import { RELAY_SEALED_PUSH_LIFETIME_SECONDS } from "@t3tools/contracts/relay";
 import { sealPush } from "@t3tools/shared/sealedPush";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "node:crypto";
 
@@ -65,6 +67,11 @@ describe("Spec: Sealed push", () => {
             "apns-topic": "com.example.t3",
             "apns-push-type": "alert",
           });
+          // Apple does not keep it for a phone that is off longer than the alert is news.
+          const expiresIn =
+            Number(toApple?.headers["apns-expiration"]) -
+            Math.floor((yield* Clock.currentTimeMillis) / 1_000);
+          expect(expiresIn).toBe(RELAY_SEALED_PUSH_LIFETIME_SECONDS);
           expect(decodeJson(toApple?.bodyText)).toEqual({
             aps: {
               alert: { title: "T3 Code", body: "An agent needs your attention" },

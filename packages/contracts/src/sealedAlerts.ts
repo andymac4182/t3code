@@ -36,8 +36,11 @@ export class SealedAlertsStoreError extends Schema.TaggedError<SealedAlertsStore
 /** The sealed text itself. Only the phone reads it, so it can name the thread. */
 export const SealedAlert = Schema.Struct({
   version: Schema.Literal(1),
-  /** The same alert sent twice has the same id. */
+  /** The same alert sent twice has the same id, so the phone shows it once. */
   id: TrimmedNonEmptyString,
+  /** Unix milliseconds. Whoever carries the alert can hold it back, and the phone says so after this. */
+  sentAt: Schema.Int,
+  expiresAt: Schema.Int,
   title: TrimmedNonEmptyString,
   body: TrimmedNonEmptyString,
   environmentId: EnvironmentId,

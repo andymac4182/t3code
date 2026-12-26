@@ -226,6 +226,13 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
   the same thread states that activity publishing does, whether or not that is on. Several alerts due
   at once go out as one. A failed one is retried for ten minutes, and dropped sooner if the thread
   moves on.
+- **An alert sent again is not news.** Whoever carries an alert can keep it and send it later. Its
+  time, expiry and id are inside the encrypted text, and the phone remembers the ids it has judged. A
+  late or repeated one arrives without a sound or a banner, says when it was sent, and replaces the
+  copy already in Notification Center. iOS lets an extension drop an alert entirely only with
+  Apple's filtering entitlement, which the app does not have. The relay also asks Apple not to keep a
+  push past the hour that an alert is news. A phone or machine whose clock is an hour wrong marks
+  good alerts as late.
 - **Removing a device ends its alerts.** The machine checks that a phone is still trusted each time
   it sends.
 - **Watch `t3_sealed_alerts_total`.** Its `outcome` is `delivered`, `failed` or `rate_limited` (both
