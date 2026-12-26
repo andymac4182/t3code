@@ -97,11 +97,11 @@ Only T3 can push to T3’s apps, because Apple and Google tie that to T3’s cre
 
 ### How an alert travels
 
-1. The phone makes a key pair and a shared secret. The private key stays in the phone’s keychain and never leaves the device.
-2. It asks T3’s relay for an address that stands in for its push token. The relay stores the push token and only a hash of that address.
-3. It gives each of its machines the public key, the secret and the address. A machine takes them only from a device that is signed in to it.
-4. When an agent needs you, the machine encrypts an alert with the Web Push standard (RFC 8291). It sends it through its own server to T3’s relay.
-5. The relay pushes it with a fixed text, “An agent needs your attention”. The iPhone app decrypts it and shows the real one. If it can’t, the fixed text stays.
+1. The phone makes a separate key pair and shared secret for each machine. The private keys stay in the phone’s keychain and never leave the device.
+2. For each machine, it asks T3’s relay for an address that stands in for its push token. The relay stores the push token and only a hash of each address.
+3. It gives each machine linked to your account its own public key, secret and address. A machine takes them only from a device that is signed in to it.
+4. When an agent needs you, the machine encrypts an alert with the Web Push standard (RFC 8291). The send time, a one-hour expiry and an id are inside the encrypted text. The machine sends the alert through its own server to T3’s relay.
+5. The relay pushes it with a fixed text, “An agent needs your attention”. The iPhone app decrypts it and shows the real one. If it can’t, the fixed text stays. A late or repeated alert arrives silently and says when it was sent.
 
 ### What an alert says and does
 
@@ -123,28 +123,26 @@ T3’s relay also sees the network address of the server that calls it. The serv
 
 ### What could go wrong
 
-| Risk                                            | What stops it now                                                                                                         | Still open                                                                                         |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Someone reads alerts on the way                 | Encryption to the phone’s key                                                                                             | A dishonest server could swap that key, because it reaches the machine through the server’s tunnel |
-| A stranger sends false alerts                   | They need the phone’s address, and the public key and secret to show their own text                                       | A machine you removed still has all three                                                          |
-| Someone floods a phone                          | 60 alerts a minute for each address, and the phone can cancel it                                                          | If the limiter fails, T3’s relay lets requests through                                             |
-| Someone fills T3’s relay with addresses         | 30 new ones a minute for each network address, 16 for each phone, and expiry after 90 days                                | Nothing proves that the caller is a real T3 app                                                    |
-| An old alert is sent again                      | Nothing                                                                                                                   | The alert carries no time, and the phone doesn’t drop repeats                                      |
-| A lost or signed-out phone keeps getting alerts | Signing out deletes the keys and cancels the address. A machine checks that the device is still trusted before each alert | A lost phone gets them until you remove it from each machine                                       |
+| Risk                                            | What stops it now                                                                                                                                                                          | Still open                                                                                                              |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| Someone reads alerts on the way                 | Encryption to the phone’s key                                                                                                                                                              | A dishonest server could swap that key, because it reaches the machine through the server’s tunnel                      |
+| A stranger sends false alerts                   | They need one of the phone’s addresses, and that machine’s public key and secret to show their own text. Each machine has its own set, and removing or unlinking it cancels that set alone | A machine unlinked somewhere other than the phone keeps its set until you next open the phone app, or for up to 90 days |
+| Someone floods a phone                          | 60 alerts a minute for each address, and the phone can cancel it                                                                                                                           | If the limiter fails, T3’s relay lets requests through                                                                  |
+| Someone fills T3’s relay with addresses         | 30 new ones a minute for each network address, 64 for each phone, and expiry after 90 days                                                                                                 | Nothing proves that the caller is a real T3 app                                                                         |
+| An old alert is sent again                      | The encrypted text holds a send time, an expiry and an id. The phone shows a late or repeated alert silently, in place of any earlier copy                                                 | iOS doesn’t let the app hide it completely, and a clock that is an hour wrong marks good alerts as late                 |
+| A lost or signed-out phone keeps getting alerts | Signing out deletes the keys and cancels the address. A machine checks that the device is still trusted before each alert                                                                  | A lost phone gets them until you remove it from each machine                                                            |
 
 ### Getting alerts through
 
-The machine retries for up to 10 minutes, then gives up. It skips a question you’ve already answered, joins a burst into one alert, and carries on after a restart. Neither relay queues alerts. A push is never guaranteed, so the app stays the place to see what’s waiting.
+The machine retries for up to 10 minutes, then gives up. It skips a question you’ve already answered, joins a burst into one alert, and carries on after a restart. Neither relay queues alerts. Apple stops trying after an hour, and Google after five minutes. A phone takes alerts from up to 32 machines. A push is never guaranteed, so the app stays the place to see what’s waiting.
 
 ### What I’d add before it went in
 
-None of these is built yet.
+None of these three is built yet.
 
-1. **A send time and an expiry inside the encrypted text.** The phone would mark late alerts and drop repeats, and Apple would be told when to stop trying. Google already is, after five minutes.
-2. **A separate address, key and secret for each machine.** Removing a machine would then cut off that machine alone. Today they all share one set, and a removed machine could use it for up to 90 days.
-3. **A check on the phone’s key.** Both ends could show a short code to compare, or swap keys while on the same network. That closes the dishonest server gap.
-4. **Proof that the caller is a real app.** Apple’s App Attest and Google’s Play Integrity can do this.
-5. **An off switch for T3,** and a decision on whether to refuse requests when the limiter fails.
+1. **A check on the phone’s key.** Both ends could show a short code to compare, or swap keys while on the same network. That closes the dishonest server gap.
+2. **Proof that the caller is a real app.** Apple’s App Attest and Google’s Play Integrity can do this.
+3. **An off switch for T3,** and a decision on whether to refuse requests when the limiter fails.
 
 ### What T3 has to support
 
@@ -194,7 +192,7 @@ Each part above says what keeps it safe and what is still open. Two things apply
 - Commercial sign-in providers such as Entra or Okta
 - My changes together with pull request 65698
 
-These results are from before I brought my fork up to date with T3’s main.
+The sign-in and machine tests were repeated after I brought my fork up to date with T3’s main, and passed. The recovery check is from before that. The alert tests ran on the branch linked below, which has not been run from start to finish on its own.
 
 ## What I’d change before it went in
 
@@ -206,13 +204,13 @@ Part 3 lists what I’d add to phone alerts first.
 
 ## Size
 
-Lines added, not counting tests and translations. These are from my fork before the update to T3’s latest main, so they will move a little.
+Lines added, not counting tests and translations. These are from the branch linked below, compared with the T3 main it is based on.
 
 | Part                               | Lines added |
 | ---------------------------------- | ----------- |
-| 1. Your own server at sign-in      | About 2,600 |
+| 1. Your own server at sign-in      | About 2,500 |
 | 2. A tunnel other than cloudflared | About 700   |
-| 3. Phone alerts                    | About 2,200 |
+| 3. Phone alerts                    | About 2,700 |
 
 The code was written with Claude.
 
