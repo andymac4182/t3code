@@ -12,6 +12,7 @@ import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type M, mSource } from "gt-i18n";
 
 import {
+  createCloudMachineKeeper,
   followCloudMachines,
   mergeCloudMachines,
   waitForCloudMachineLink,
@@ -290,5 +291,23 @@ describe("cloud machines", () => {
     ["github.com/../etc", null],
   ])("reads the repository %s", (typed, name) => {
     expect(parseCloudMachineRepository(typed)).toBe(name);
+  });
+
+  it("tells the server of someone's use of a machine once in ten minutes", () => {
+    let now = 0;
+    const told: Array<string> = [];
+    const used = createCloudMachineKeeper({
+      now: () => now,
+      extend: async (machineId) => told.push(machineId),
+    });
+    used("one");
+    used("one");
+    used("two");
+    now = 10 * 60_000 - 1;
+    used("one");
+    expect(told).toEqual(["one", "two"]);
+    now += 1;
+    used("one");
+    expect(told).toEqual(["one", "two", "one"]);
   });
 });
