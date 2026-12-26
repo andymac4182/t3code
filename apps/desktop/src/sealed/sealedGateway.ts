@@ -9,7 +9,7 @@ import type * as NodeStream from "node:stream";
 
 import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import type { KnownAddresses } from "./sealedAddresses.ts";
-import { endedInSilence, type SealedConnectionOptions } from "./sealedConnection.ts";
+import type { SealedConnectionOptions } from "./sealedConnection.ts";
 import { openBestWay, openDirectWay, watchNetwork, type Way } from "./sealedWays.ts";
 
 const HOP_BY_HOP = new Set([
@@ -94,7 +94,9 @@ export async function openSealedGateway(
   const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
 
   const known = () => {
-    const { invite: _spent, ...rest } = options;
+    const { invite: _spent, ...others } = options;
+    const onSilence = () => (serverFirstUntil = Date.now() + SERVER_FIRST_MS);
+    const rest = { ...others, onSilence };
     return invite === undefined ? rest : { ...rest, invite };
   };
 
@@ -117,7 +119,6 @@ export async function openSealedGateway(
       );
       sessions.set(http, new Set());
       http.once("close", () => {
-        if (direct && endedInSilence(http)) serverFirstUntil = Date.now() + SERVER_FIRST_MS;
         sessions.delete(http);
         forget();
       });

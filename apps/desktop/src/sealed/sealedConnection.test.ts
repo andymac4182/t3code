@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the other end of Node's own TLS.
 import * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";

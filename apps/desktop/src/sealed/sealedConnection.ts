@@ -67,6 +67,8 @@ export interface SealedConnectionOptions {
   readonly invite?: SealedInvite;
   /** What earlier connections left for when the server between has no place left. */
   readonly tickets?: SealedTickets;
+  /** A direct connection that was open answered no more, without a word. */
+  readonly onSilence?: () => void;
 }
 
 export const generateAppKey = (): string =>
@@ -413,7 +415,14 @@ async function openOnce(
     }).finally(() => clearTimeout(timer));
     welcomed.catch(() => undefined);
     socket.write(hello(options, exported));
-    return { http: openHttp(new AfterWelcome(socket, settle), carrier), welcomed };
+    return {
+      http: openHttp(
+        new AfterWelcome(socket, settle),
+        carrier,
+        way.direct === undefined ? undefined : options.onSilence,
+      ),
+      welcomed,
+    };
   } catch (error) {
     clearTimeout(timer);
     carrier.destroy();
@@ -426,13 +435,10 @@ async function openOnce(
   }
 }
 
-/** Connections that were open and then answered no more, without a word. */
-const silent = new WeakSet<NodeHttp2.ClientHttp2Session>();
-export const endedInSilence = (session: NodeHttp2.ClientHttp2Session) => silent.has(session);
-
 export function openHttp(
   stream: NodeStream.Duplex,
   carrier: Pick<NodeStream.Duplex, "destroy">,
+  onSilence?: () => void,
 ): NodeHttp2.ClientHttp2Session {
   const session = NodeHttp2.connect("https://machine.invalid", {
     createConnection: () => stream,
@@ -448,7 +454,8 @@ export function openHttp(
   const pings = setInterval(() => {
     if (session.destroyed) return;
     const late = setTimeout(() => {
-      silent.add(session);
+      // First, because what it carried may open another one at once.
+      onSilence?.();
       session.destroy();
     }, PING_TIMEOUT_MS);
     session.ping(() => clearTimeout(late));
