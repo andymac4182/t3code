@@ -5,7 +5,7 @@ import * as NodeTls from "node:tls";
 
 import { expect, it } from "@effect/vitest";
 
-import { openTls } from "./sealedConnection.ts";
+import { generateAppKey, openTls, passFor } from "./sealedConnection.ts";
 
 // Made for this test and used nowhere else.
 const KEY = `-----BEGIN PRIVATE KEY-----
@@ -83,4 +83,16 @@ it("survives a broken connection that nobody reads yet", async () => {
     (carrier) => carrier.write(Buffer.from("17030300020000", "hex")),
   );
   await closed;
+});
+
+// agentuplink has the same line in its tests (`tunnel-sealed`, `pass.rs`).
+it("tells the machine that a connection comes from a link it made", () => {
+  const options = {
+    machine: { hostname: "machine.invalid", key: digest },
+    appKey: generateAppKey(),
+    invite: { secret: "a link", name: "Test" },
+  };
+  expect(passFor(options, Buffer.from("hello"))).toBe(
+    "SW72-o8XLhB0SZZtBMXnNBklpWBbCzeBaR6RClubDkE",
+  );
 });

@@ -14,6 +14,8 @@ import type { SealedMachine } from "@t3tools/contracts/ipc";
 const PATH = "/agentuplink/sealed/0";
 /** How TLS begins, sent along with the request for the WebSocket. */
 const FIRST_MESSAGE_HEADER = "x-sealed-hello";
+const PASS_HEADER = "x-sealed-pass";
+const PASS_LABEL = "agentuplink-sealed-pass-0\0";
 const ALPN = "agentuplink-sealed/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
 const OPEN_TIMEOUT_MS = 15_000;
@@ -62,18 +64,39 @@ export const generateAppKey = (): string =>
     .privateKey.export({ type: "pkcs8", format: "der" })
     .toString("base64url");
 
-function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
-  const privateKey = NodeCrypto.createPrivateKey({
-    key: Buffer.from(options.appKey, "base64url"),
+const readAppKey = (appKey: string) =>
+  NodeCrypto.createPrivateKey({
+    key: Buffer.from(appKey, "base64url"),
     type: "pkcs8",
     format: "der",
   });
+
+/** The app's public key as an uncompressed point. */
+function publicPoint(privateKey: NodeCrypto.KeyObject): Buffer {
   const jwk = NodeCrypto.createPublicKey(privateKey).export({ format: "jwk" });
-  const point = Buffer.concat([
+  return Buffer.concat([
     Buffer.of(4),
     Buffer.from(jwk.x!, "base64url"),
     Buffer.from(jwk.y!, "base64url"),
   ]);
+}
+
+/**
+ * Tells the machine, and nobody between, that whoever begins this connection is an app or a link it
+ * knows, so that a crowd of strangers does not push it out before its handshake is done. It lets
+ * nobody in. `first` is how TLS begins, so each pass is good for one connection.
+ */
+export function passFor(options: SealedConnectionOptions, first: Buffer): string {
+  const known = options.invite?.secret ?? publicPoint(readAppKey(options.appKey));
+  return NodeCrypto.createHmac("sha256", NodeCrypto.createHash("sha256").update(known).digest())
+    .update(PASS_LABEL)
+    .update(first)
+    .digest("base64url");
+}
+
+function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
+  const privateKey = readAppKey(options.appKey);
+  const point = publicPoint(privateKey);
   const signature = NodeCrypto.sign(
     "sha256",
     Buffer.concat([Buffer.from(`${EXPORTER}\0`), exported]),
@@ -291,9 +314,12 @@ class Carrier extends NodeStream.Duplex {
   }
 }
 
-function openWebSocket(machine: SealedMachine, first: Buffer): NodeWS.WebSocket {
-  const webSocket = new NodeWS.WebSocket(`wss://${machine.hostname}${PATH}`, {
-    headers: { [FIRST_MESSAGE_HEADER]: first.toString("base64url") },
+function openWebSocket(options: SealedConnectionOptions, first: Buffer): NodeWS.WebSocket {
+  const webSocket = new NodeWS.WebSocket(`wss://${options.machine.hostname}${PATH}`, {
+    headers: {
+      [FIRST_MESSAGE_HEADER]: first.toString("base64url"),
+      [PASS_HEADER]: passFor(options, first),
+    },
     perMessageDeflate: false,
     handshakeTimeout: OPEN_TIMEOUT_MS,
     followRedirects: false,
@@ -311,7 +337,7 @@ function openWebSocket(machine: SealedMachine, first: Buffer): NodeWS.WebSocket 
 export async function openSealedConnection(
   options: SealedConnectionOptions,
 ): Promise<SealedConnection> {
-  const carrier = new Carrier((first) => openWebSocket(options.machine, first));
+  const carrier = new Carrier((first) => openWebSocket(options, first));
   // Whoever reads the stream hears of an error too; without a listener here one would end the app.
   carrier.on("error", () => undefined);
   const timer = setTimeout(() => carrier.destroy(), OPEN_TIMEOUT_MS);

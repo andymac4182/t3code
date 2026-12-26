@@ -24,6 +24,8 @@ it("gives an answer its own headers back and refuses an unknown packing", () => 
   expect(unpackedAnswer(withPackedBody(headers))).toEqual({ headers, packed: true });
   expect(unpackedAnswer(headers)).toEqual({ headers, packed: false });
   expect(() => unpackedAnswer({ "x-agent-uplink-packed": "br" })).toThrow();
+  const said = { "x-agent-uplink-packed": "zstd", "x-agent-uplink-length": "5, 5" };
+  expect(() => unpackedAnswer(said)).toThrow();
 });
 
 it("passes each piece on at once and does not take a cut body for whole", async () => {

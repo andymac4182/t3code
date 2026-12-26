@@ -74,6 +74,8 @@ export function unpackedAnswer(headers: Headers): {
   const { [PACKED]: way, [LENGTH]: length, ...rest } = headers;
   if (way === undefined) return { headers: rest, packed: false };
   if (way !== "zstd") throw new Error("An answer is packed in a way that this app does not know");
+  if (length !== undefined && !/^\d+$/.test(String(length)))
+    throw new Error("An answer says a length that is none");
   return {
     headers: length === undefined ? rest : { ...rest, "content-length": length },
     packed: true,
