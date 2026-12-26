@@ -88,7 +88,7 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
       <ListSection
         title={gt`Repository`}
         separated
-        footer={gt`It starts with T3 Code on it and joins your account by itself. Clone the repository there once you have opened it.`}
+        footer={gt`It starts with T3 Code on it, fetches the repository and joins your account by itself.`}
       >
         {choices === null ? (
           <ListInputRow

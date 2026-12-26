@@ -103,8 +103,7 @@ function NewCloudMachineForm({
         </DialogTitle>
         <DialogDescription>
           <T>
-            It starts with T3 Code on it and joins your account by itself. Clone the repository
-            there once you have opened it.
+            It starts with T3 Code on it, fetches the repository and joins your account by itself.
           </T>
         </DialogDescription>
       </DialogHeader>

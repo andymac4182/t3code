@@ -1,3 +1,4 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { CloudMachine } from "@t3tools/contracts/cloudMachines";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -7,10 +8,14 @@ import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { type M, mSource } from "gt-i18n";
 
 import { followCloudMachines, mergeCloudMachines } from "./cloudMachines.ts";
 import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
-import { parseCloudMachineRepository } from "./cloudMachinesPresentation.ts";
+import {
+  cloudMachineStatusText,
+  parseCloudMachineRepository,
+} from "./cloudMachinesPresentation.ts";
 import { type CloudMachineQuestion, deleteCloudMachine } from "./cloudMachinesQuestions.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import { setManagedRelaySession } from "./managedRelayState.ts";
@@ -154,6 +159,39 @@ describe("cloud machines", () => {
       asked: ["delete", "delete-unchecked"],
     });
     expect(await run([refuse("changed")])).toMatchObject({ outcome: "failed", tried: [[]] });
+  });
+
+  it("tells what a pause found, and deletes that version alone", async () => {
+    const run = async (unsaved: number | null, work: ReadonlyArray<string> = []) => {
+      const asked: CloudMachineQuestion["kind"][] = [];
+      const tried: unknown[] = [];
+      const paused = { ...machine("1"), state: "paused", version: 7, unsaved, work };
+      await deleteCloudMachine(paused, {
+        ask: async ({ kind }) => {
+          asked.push(kind);
+          return true;
+        },
+        attempt: async (change) => {
+          tried.push(change);
+          return { done: true };
+        },
+      });
+      expect(tried).toEqual([{ confirmed: ["busy", "unsaved_work"], version: 7 }]);
+      return asked;
+    };
+    expect(await run(0)).toEqual(["delete-paused"]);
+    expect(await run(null)).toEqual(["delete-unchecked"]);
+    expect(await run(1, ["app: 1 file"])).toEqual(["delete-work"]);
+  });
+
+  it("says how far a running machine is with its repository", () => {
+    const m: M = (message) => mSource(message) as never;
+    const joined = { ...machine("1"), environmentId: EnvironmentId.make("one") };
+    const text = (more: Partial<CloudMachine>) => cloudMachineStatusText({ ...joined, ...more }, m);
+    expect(text({ checkout: "waiting" })).toContain("Fetching");
+    expect(text({ checkout: "no_access" })).toContain("may not read");
+    expect(text({ checkout: "ready" })).toBe(text({}));
+    expect(text({ checkout: "waiting", busy: true })).toContain("agent");
   });
 
   it.each([
