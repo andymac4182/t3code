@@ -4,6 +4,8 @@ import {
   type RelayClientEnvironmentRecord,
   type RelayClientDeviceRecord,
   RelayConnectEnvironmentEndpoint,
+  RelayEnvironmentConnectScope,
+  RelayEnvironmentStatusScope,
   type RelayDeviceRegistrationRequest,
   RelayDpopAccessTokenScope,
   RelayDpopTokenExchangeGrantType,
@@ -35,6 +37,7 @@ import {
   type RelayHostRequest,
   type RelayHostRequestId,
 } from "@t3tools/contracts/relay";
+import { CloudMachineRefusal } from "@t3tools/contracts/cloudMachines";
 import { encodeOAuthScope, oauthScopeSetEquals } from "@t3tools/shared/oauthScope";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
@@ -47,12 +50,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
+import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import type * as HttpMethod from "effect/http/HttpMethod";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { msg } from "gt-i18n";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
+import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import { relayRequestFailureText } from "./errorPresentation.ts";
 
 export interface ManagedRelayDpopProofInput {
@@ -116,6 +123,7 @@ export const ManagedRelayRequestAction = Schema.Literals([
   "list relay host requests",
   "approve relay host request",
   "reject relay host request",
+  "use cloud machines",
 ]);
 export type ManagedRelayRequestAction = typeof ManagedRelayRequestAction.Type;
 
@@ -139,6 +147,7 @@ export const ManagedRelayRequestActivity = Schema.Literals([
   "Relay host request listing",
   "Relay host request approval",
   "Relay host request rejection",
+  "Cloud machines request",
 ]);
 export type ManagedRelayRequestActivity = typeof ManagedRelayRequestActivity.Type;
 
@@ -162,6 +171,7 @@ const REQUEST_TIMED_OUT_TEXT: Record<ManagedRelayRequestActivity, string> = {
   "Relay host request listing": msg("Loading machine requests timed out."),
   "Relay host request approval": msg("Adding the machine timed out."),
   "Relay host request rejection": msg("Rejecting the machine timed out."),
+  "Cloud machines request": msg("The server took too long to answer about cloud machines."),
 };
 
 export class ManagedRelayRequestTimeoutError extends Schema.TaggedError<ManagedRelayRequestTimeoutError>()(
@@ -275,6 +285,10 @@ const REQUEST_FAILED_TEXT: Record<
   "reject relay host request": {
     failed: msg("Could not reject the machine."),
     failedWithDetail: msg("Could not reject the machine:"),
+  },
+  "use cloud machines": {
+    failed: msg("Could not reach the server's cloud machines."),
+    failedWithDetail: msg("Could not reach the server's cloud machines:"),
   },
 };
 
@@ -410,6 +424,16 @@ export interface ManagedRelayClientLayerOptions {
   readonly deviceEnrollmentToken?: () => string | null;
 }
 
+export interface CloudMachinesCall<A> {
+  readonly method: "GET" | "POST" | "DELETE";
+  /** With its query. */
+  readonly path: string;
+  readonly payload?: unknown;
+  readonly schema: Schema.Codec<A, unknown>;
+  /** For a call that waits for something to happen. */
+  readonly timeoutMs?: number;
+}
+
 export class ManagedRelayClient extends Context.Service<
   ManagedRelayClient,
   {
@@ -481,11 +505,17 @@ export class ManagedRelayClient extends Context.Service<
     readonly getAgentActivitySnapshot: (input: {
       readonly clerkToken: string;
     }) => Effect.Effect<RelayAgentActivitySnapshotResponse, ManagedRelayClientError>;
+    /** One call of a server's cloud machines, which are not in T3's own relay API. */
+    readonly requestCloudMachines: <A>(
+      input: CloudMachinesCall<A> & { readonly clerkToken: string },
+    ) => Effect.Effect<A, ManagedRelayClientError | CloudMachinesRefusedError>;
     readonly resetTokenCache: Effect.Effect<void>;
   }
 >()("@t3tools/client-runtime/relay/managedRelay/ManagedRelayClient") {}
 
 const isRelayProtectedError = Schema.is(RelayProtectedError);
+const decodeRelayProtectedError = Schema.decodeUnknownOption(RelayProtectedError);
+const decodeCloudMachineRefusal = Schema.decodeUnknownOption(CloudMachineRefusal);
 const isRequestFailure = Schema.is(ManagedRelayRequestFailedError);
 const isMissingDevice = Schema.is(RelayMobileDeviceNotRegisteredError);
 
@@ -523,7 +553,9 @@ function proofCreationErrorFields(error: ManagedRelayDpopProofCreationError) {
   };
 }
 
-function isRejectedDpopAccessToken(error: ManagedRelayClientError): boolean {
+function isRejectedDpopAccessToken(
+  error: ManagedRelayClientError | CloudMachinesRefusedError,
+): boolean {
   return (
     error._tag === "ManagedRelayRequestFailedError" &&
     error.relayError?._tag === "RelayAuthInvalidError" &&
@@ -531,7 +563,7 @@ function isRejectedDpopAccessToken(error: ManagedRelayClientError): boolean {
   );
 }
 
-function isDeviceRefusal(error: ManagedRelayClientError): boolean {
+function isDeviceRefusal(error: ManagedRelayClientError | CloudMachinesRefusedError): boolean {
   return (
     error._tag === "ManagedRelayRequestFailedError" &&
     error.relayError?._tag === "RelayAuthInvalidError" &&
@@ -539,12 +571,15 @@ function isDeviceRefusal(error: ManagedRelayClientError): boolean {
   );
 }
 
-function timeoutRelayRequest(activity: ManagedRelayRequestActivity) {
+function timeoutRelayRequest(
+  activity: ManagedRelayRequestActivity,
+  timeoutMs = MANAGED_RELAY_REQUEST_TIMEOUT_MS,
+) {
   return <A, E, R>(
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E | ManagedRelayClientError, R> =>
     effect.pipe(
-      Effect.timeoutOption(Duration.millis(MANAGED_RELAY_REQUEST_TIMEOUT_MS)),
+      Effect.timeoutOption(Duration.millis(timeoutMs)),
       Effect.flatMap(
         Option.match({
           onNone: () =>
@@ -555,7 +590,7 @@ function timeoutRelayRequest(activity: ManagedRelayRequestActivity) {
                 Effect.fail(
                   new ManagedRelayRequestTimeoutError({
                     activity,
-                    timeoutMs: MANAGED_RELAY_REQUEST_TIMEOUT_MS,
+                    timeoutMs,
                     traceId,
                   }),
                 ),
@@ -633,6 +668,7 @@ function disabledManagedRelayClient(relayUrl: string): ManagedRelayClient["Servi
     unregisterDevice: unavailable("clientRuntime.managedRelay.unregisterDevice"),
     registerLiveActivity: unavailable("clientRuntime.managedRelay.registerLiveActivity"),
     getAgentActivitySnapshot: unavailable("clientRuntime.managedRelay.getAgentActivitySnapshot"),
+    requestCloudMachines: unavailable("clientRuntime.managedRelay.requestCloudMachines"),
     resetTokenCache: Effect.void.pipe(
       Effect.withSpan("clientRuntime.managedRelay.resetTokenCache"),
     ),
@@ -649,6 +685,7 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
   }
   const signer = yield* ManagedRelayDpopSigner;
   const client = yield* HttpApiClient.make(RelayApi, { baseUrl: relayUrl });
+  const http = yield* HttpClient.HttpClient;
   const initialTokens = options.accessTokenStore ? yield* options.accessTokenStore.load : [];
   const cachedTokens = yield* SynchronizedRef.make<{
     readonly generation: number;
@@ -944,20 +981,18 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
     },
   );
 
-  const runDpopRequest = <A>(
+  const runDpopRequest = <A, E extends ManagedRelayClientError | CloudMachinesRefusedError>(
     input: {
       readonly clerkToken: string;
       readonly scopes: ReadonlyArray<RelayDpopAccessTokenScope>;
       readonly target: DpopProofTarget;
     },
-    request: (
-      authorization: ManagedRelayAuthorization,
-    ) => Effect.Effect<A, ManagedRelayClientError>,
-  ): Effect.Effect<A, ManagedRelayClientError> => {
+    request: (authorization: ManagedRelayAuthorization) => Effect.Effect<A, E>,
+  ): Effect.Effect<A, ManagedRelayClientError | E> => {
     const attempt = (
       startGeneration: number,
       refreshRejectedToken: boolean,
-    ): Effect.Effect<A, ManagedRelayClientError> =>
+    ): Effect.Effect<A, ManagedRelayClientError | E> =>
       authorize({ ...input, startGeneration }).pipe(
         Effect.flatMap((authorization) =>
           request(authorization).pipe(
@@ -1307,6 +1342,52 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
         );
       },
       Effect.withSpan("clientRuntime.managedRelay.registerLiveActivity"),
+      withRelayClientTracing,
+    ),
+    requestCloudMachines: Effect.fnUntraced(
+      function* <A>(input: CloudMachinesCall<A> & { readonly clerkToken: string }) {
+        const url = new URL(input.path, relayUrl).toString();
+        const failed = relayRequestError("use cloud machines");
+        const read = Effect.fnUntraced(function* (response: HttpClientResponse.HttpClientResponse) {
+          if (response.status >= 200 && response.status < 300) {
+            return yield* HttpClientResponse.schemaBodyJson(input.schema)(response).pipe(
+              Effect.mapError(failed),
+            );
+          }
+          const body = yield* response.json.pipe(Effect.orElseSucceed(() => null));
+          const relayError = decodeRelayProtectedError(body);
+          if (Option.isSome(relayError)) return yield* failed(relayError.value);
+          const refusal = Option.getOrUndefined(decodeCloudMachineRefusal(body));
+          return yield* new CloudMachinesRefusedError({
+            code: refusal?.error ?? (response.status === 404 ? "not_found" : "unavailable"),
+            work: refusal?.work ?? [],
+          });
+        });
+        return yield* runDpopRequest(
+          {
+            clerkToken: input.clerkToken,
+            // Those of a connection, so that both use one token.
+            scopes: [RelayEnvironmentStatusScope, RelayEnvironmentConnectScope],
+            target: { method: input.method, url },
+          },
+          (authorization) =>
+            http
+              .execute(
+                HttpClientRequest.make(input.method)(url).pipe(
+                  HttpClientRequest.setHeaders(dpopHeaders(authorization)),
+                  input.payload === undefined
+                    ? (request) => request
+                    : HttpClientRequest.bodyJsonUnsafe(input.payload),
+                ),
+              )
+              .pipe(
+                Effect.mapError(failed),
+                Effect.flatMap(read),
+                timeoutRelayRequest("Cloud machines request", input.timeoutMs),
+              ),
+        );
+      },
+      Effect.withSpan("clientRuntime.managedRelay.requestCloudMachines"),
       withRelayClientTracing,
     ),
     resetTokenCache: Effect.acquireUseRelease(

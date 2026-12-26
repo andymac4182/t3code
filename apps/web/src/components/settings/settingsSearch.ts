@@ -1780,6 +1780,12 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("add pair backend host code ssh config agent tunnel saved t3 connect")],
   },
   {
+    id: "cloud-machines",
+    title: msg("Cloud machines"),
+    to: "/settings/connections",
+    searchTerms: [msg("start new remote sandbox vm container pause resume delete provider")],
+  },
+  {
     id: "load-balancing",
     title: msg("Load balancing"),
     to: "/settings/connections",

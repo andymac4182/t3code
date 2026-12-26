@@ -148,8 +148,10 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
             // A machine saved over another route gets no T3 Connect route. An incompatible host
             // is saved when a later health check accepts it.
             const descriptor = Option.getOrUndefined(status)?.descriptor;
+            // A cloud machine is saved when someone opens it. One listed here was, and removed since.
             if (
               saved.has(environmentId) ||
+              environment.cloudMachineId !== undefined ||
               availability === "checking" ||
               (descriptor !== undefined &&
                 orchestrationProtocolCompatibilityError(descriptor) !== null)
@@ -201,6 +203,10 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       return yield* RelayEnvironmentDiscovery.make({
         readRelayGeneration: registry.relayGeneration,
+        isSaved: (environmentId) =>
+          SubscriptionRef.get(registry.entries).pipe(
+            Effect.map((entries) => entries.has(environmentId)),
+          ),
       });
     }),
   ).pipe(Layer.provide(layerRegistry));

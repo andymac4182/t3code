@@ -848,6 +848,7 @@ describe("makeRelayDeviceRegistrationRequest", () => {
           unregisterDevice: unexpected,
           registerLiveActivity: unexpected,
           getAgentActivitySnapshot,
+          requestCloudMachines: () => Effect.die("unused"),
           resetTokenCache: Effect.void,
         }),
       ).pipe(Layer.merge(layerPersistenceTest));

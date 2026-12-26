@@ -45,7 +45,7 @@ import { runtime } from "../lib/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { relayEnvironmentDiscovery } from "../state/relay";
 
-const managedRelayAtomRuntime = Atom.runtime(
+export const managedRelayAtomRuntime = Atom.runtime(
   Layer.effect(
     ManagedRelay.ManagedRelayClient,
     runtime.contextEffect.pipe(

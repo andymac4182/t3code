@@ -134,6 +134,7 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
     unregisterDevice: () => Effect.die("unused"),
     registerLiveActivity: () => Effect.die("unused"),
     getAgentActivitySnapshot: () => Effect.die("unused"),
+    requestCloudMachines: () => Effect.die("unused"),
     resetTokenCache: Effect.void,
   } satisfies ManagedRelay.ManagedRelayClient["Service"]);
   const connectivity = Connectivity.Connectivity.of({
@@ -269,6 +270,30 @@ describe("currentEnvironmentLabel", () => {
 });
 
 describe("RelayEnvironmentDiscovery", () => {
+  it.effect("leaves cloud machines alone until one is opened, and still knows them", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const [ordinary, machine] = environments;
+      yield* Ref.set(harness.listedEnvironments, [
+        ordinary!,
+        { ...machine!, cloudMachineId: "machine-1" },
+      ]);
+      const requests = yield* Ref.get(harness.statusRequests);
+      yield* Deferred.succeed(requests.get(ordinary!.environmentId)!, status(ordinary!, "online"));
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        yield* discovery.refresh;
+        const state = yield* SubscriptionRef.get(discovery.state);
+        expect([...state.environments.keys()]).toEqual([ordinary!.environmentId]);
+        expect([...state.cloudMachines]).toEqual([[machine!.environmentId, "machine-1"]]);
+        expect(
+          RelayEnvironmentDiscovery.relayEnvironmentRegistration(state, machine!.environmentId),
+        ).toBe("registered");
+        expect(yield* Ref.get(harness.statusCalls)).toBe(1);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("fetches a fresh list after removal while an older refresh is checking statuses", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
