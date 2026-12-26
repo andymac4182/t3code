@@ -36,6 +36,7 @@ import * as MobileStorage from "../../persistence/mobile-storage";
 import {
   __resetAgentAwarenessRemoteRegistrationForTest,
   agentAwarenessNotificationsReady,
+  armAgentAwarenessLiveActivityForLocalWork,
   getAgentAwarenessRegistrationStatus,
   refreshActiveLiveActivityRemoteRegistration,
   refreshAgentAwarenessRegistration,
@@ -180,6 +181,15 @@ vi.mock("react-native", () => ({
         },
       };
     },
+  },
+}));
+
+const connectServer = vi.hoisted(() => ({
+  record: null as { server: { url: string; pushNotifications: boolean } } | null,
+}));
+vi.mock("../cloud/connectServerRecord", () => ({
+  get launchConnectServerRecord() {
+    return connectServer.record;
   },
 }));
 
@@ -343,6 +353,7 @@ describe("makeRelayDeviceRegistrationRequest", () => {
     Constants.expoConfig!.extra = {};
     __resetAgentAwarenessRemoteRegistrationForTest();
     appStateMock.listeners.length = 0;
+    connectServer.record = null;
     registrationRecordStore.current = null;
     vi.mocked(saveAgentAwarenessRegistrationRecord).mockClear();
     vi.mocked(loadAgentAwarenessRegistrationRecord).mockClear();
@@ -739,6 +750,31 @@ describe("makeRelayDeviceRegistrationRequest", () => {
     },
   );
 
+  it("starts a Live Activity only on a server that can update it", async () => {
+    vi.mocked(loadPreferences).mockResolvedValue({ liveActivitiesEnabled: true } as Preferences);
+    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("token"), "user-1");
+    const sendOn = (pushNotifications: boolean) => {
+      connectServer.record = { server: { url: "https://home.example.test", pushNotifications } };
+      armAgentAwarenessLiveActivityForLocalWork({
+        environmentId: "env-1" as EnvironmentId,
+        threadTitle: pushNotifications ? "with pushes" : "without pushes",
+        projectTitle: "t3code",
+      });
+    };
+
+    sendOn(false);
+    sendOn(true);
+    await vi.waitFor(() => expect(widgetMocks.start).toHaveBeenCalled());
+    expect(widgetMocks.start.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          activities: [expect.objectContaining({ threadTitle: "with pushes" })],
+        }),
+        expect.any(Date),
+      ],
+    ]);
+  });
+
   describe("home-screen widget", () => {
     // These cover the widget path only, so keep the Live Activity from priming.
     beforeEach(() => {
@@ -800,6 +836,23 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         }),
       ).pipe(Layer.merge(layerPersistenceTest));
     }
+
+    it.effect("ends a Live Activity the server cannot update and keeps the widget", () =>
+      Effect.gen(function* () {
+        connectServer.record = {
+          server: { url: "https://home.example.test", pushNotifications: false },
+        };
+        const end = vi.fn(() => Promise.resolve());
+        widgetMocks.getInstances.mockReturnValue([{ end }] as never);
+        setAgentAwarenessRelayTokenProvider(() => Promise.resolve("token"), "user-1");
+
+        yield* refreshActiveLiveActivityRemoteRegistration().pipe(
+          Effect.provide(fakeRelay(() => Effect.succeed({ aggregate }))),
+        );
+        expect(end).toHaveBeenCalledWith("immediate");
+        expect(publishWidgetMock).toHaveBeenLastCalledWith({ kind: "snapshot", aggregate });
+      }),
+    );
 
     it.effect("registers an existing Live Activity before waiting on the widget read", () => {
       const order: Array<string> = [];

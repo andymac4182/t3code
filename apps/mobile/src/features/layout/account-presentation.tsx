@@ -16,8 +16,17 @@ const accountSheetAtom = Atom.make<"closed" | "open" | "closing">("closed").pipe
 
 export const accountSheetPresentedAtom = Atom.make((get) => get(accountSheetAtom) !== "closed");
 
+const ownServerFirstAtom = Atom.make(false).pipe(Atom.keepAlive);
+
 /** Opens sign-in, or the account profile when signed in. */
 export function openAccount() {
+  appAtomRegistry.set(ownServerFirstAtom, false);
+  appAtomRegistry.set(accountSheetAtom, "open");
+}
+
+/** Opens sign-in at the user's own T3 Connect server. */
+export function openOwnServerSignIn() {
+  appAtomRegistry.set(ownServerFirstAtom, true);
   appAtomRegistry.set(accountSheetAtom, "open");
 }
 
@@ -42,6 +51,7 @@ export function AccountSheetHost() {
   }, [layer]);
   const ownsSheet = useAtomValue(hostLayersAtom).at(-1) === layer;
   const presentation = useAtomValue(accountSheetAtom);
+  const ownServerFirst = useAtomValue(ownServerFirstAtom);
   function onDismiss() {
     appAtomRegistry.set(accountSheetAtom, "closed");
   }
@@ -55,7 +65,7 @@ export function AccountSheetHost() {
       onNativeDismiss={onDismiss}
     >
       <View collapsable={false} className="absolute inset-0">
-        <AccountView onClose={closeAccount} />
+        <AccountView ownServerFirst={ownServerFirst} onClose={closeAccount} />
       </View>
     </FormSheet>
   );

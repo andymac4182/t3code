@@ -1,3 +1,4 @@
+import { oauthCallbackUrl } from "./oauthCallback.ts";
 import { readHashParams } from "./remote.ts";
 
 const CONNECT_AUTH_STATE_PARAM = "state";
@@ -52,7 +53,43 @@ function parseLoopbackPort(value: string): number | null {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
-/** Must match the loopback redirect URI registered on the Clerk CLI OAuth app. */
+/**
+ * Where a T3 Connect server the user named returns the mobile app's sign-in. Servers accept this
+ * exact address. It is not the app's own scheme, which other builds of the app share.
+ */
+export const CONNECT_MOBILE_SIGN_IN_SCHEME = "dev.agentuplink.t3code";
+export const CONNECT_MOBILE_SIGN_IN_REDIRECT_URI = `${CONNECT_MOBILE_SIGN_IN_SCHEME}:/oauth/callback`;
+
+/** The web app's page for that answer. A T3 Code server answers `/oauth` itself, so it cannot be there. */
+export const CONNECT_WEB_SIGN_IN_CALLBACK_PATH = "/connect/callback";
+
+/** Its relay calls are the web app's, but its answer comes to a listener on this computer. */
+export const CONNECT_DESKTOP_SIGN_IN_CLIENT_ID = "t3-desktop";
+
+/** Reads a desktop sign-in back from its authorization URL. Throws unless it answers this computer. */
+export function connectDesktopSignInRequest(authorizationUrl: string) {
+  const url = new URL(authorizationUrl);
+  const redirectUri = url.searchParams.get("redirect_uri") ?? "";
+  const state = url.searchParams.get("state") ?? "";
+  const port = parseLoopbackPort(new URL(redirectUri).port);
+  if (
+    url.protocol !== "https:" ||
+    port === null ||
+    redirectUri !== connectLoopbackRedirectUri(port) ||
+    !/^[\w-]{16,128}$/u.test(state) ||
+    url.searchParams.get("code_challenge_method") !== "S256"
+  ) {
+    throw new Error("Invalid T3 Connect sign-in request.");
+  }
+  return {
+    authorizationUrl: url.toString(),
+    redirectUri,
+    state,
+    readCallback: (value: string) => oauthCallbackUrl(value, redirectUri, state).toString(),
+  };
+}
+
+/** Must match the loopback redirect URI registered on the Clerk CLI OAuth app and the desktop app's. */
 export function connectLoopbackRedirectUri(port: number): string {
   return `http://127.0.0.1:${port}${CONNECT_LOOPBACK_CALLBACK_PATH}`;
 }

@@ -1,6 +1,7 @@
 import type { ExpoConfig } from "expo/config";
 
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
+import { CONNECT_MOBILE_SIGN_IN_SCHEME } from "../../packages/shared/src/connectAuth.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 type AppVariant = "development" | "preview" | "production";
@@ -324,6 +325,12 @@ const config: ExpoConfig = {
         action: "VIEW",
         autoVerify: true,
         data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
+        category: ["BROWSABLE", "DEFAULT"],
+      },
+      // iOS hands the answer to the sign-in session itself and registers no scheme.
+      {
+        action: "VIEW",
+        data: [{ scheme: CONNECT_MOBILE_SIGN_IN_SCHEME }],
         category: ["BROWSABLE", "DEFAULT"],
       },
     ],

@@ -1,4 +1,3 @@
-import { useAuth } from "@clerk/expo";
 import { useAtomValue } from "@effect/atom-react";
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
@@ -18,7 +17,13 @@ import { releaseLaunchSplashForWelcome } from "../../lib/launch-splash";
 import { resetRootStack } from "../../lib/root-stack-reset";
 import { rootNavigationRef, whenRootNavigationReady } from "../../lib/rootNavigation";
 import { environmentCatalog } from "../../connection/catalog";
-import { accountSheetPresentedAtom, openAccount } from "../layout/account-presentation";
+import { useCloudAccount } from "../cloud/cloudAccount";
+import { connectServerSession } from "../cloud/connectServerSession";
+import {
+  accountSheetPresentedAtom,
+  openAccount,
+  openOwnServerSignIn,
+} from "../layout/account-presentation";
 
 // Backgrounds match the native splash and the edges of the welcome artwork.
 const palettes = {
@@ -43,11 +48,12 @@ export function WelcomeRouteScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<ReactNavigation.RootParamList>>();
   const insets = useSafeAreaInsets();
   const signIn = gt`Sign in to ${{ product: "T3 Connect" }}`;
+  const ownServer = gt`Use your own server`;
   const pair = gt`Connect locally instead`;
   const focused = useIsFocused();
   const accountPresented = useAtomValue(accountSheetPresentedAtom);
   const colors = palettes[useControlTheme().colorScheme];
-  const { isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
+  const { isSignedIn } = useCloudAccount();
   const paired = useAtomValue(
     environmentCatalog.catalogValueAtom,
     (catalog) => catalog.entries.size > 0,
@@ -145,23 +151,48 @@ export function WelcomeRouteScreen() {
               tintColor={colors.background}
             />
           </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={pair}
-            accessibilityHint={gt`Pair with a QR code or address`}
-            onPress={() => navigation.navigate("ConnectionsNew", { mode: "direct" })}
-            className="mt-1.5 min-h-[54px] w-full items-center justify-center px-4 py-3 active:opacity-70"
-          >
-            <Text
-              className="text-center underline"
-              style={{ fontSize: 15, color: colors.muted, textDecorationColor: colors.underline }}
-            >
-              {pair}
-            </Text>
-          </Pressable>
+          <View className="mt-1.5 w-full">
+            {connectServerSession === null ? (
+              <WelcomeLink label={ownServer} colors={colors} onPress={openOwnServerSignIn} />
+            ) : null}
+            <WelcomeLink
+              label={pair}
+              hint={gt`Pair with a QR code or address`}
+              colors={colors}
+              onPress={() => navigation.navigate("ConnectionsNew", { mode: "direct" })}
+            />
+          </View>
         </WelcomeIntro>
       </ScreenScrollView>
     </View>
+  );
+}
+
+function WelcomeLink(props: {
+  readonly label: string;
+  readonly hint?: string;
+  readonly colors: (typeof palettes)[keyof typeof palettes];
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.label}
+      accessibilityHint={props.hint}
+      onPress={props.onPress}
+      className="min-h-[44px] w-full items-center justify-center px-4 py-2 active:opacity-70 android:min-h-[48px]"
+    >
+      <Text
+        className="text-center underline"
+        style={{
+          fontSize: 15,
+          color: props.colors.muted,
+          textDecorationColor: props.colors.underline,
+        }}
+      >
+        {props.label}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -179,7 +210,7 @@ let uncoverSignOut: (() => void) | null = null;
  * route cannot fade itself: a modal cross-dissolve dims both screens over the black window.
  */
 export function WelcomeAfterSignOut() {
-  const { isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
+  const { isSignedIn } = useCloudAccount();
   const empty = useAtomValue(environmentCatalog.catalogValueAtom, (catalog) =>
     catalog.isReady ? catalog.entries.size === 0 : undefined,
   );

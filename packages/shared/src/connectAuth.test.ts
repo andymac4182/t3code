@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  CONNECT_DESKTOP_SIGN_IN_CLIENT_ID,
   buildConnectAuthorizeRequestUrl,
+  buildConnectClerkAuthorizeUrl,
+  connectDesktopSignInRequest,
   connectLoopbackRedirectUri,
   readConnectAuthorizeRequest,
 } from "./connectAuth.ts";
@@ -46,6 +49,30 @@ describe("connectAuth", () => {
         `https://app.t3.codes/connect#state=state-1&challenge=challenge-1&port=${encodeURIComponent(port)}`,
       );
       expect(readConnectAuthorizeRequest(url), port).toBeNull();
+    }
+  });
+
+  it("receives a desktop sign-in only at its own loopback address", () => {
+    const authorizationUrl = (overrides: { redirectUri?: string; endpoint?: string } = {}) =>
+      buildConnectClerkAuthorizeUrl({
+        authorizationEndpoint: overrides.endpoint ?? "https://home.t3.example.test/oauth/authorize",
+        clientId: CONNECT_DESKTOP_SIGN_IN_CLIENT_ID,
+        redirectUri: overrides.redirectUri ?? connectLoopbackRedirectUri(23_456),
+        scopes: ["openid"],
+        state: "q7mK9xV2pL4nR8sT6wYzAQ",
+        challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      });
+    const request = connectDesktopSignInRequest(authorizationUrl());
+    const answer = `${request.redirectUri}?code=abc&state=${request.state}`;
+    expect(request.readCallback(answer)).toBe(answer);
+    expect(() => request.readCallback(`${request.redirectUri}?code=abc&state=forged`)).toThrow();
+
+    for (const refused of [
+      { redirectUri: "http://0.0.0.0:23456/callback" },
+      { redirectUri: "http://127.0.0.1:23456/other" },
+      { endpoint: "http://home.t3.example.test/oauth/authorize" },
+    ]) {
+      expect(() => connectDesktopSignInRequest(authorizationUrl(refused))).toThrow();
     }
   });
 });

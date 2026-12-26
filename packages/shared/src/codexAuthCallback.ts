@@ -27,6 +27,31 @@ export async function receiveCodexAuthCallback(
   signal?: AbortSignal,
 ) {
   const request = codexAuthorizationRequest(authorizationUrl);
+  return await receiveLoopbackCallback(
+    {
+      ...request,
+      readCallback: (value) =>
+        codexCallbackUrl(value, request.redirectUri, request.state).toString(),
+    },
+    openBrowser,
+    destination,
+    signal,
+  );
+}
+
+/** Opens a sign-in in the browser and waits for its answer at the request's loopback address. */
+export async function receiveLoopbackCallback(
+  request: {
+    readonly authorizationUrl: string;
+    readonly redirectUri: string;
+    readonly state: string;
+    /** Throws unless the address answers this request. */
+    readonly readCallback: (value: string) => string;
+  },
+  openBrowser: (url: string) => Promise<boolean>,
+  destination?: (callbackUrl: string) => string,
+  signal?: AbortSignal,
+) {
   if (listeners.has(request.state))
     throw new Error("This sign-in is already open on this computer.");
   const abort = new AbortController();
@@ -39,11 +64,9 @@ export async function receiveCodexAuthCallback(
   const server = NodeHttp.createServer((incoming, response) => {
     try {
       if (incoming.method !== "GET") throw new Error("method");
-      const url = codexCallbackUrl(
+      const url = request.readCallback(
         new URL(incoming.url ?? "/", request.redirectUri).toString(),
-        request.redirectUri,
-        request.state,
-      ).toString();
+      );
       const returnUrl = destination?.(url);
       response.setHeader("cache-control", "no-store");
       response.setHeader("referrer-policy", "no-referrer");
@@ -79,7 +102,7 @@ export async function receiveCodexAuthCallback(
       server.once("error", () =>
         reject(
           new Error(
-            "The ChatGPT callback port is in use on this computer. Close the other sign-in and try again, or paste the redirect URL in T3 Code.",
+            "The sign-in callback port is in use on this computer. Close the other sign-in and try again, or paste the redirect URL in T3 Code.",
           ),
         ),
       );
