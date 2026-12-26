@@ -10,6 +10,7 @@ import {
   cloudMachineName,
   type CloudMachineQuestion,
   cloudMachineQuestionText,
+  cloudMachineSetupProblem,
   cloudMachineStatusText,
   deleteCloudMachine,
   pauseCloudMachine,
@@ -111,6 +112,7 @@ function MachineRow({
   const pause = useAtomCommand(cloudMachines.pause, quiet);
   const resume = useAtomCommand(cloudMachines.resume, quiet);
   const remove = useAtomCommand(cloudMachines.remove, quiet);
+  const answerSetup = useAtomCommand(cloudMachines.answerSetup, quiet);
   const register = useAtomCommand(environmentCatalog.register, quiet);
   const forget = useAtomCommand(environmentCatalog.remove, quiet);
   const refreshEnvironments = useAtomCommand(relayEnvironmentDiscovery.refreshAfterMutation, quiet);
@@ -190,8 +192,37 @@ function MachineRow({
   };
 
   const isRunning = machine.state === "running";
-  const { environmentId } = machine;
+  const { environmentId, setup } = machine;
+
+  /** Nothing of a repository runs on a new machine before its person has read it. */
+  const askSetup = (command: string) => {
+    const say = async (run: boolean, remember: boolean) => {
+      const result = await attempt(answerSetup({ ...target, command, run, remember }));
+      if (!result.done) fail(gt`Could not answer for ${{ name }}`, result.error);
+    };
+    void Dialog.choose(
+      gt`This repository wants to run a command on the new machine first:`,
+      [
+        {
+          text: gt({ context: "verb, runs a command" })`Run it`,
+          onPress: () => void say(true, false),
+        },
+        {
+          text: gt`Run it, also on my next machines`,
+          onPress: () => void say(true, true),
+        },
+        {
+          text: gt({ context: "verb, does not run a command" })`Skip`,
+          onPress: () => void say(false, false),
+        },
+      ],
+      `${command}\n\n${gt`It has the internet and a copy of the repository, but not your sign-ins. Run it only if you trust the repository.`}`,
+    );
+  };
   const choices: AlertButton[] = [
+    ...(isRunning && setup?.state === "asks"
+      ? [{ text: gt`Answer the repository's question`, onPress: () => askSetup(setup.command) }]
+      : []),
     ...(isRunning && environmentId !== undefined && !isOpen
       ? [
           {
@@ -225,12 +256,18 @@ function MachineRow({
       onPress: () => void handleDelete(),
     },
   ];
-  const detail = cloudMachineDetailText(machine, locale, m);
+  const description = [
+    cloudMachineStatusText(machine, m),
+    cloudMachineDetailText(machine, locale, m),
+    isRunning ? cloudMachineSetupProblem(setup, m) : null,
+  ]
+    .filter((part) => part !== null)
+    .join(" · ");
   return (
     <ListActionRow
       icon="cloud"
       label={name}
-      description={`${cloudMachineStatusText(machine, m)} · ${detail}`}
+      description={description}
       loading={asking}
       disabled={machine.state === "deleting"}
       onPress={() => void Dialog.choose(name, choices)}

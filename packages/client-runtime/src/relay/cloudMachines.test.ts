@@ -24,7 +24,7 @@ const machine = (id: string, state = "running"): CloudMachine => ({
   id,
   version: 1,
   state,
-  size: "standard",
+  size: { name: "standard", cpus: 4, memoryGb: 8, diskGb: null },
   repository: "github.com/example/app",
   createdAt: `2026-12-26T00:00:0${id}.000Z`,
   updatedAt: "2026-12-26T00:00:00.000Z",

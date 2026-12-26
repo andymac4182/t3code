@@ -2,6 +2,8 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   cloudMachineRepositories,
   cloudMachineSizeText,
+  cloudMachineSizeValues,
+  cloudMachineTooDear,
   parseCloudMachineRepository,
 } from "@t3tools/client-runtime/relay";
 import {
@@ -29,7 +31,11 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
+import { CloudMachineSizeFields, useCloudMachineSizeForm } from "./CloudMachineSizeFields";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+
+/** No name that an admin gives a size can be this. */
+const OWN_SIZE = "";
 
 interface NewCloudMachineProps {
   readonly accountId: string;
@@ -52,15 +58,27 @@ function NewCloudMachineForm({
   const choices = cloudMachineRepositories(options);
   const [repository, setRepository] = useState(choices?.[0] ?? "");
   const [branch, setBranch] = useState("");
-  const [size, setSize] = useState(options.sizes[0]?.name ?? "");
+  const [size, setSize] = useState(options.sizes[0]?.name ?? OWN_SIZE);
+  const isOwnSize = size === OWN_SIZE;
+  const sizeForm = useCloudMachineSizeForm(accountId, isOwnSize);
+  const { sizing, asking, error: sizeError } = sizeForm.state;
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const parsed = parseCloudMachineRepository(repository);
 
-  const sizes = options.sizes.map((it) => ({
-    value: it.name,
-    label: `${it.name}: ${cloudMachineSizeText(it, locale, m)}`,
-  }));
+  const sizes = [
+    ...options.sizes.map((it) => ({
+      value: it.name,
+      label: `${it.name}: ${cloudMachineSizeText(it, locale, m)}`,
+    })),
+    ...(options.ownSizes ? [{ value: OWN_SIZE, label: gt`Choose your own size` }] : []),
+  ];
+  const hasSize =
+    !isOwnSize ||
+    (sizing !== null &&
+      !asking &&
+      sizeError === null &&
+      cloudMachineTooDear(sizing, locale, m) === null);
   const repositories = choices?.map((value) => ({ value, label: value }));
 
   const change = (set: (value: string) => void) => (value: string) => {
@@ -70,14 +88,14 @@ function NewCloudMachineForm({
   };
 
   const submit = async () => {
-    if (parsed === null || starting) return;
+    if (parsed === null || starting || !hasSize) return;
     setStarting(true);
     setError(null);
     const trimmed = branch.trim();
     const result = await start({
       accountId,
       requestId,
-      size,
+      size: isOwnSize ? cloudMachineSizeValues(sizing?.inputs ?? []) : size,
       repository: parsed,
       ...(trimmed === "" ? {} : { branch: trimmed }),
     });
@@ -162,30 +180,45 @@ function NewCloudMachineForm({
               disabled={starting}
             />
           </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor={`${id}-size`}>
-              <T context="how large a machine is">Size</T>
-            </Label>
-            <Select
-              items={sizes}
-              value={size}
-              disabled={starting}
-              onValueChange={(value) => {
-                if (value !== null) change(setSize)(value);
+          {options.sizes.length === 0 ? null : (
+            <div className="grid gap-1.5">
+              <Label htmlFor={`${id}-size`}>
+                <T context="how large a machine is">Size</T>
+              </Label>
+              <Select
+                items={sizes}
+                value={size}
+                disabled={starting}
+                onValueChange={(value) => {
+                  if (value !== null) change(setSize)(value);
+                }}
+              >
+                <SelectTrigger id={`${id}-size`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectPopup>
+                  {sizes.map(({ value, label }) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+          )}
+          {isOwnSize ? (
+            <CloudMachineSizeFields
+              form={{
+                ...sizeForm,
+                set: (input, value) => {
+                  setRequestId(randomUUID());
+                  setError(null);
+                  sizeForm.set(input, value);
+                },
               }}
-            >
-              <SelectTrigger id={`${id}-size`}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectPopup>
-                {sizes.map(({ value, label }) => (
-                  <SelectItem key={value} value={value}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
-          </div>
+              disabled={starting}
+            />
+          ) : null}
           {error === null ? null : (
             <p role="alert" className="text-sm text-destructive">
               {error}
@@ -197,7 +230,7 @@ function NewCloudMachineForm({
         <DialogClose render={<Button type="button" variant="outline" />}>
           <T>Cancel</T>
         </DialogClose>
-        <Button type="submit" disabled={starting || parsed === null || size === ""}>
+        <Button type="submit" disabled={starting || parsed === null || !hasSize}>
           {starting ? gt`Starting…` : gt`Start machine`}
         </Button>
       </DialogFooter>

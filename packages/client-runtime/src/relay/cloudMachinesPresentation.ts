@@ -1,7 +1,10 @@
 import type {
   AvailableCloudMachineOptions,
   CloudMachine,
+  CloudMachineSetup,
   CloudMachineSize,
+  CloudMachineSizeInput,
+  CloudMachineSizing,
 } from "@t3tools/contracts/cloudMachines";
 import { formatUsd } from "@t3tools/shared/usageFormat";
 import { type M, msg } from "gt-i18n";
@@ -52,7 +55,7 @@ const FAILED_BECAUSE: Readonly<Record<string, string>> = {
 };
 
 export function cloudMachineStatusText(
-  machine: Pick<CloudMachine, "state" | "reason" | "busy" | "environmentId" | "checkout">,
+  machine: Pick<CloudMachine, "state" | "reason" | "busy" | "environmentId" | "checkout" | "setup">,
   m: M,
 ): string {
   const reason = machine.reason ?? "";
@@ -60,7 +63,11 @@ export function cloudMachineStatusText(
     case "creating":
       return m(WAITS_BECAUSE[reason] ?? msg("Starting…"));
     case "running":
+      if (machine.setup?.state === "asks") return m(msg("Waiting for your answer"));
       if (machine.environmentId === undefined) return m(msg("T3 Code is starting on it…"));
+      if (machine.setup?.state === "approved" || machine.setup?.state === "running") {
+        return m(msg("Running the repository's setup…"));
+      }
       if (machine.busy) return m(msg("An agent is working"));
       return m(
         WITHOUT_ITS_REPOSITORY[machine.checkout ?? ""] ??
@@ -81,6 +88,27 @@ export function cloudMachineStatusText(
   }
 }
 
+/** What became of the repository's setup, when a person may want to do something about it. */
+export function cloudMachineSetupProblem(
+  setup: CloudMachineSetup | undefined,
+  m: M,
+): string | null {
+  switch (setup?.state) {
+    case "failed": {
+      const { exitCode } = setup;
+      return m(
+        exitCode === undefined || exitCode === null
+          ? msg("The repository's setup was cut off")
+          : msg`The repository's setup ended with code ${{ code: exitCode }}`,
+      );
+    }
+    case "unsupported":
+      return m(msg("The repository's setup cannot run on this machine"));
+    default:
+      return null;
+  }
+}
+
 /** Branch, size and cost so far, apart from the status. A machine that costs nothing says nothing. */
 export function cloudMachineDetailText(
   machine: Pick<CloudMachine, "branch" | "size" | "estimatedCostUsd">,
@@ -90,23 +118,72 @@ export function cloudMachineDetailText(
   const cost = formatUsd(machine.estimatedCostUsd, locale);
   return [
     ...(machine.branch === undefined ? [] : [machine.branch]),
-    machine.size,
+    machine.size.name ?? cloudMachineHardwareText(machine.size, m),
     ...(machine.estimatedCostUsd === 0 ? [] : [m(msg`about ${{ cost }} so far`)]),
   ].join(" · ");
 }
 
-/** What a size has, and what it costs when it costs something. */
+type Hardware = CloudMachineSizing["size"];
+
+/** What a size has. A disk that is as large as the provider makes it says nothing. */
+export function cloudMachineHardwareText({ cpus, memoryGb, diskGb }: Hardware, m: M): string {
+  return m(
+    diskGb === null
+      ? msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory`
+      : msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory, ${{ disk: diskGb }} GB disk`,
+  );
+}
+
+/** The same, and what it costs when it costs something. */
 export function cloudMachineSizeText(
-  { cpus, memoryGb, diskGb, estimatedUsdPerHour }: Omit<CloudMachineSize, "name">,
+  { estimatedUsdPerHour, ...hardware }: Omit<CloudMachineSize, "name">,
   locale: string | undefined,
   m: M,
 ): string {
+  const size = cloudMachineHardwareText(hardware, m);
   const price = formatUsd(estimatedUsdPerHour, locale);
-  return m(
-    estimatedUsdPerHour === 0
-      ? msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory, ${{ disk: diskGb }} GB disk`
-      : msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory, ${{ disk: diskGb }} GB disk, about ${{ price }} an hour`,
-  );
+  return estimatedUsdPerHour === 0 ? size : m(msg`${{ size }}, about ${{ price }} an hour`);
+}
+
+const SIZE_INPUTS = {
+  size: msg({ context: "how large a machine is" })`Size`,
+  cpus: msg({ context: "how many processors a machine has" })`CPU`,
+  memoryGb: msg({ context: "of a computer" })`Memory`,
+  diskGb: msg({ context: "of a computer" })`Disk`,
+  arch: msg({ context: "the kind of processor of a computer" })`Processor`,
+};
+
+const isKnownInput = (id: string): id is keyof typeof SIZE_INPUTS => Object.hasOwn(SIZE_INPUTS, id);
+
+/** The provider's word for an input that the apps have none for. */
+export function cloudMachineSizeInputLabel(input: CloudMachineSizeInput, m: M): string {
+  const text = isKnownInput(input.id) ? m(SIZE_INPUTS[input.id]) : input.label;
+  return input.kind === "number" && input.unit !== undefined ? `${text} (${input.unit})` : text;
+}
+
+/** What to say under an input: what happened to it, or what it takes. */
+export function cloudMachineSizeInputHint(
+  input: CloudMachineSizeInput,
+  changed: ReadonlyArray<string>,
+  m: M,
+): string | null {
+  if (changed.includes(input.id)) return m(msg("Changed to the nearest that fits"));
+  if (input.kind === "choice") return null;
+  const { min, max } = input;
+  return input.optional
+    ? m(msg`${{ min }} to ${{ max }}, or empty for the provider's usual`)
+    : m(msg`${{ min }} to ${{ max }}`);
+}
+
+/** Why an admin's limit stops a machine of this size, or null. */
+export function cloudMachineTooDear(
+  { estimatedUsdPerHour, limitUsdPerHour }: CloudMachineSizing,
+  locale: string | undefined,
+  m: M,
+): string | null {
+  if (limitUsdPerHour === null || estimatedUsdPerHour <= limitUsdPerHour) return null;
+  const limit = formatUsd(limitUsdPerHour, locale);
+  return m(msg`An admin allows up to ${{ limit }} an hour for one machine.`);
 }
 
 /** Whether a pattern of the admin's list stands for more than one repository. */

@@ -4,6 +4,8 @@ import {
   CloudMachineChanges,
   CloudMachineList,
   CloudMachineOptions,
+  CloudMachineSizing,
+  type CloudMachineSizeValues,
   type CloudMachineStartRequest,
 } from "@t3tools/contracts/cloudMachines";
 import * as Duration from "effect/Duration";
@@ -138,6 +140,14 @@ export interface CloudMachineChange extends CloudMachineTarget {
   readonly version?: number;
 }
 
+export interface CloudMachineSetupAnswer extends CloudMachineTarget {
+  /** As it was shown. Another one is refused with `changed`. */
+  readonly command: string;
+  readonly run: boolean;
+  /** Also for this person's next machines with this repository and command. */
+  readonly remember?: boolean;
+}
+
 type CloudMachineAction = "pause" | "resume" | "extend" | "delete";
 
 const change =
@@ -193,6 +203,40 @@ export function createCloudMachinesManager<R, E>(
         call(registry, accountId, {
           method: "POST",
           path: "/v1/machines",
+          payload,
+          schema: CloudMachineSchema,
+        }),
+    }),
+    /** The provider's inputs for a size, as they are after these values. */
+    size: createRuntimeCommand(runtime, {
+      label: "cloud-machines:size",
+      ...(scheduler === undefined ? {} : { scheduler }),
+      execute: (
+        {
+          accountId,
+          values,
+        }: {
+          readonly accountId: string;
+          readonly values: CloudMachineSizeValues;
+        },
+        registry,
+      ) =>
+        call(registry, accountId, {
+          method: "POST",
+          path: "/v1/machine-size",
+          payload: { values },
+          schema: CloudMachineSizing,
+        }),
+    }),
+    /** The person's answer to what a repository wants to run, for the command that they saw. */
+    answerSetup: createRuntimeCommand(runtime, {
+      label: "cloud-machines:setup",
+      ...(scheduler === undefined ? {} : { scheduler }),
+      concurrency: { mode: "serial", key: (input: CloudMachineSetupAnswer) => input.machineId },
+      execute: ({ accountId, machineId, ...payload }: CloudMachineSetupAnswer, registry) =>
+        call(registry, accountId, {
+          method: "POST",
+          path: `/v1/machines/${encodeURIComponent(machineId)}/setup`,
           payload,
           schema: CloudMachineSchema,
         }),

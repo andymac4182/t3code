@@ -13,6 +13,7 @@ import {
   cloudMachineTone,
   type CloudMachineQuestion,
   cloudMachineQuestionText,
+  cloudMachineSetupProblem,
   deleteCloudMachine,
   pauseCloudMachine,
 } from "@t3tools/client-runtime/relay";
@@ -25,7 +26,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { CloudIcon, EllipsisIcon, PlusIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { environmentCatalog } from "~/connection/catalog";
@@ -36,6 +37,8 @@ import { relayEnvironmentDiscovery } from "~/state/relay";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { ConnectionStatusDot, connectionPhaseDotClassName } from "../ConnectionStatusDot";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import { Label } from "../ui/label";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -243,6 +246,7 @@ function CloudMachineRow({
   const connection = isRunning ? (environment?.connection ?? null) : null;
   const connectionError = connection === null ? null : connectionErrorText(connection, m);
   const status = cloudMachineStatusText(machine, m);
+  const setupProblem = isRunning ? cloudMachineSetupProblem(machine.setup, m) : null;
   return (
     <div className={ITEM_ROW_CLASSNAME}>
       <div className={ITEM_ROW_INNER_CLASSNAME}>
@@ -265,6 +269,9 @@ function CloudMachineRow({
           </p>
           {connectionError ? (
             <p className="mt-1 text-xs text-destructive">{connectionError}</p>
+          ) : null}
+          {setupProblem ? (
+            <p className="mt-1 text-xs text-muted-foreground">{setupProblem}</p>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -318,6 +325,83 @@ function CloudMachineRow({
             </MenuPopup>
           </Menu>
         </div>
+      </div>
+      {isRunning && machine.setup?.state === "asks" ? (
+        <SetupQuestion
+          key={machine.setup.command}
+          target={target}
+          command={machine.setup.command}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** Nothing of a repository runs on a new machine before its person has read it. */
+function SetupQuestion({
+  target,
+  command,
+}: {
+  readonly target: { readonly accountId: string; readonly machineId: string };
+  readonly command: string;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const id = useId();
+  const answer = useAtomCommand(cloudMachines.answerSetup, { reportFailure: false });
+  const [remember, setRemember] = useState(false);
+  const [answering, setAnswering] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const say = async (run: boolean) => {
+    setAnswering(true);
+    setError(null);
+    const result = await answer({ ...target, command, run, remember: run && remember });
+    setAnswering(false);
+    if (result._tag === "Success") return;
+    setError(thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt`An error occurred.`);
+  };
+
+  return (
+    <div className="mt-3 grid gap-3 rounded-lg border border-border p-3">
+      <p className="text-sm">
+        <T>This repository wants to run a command on the new machine first:</T>
+      </p>
+      <pre
+        dir="ltr"
+        className="max-h-40 overflow-auto rounded-md bg-muted px-3 py-2 text-xs whitespace-pre-wrap break-all"
+      >
+        {command}
+      </pre>
+      <p className="text-xs text-muted-foreground">
+        <T>
+          It has the internet and a copy of the repository, but not your sign-ins. Run it only if
+          you trust the repository.
+        </T>
+      </p>
+      <div className="flex items-center gap-2">
+        <Checkbox
+          id={id}
+          checked={remember}
+          disabled={answering}
+          onCheckedChange={(checked) => setRemember(checked === true)}
+        />
+        <Label htmlFor={id}>
+          <T>Run the same command without asking on my next machines</T>
+        </Label>
+      </div>
+      {error === null ? null : (
+        <p role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-2">
+        <Button size="sm" variant="outline" disabled={answering} onClick={() => void say(false)}>
+          <T context="verb, does not run a command">Skip</T>
+        </Button>
+        <Button size="sm" disabled={answering} onClick={() => void say(true)}>
+          <T context="verb, runs a command">Run it</T>
+        </Button>
       </div>
     </div>
   );
