@@ -7,6 +7,7 @@ import * as NodeHttp2 from "node:http2";
 import type * as NodeNet from "node:net";
 import type * as NodeStream from "node:stream";
 
+import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import {
   openSealedConnection,
   type SealedConnection,
@@ -37,7 +38,7 @@ type Lane = "sockets" | "requests";
 export interface SealedGateway {
   readonly port: number;
   /** Resolves when the machine lets this app in, and says why when it does not. */
-  readonly open: () => Promise<void>;
+  readonly open: () => Promise<unknown>;
   readonly close: () => void;
 }
 
@@ -67,6 +68,8 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
   const lanes = new Map<Lane, Promise<SealedConnection>>();
+  /** Connections whose machine said that it unpacks bodies. */
+  const unpacking = new WeakSet<NodeHttp2.ClientHttp2Session>();
   let closed = false;
 
   const open = (lane: Lane): Promise<SealedConnection> => {
@@ -75,12 +78,18 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
     const { invite: _spent, ...known } = options;
     const opening = openSealedConnection(invite === undefined ? known : { ...known, invite });
     lanes.set(lane, opening);
+    // A window that comes back wants both, and two at once cost no more time than one.
+    if (invite === undefined)
+      void open(lane === "sockets" ? "requests" : "sockets").catch(() => {});
     const forget = () => {
       if (lanes.get(lane) === opening) lanes.delete(lane);
     };
     opening.then(({ http, welcomed }) => {
       welcomed.then(
-        () => (invite = undefined),
+        ({ unpacks }) => {
+          invite = undefined;
+          if (unpacks) unpacking.add(http);
+        },
         () => undefined,
       );
       http.once("close", forget);
@@ -109,9 +118,12 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
       const hasBody =
         request.headers["content-length"] !== undefined ||
         request.headers["transfer-encoding"] !== undefined;
+      const headers = requestHeaders(request.headers);
+      const packs =
+        hasBody && unpacking.has(session) && packsRequest(request.url ?? "/", request.headers);
       const stream = session.request(
         {
-          ...requestHeaders(request.headers),
+          ...(packs ? withPackedBody(headers) : headers),
           ":method": request.method,
           ":scheme": "http",
           ":authority": address(),
@@ -119,19 +131,41 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
         },
         { endStream: !hasBody },
       );
-      stream.once("response", (headers) => {
-        response.writeHead(headers[":status"] ?? 502, responseHeaders(headers));
+      let whole = false;
+      stream.once("end", () => (whole = true));
+      stream.once("response", (answered) => {
+        let answer;
+        try {
+          answer = unpackedAnswer(responseHeaders(answered));
+        } catch {
+          stream.close(NodeHttp2.constants.NGHTTP2_CANCEL);
+          return failed();
+        }
+        response.writeHead(answered[":status"] ?? 502, answer.headers);
         // The windows wait for the head of an event stream before its first event.
         response.flushHeaders();
-        stream.pipe(response);
+        if (!answer.packed) {
+          stream.pipe(response);
+          return;
+        }
+        const unpacked = unpacker();
+        unpacked.once("error", failed);
+        unpacked.pipe(response);
+        stream.pipe(unpacked);
       });
       stream.once("error", failed);
       stream.once("aborted", failed);
       stream.once("close", () => {
-        if (!response.writableEnded) failed();
+        // What came whole may still be on its way out.
+        if (!whole && !response.writableEnded) failed();
       });
       response.once("close", () => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
-      if (hasBody) request.pipe(stream);
+      if (packs) {
+        const packed = packer();
+        packed.once("error", () => stream.destroy());
+        packed.pipe(stream);
+        request.pipe(packed);
+      } else if (hasBody) request.pipe(stream);
     }, failed);
   });
 
@@ -157,8 +191,6 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
   return {
     port: (server.address() as NodeNet.AddressInfo).port,
     open: async () => {
-      // The windows want both next, and two at once cost no more time than one.
-      if (invite === undefined) void open("sockets").catch(() => undefined);
       await (
         await open("requests")
       ).welcomed;

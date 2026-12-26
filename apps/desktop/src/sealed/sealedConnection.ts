@@ -12,6 +12,8 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
 const PATH = "/agentuplink/sealed/0";
+/** How TLS begins, sent along with the request for the WebSocket. */
+const FIRST_MESSAGE_HEADER = "x-sealed-hello";
 const ALPN = "agentuplink-sealed/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
 const OPEN_TIMEOUT_MS = 15_000;
@@ -81,6 +83,7 @@ function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
     JSON.stringify({
       key: point.toString("base64url"),
       signature: signature.toString("base64url"),
+      zstd: true,
       ...(options.invite === undefined
         ? {}
         : { invite: options.invite.secret, name: options.invite.name }),
@@ -91,8 +94,8 @@ function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
   return Buffer.concat([length, body]);
 }
 
-/** `null` when the machine lets the app in. */
-function refusal(answer: Buffer): SealedFailure | null {
+/** What the machine says to the app: that it lets it in and what it can do, or why it does not. */
+function readAnswer(answer: Buffer): MachineAbilities | SealedFailure {
   let said: unknown;
   try {
     said = JSON.parse(answer.toString());
@@ -100,7 +103,9 @@ function refusal(answer: Buffer): SealedFailure | null {
     return "unreachable";
   }
   if (typeof said !== "object" || said === null) return "unreachable";
-  if ("answer" in said && said.answer === "welcome") return null;
+  if ("answer" in said && said.answer === "welcome") {
+    return { unpacks: "zstd" in said && said.zstd === true };
+  }
   const why = "why" in said ? said.why : undefined;
   if (why === "not_approved") return "not-approved";
   if (why === "invite_invalid") return "link-invalid";
@@ -114,10 +119,13 @@ function refusal(answer: Buffer): SealedFailure | null {
  */
 class AfterWelcome extends NodeStream.Duplex {
   readonly #socket: NodeTls.TLSSocket;
-  readonly #welcomed: (error?: SealedConnectionError) => void;
+  readonly #welcomed: (said: MachineAbilities | SealedConnectionError) => void;
   #answer: Buffer | null = Buffer.alloc(0);
 
-  constructor(socket: NodeTls.TLSSocket, welcomed: (error?: SealedConnectionError) => void) {
+  constructor(
+    socket: NodeTls.TLSSocket,
+    welcomed: (said: MachineAbilities | SealedConnectionError) => void,
+  ) {
     super();
     this.#socket = socket;
     this.#welcomed = welcomed;
@@ -140,9 +148,9 @@ class AfterWelcome extends NodeStream.Duplex {
         return;
       }
       this.#answer = null;
-      const failure = refusal(read.subarray(2, end));
-      if (failure !== null) return this.#refuse(failure);
-      this.#welcomed();
+      const said = readAnswer(read.subarray(2, end));
+      if (typeof said === "string") return this.#refuse(said);
+      this.#welcomed(said);
       rest = read.subarray(end);
       if (rest.length === 0) return;
     }
@@ -216,17 +224,76 @@ export function openTls(
   });
 }
 
+/** What a machine says it can do, once it lets the app in. One from before says nothing. */
+export interface MachineAbilities {
+  /** It takes bodies that are packed with zstd. */
+  readonly unpacks: boolean;
+}
+
 export interface SealedConnection {
   readonly http: NodeHttp2.ClientHttp2Session;
   /** Settles with the machine's answer. Requests may be sent before. */
-  readonly welcomed: Promise<void>;
+  readonly welcomed: Promise<MachineAbilities>;
 }
 
-/** Resolves once the far end has proved that it holds the machine's key. */
-export async function openSealedConnection(
-  options: SealedConnectionOptions,
-): Promise<SealedConnection> {
-  const webSocket = new NodeWS.WebSocket(`wss://${options.machine.hostname}${PATH}`, {
+/**
+ * Carries TLS over a WebSocket that opens only once TLS has something to say, because that then
+ * goes along with the request and saves a round trip. A machine that did not read it there gets it
+ * as its first message.
+ */
+class Carrier extends NodeStream.Duplex {
+  readonly #open: (first: Buffer) => NodeWS.WebSocket;
+  #webSocket: NodeWS.WebSocket | undefined;
+  #messages: NodeStream.Duplex | undefined;
+
+  constructor(open: (first: Buffer) => NodeWS.WebSocket) {
+    super();
+    this.#open = open;
+  }
+
+  override _write(chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
+    if (this.#messages !== undefined) {
+      this.#messages.write(chunk, done);
+      return;
+    }
+    const webSocket = this.#open(chunk);
+    const messages = NodeWS.createWebSocketStream(webSocket);
+    this.#webSocket = webSocket;
+    this.#messages = messages;
+    let read = false;
+    webSocket.once("upgrade", (answer) => {
+      read = answer.headers[FIRST_MESSAGE_HEADER] === "read";
+    });
+    webSocket.once("open", () => {
+      if (!read) messages.write(chunk);
+      done();
+    });
+    messages.on("data", (data: Buffer) => {
+      if (!this.push(data)) messages.pause();
+    });
+    messages.on("end", () => this.push(null));
+    messages.on("error", (error) => this.destroy(error));
+    messages.on("close", () => this.destroy());
+  }
+
+  override _read() {
+    this.#messages?.resume();
+  }
+
+  override _final(done: () => void) {
+    if (this.#messages === undefined) done();
+    else this.#messages.end(done);
+  }
+
+  override _destroy(error: Error | null, done: (error: Error | null) => void) {
+    this.#webSocket?.terminate();
+    done(error);
+  }
+}
+
+function openWebSocket(machine: SealedMachine, first: Buffer): NodeWS.WebSocket {
+  const webSocket = new NodeWS.WebSocket(`wss://${machine.hostname}${PATH}`, {
+    headers: { [FIRST_MESSAGE_HEADER]: first.toString("base64url") },
     perMessageDeflate: false,
     handshakeTimeout: OPEN_TIMEOUT_MS,
     followRedirects: false,
@@ -237,33 +304,37 @@ export async function openSealedConnection(
   webSocket.on("ping", (data) => {
     if (webSocket.bufferedAmount < MAX_WAITING_FOR_PONG_BYTES) webSocket.pong(data);
   });
-  const carrier = NodeWS.createWebSocketStream(webSocket);
+  return webSocket;
+}
+
+/** Resolves once the far end has proved that it holds the machine's key. */
+export async function openSealedConnection(
+  options: SealedConnectionOptions,
+): Promise<SealedConnection> {
+  const carrier = new Carrier((first) => openWebSocket(options.machine, first));
   // Whoever reads the stream hears of an error too; without a listener here one would end the app.
   carrier.on("error", () => undefined);
-  const timer = setTimeout(() => webSocket.terminate(), OPEN_TIMEOUT_MS);
+  const timer = setTimeout(() => carrier.destroy(), OPEN_TIMEOUT_MS);
   try {
     const socket = await openTls(carrier, options.machine);
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));
-    let settle!: (error?: SealedConnectionError) => void;
-    const welcomed = new Promise<void>((resolve, reject) => {
-      settle = (error) => (error === undefined ? resolve() : reject(error));
+    let settle!: (said: MachineAbilities | SealedConnectionError) => void;
+    const welcomed = new Promise<MachineAbilities>((resolve, reject) => {
+      settle = (said) => (said instanceof SealedConnectionError ? reject(said) : resolve(said));
     }).finally(() => clearTimeout(timer));
     welcomed.catch(() => undefined);
     socket.write(hello(options, exported));
-    return { http: openHttp(new AfterWelcome(socket, settle), webSocket), welcomed };
+    return { http: openHttp(new AfterWelcome(socket, settle), carrier), welcomed };
   } catch (error) {
     clearTimeout(timer);
-    webSocket.terminate();
+    carrier.destroy();
     throw error instanceof SealedConnectionError
       ? error
       : new SealedConnectionError("unreachable", error);
   }
 }
 
-function openHttp(
-  stream: NodeStream.Duplex,
-  webSocket: NodeWS.WebSocket,
-): NodeHttp2.ClientHttp2Session {
+function openHttp(stream: NodeStream.Duplex, carrier: Carrier): NodeHttp2.ClientHttp2Session {
   const session = NodeHttp2.connect("https://machine.invalid", {
     createConnection: () => stream,
     settings: { enablePush: false, initialWindowSize: STREAM_WINDOW },
@@ -277,7 +348,7 @@ function openHttp(
   }, PING_INTERVAL_MS);
   session.once("close", () => {
     clearInterval(pings);
-    webSocket.terminate();
+    carrier.destroy();
   });
   return session;
 }
