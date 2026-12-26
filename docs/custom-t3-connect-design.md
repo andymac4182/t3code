@@ -32,7 +32,7 @@ I found no answer from T3 in any of these when I read them on 26 December.
 | Alerts from a server T3 doesn’t run   | Not there                                                                                                                                     | Part 2           |
 | A tunnel other than cloudflared       | The relay contract lists a `t3_relay` kind, but nothing on main accepts it. T3 closed its own replacement for cloudflared, 32945, in November | Part 3, optional |
 
-Pull request 34302, opened by TuroYT in November, built a server picker in all three apps first, along with its own relay. A bot closed it on 11 December because of merge conflicts. T3’s 65698 follows its discovery format and accounts. My work covers only the app and machine side, plus alerts through T3’s relay, and doesn’t bring another relay into T3’s repo. 34302’s relay turns alerts off by default, because pushing to an app needs the credentials of whoever signs that app.
+Pull request 34302, opened by TuroYT in November, built a server picker in all three apps first, and made T3’s relay run on an ordinary server. A bot closed it on 11 December because of merge conflicts. T3’s 65698 follows its discovery format and accounts. My work covers only the app and machine side, plus alerts through T3’s relay, and doesn’t bring another relay into T3’s repo. 34302’s relay turns alerts off by default, because pushing to an app needs the credentials of whoever signs that app.
 
 Pull request 62807, a draft from T3, lets machines join an account without a tunnel. It changes the same contract and files, so this would have to fit around it.
 
@@ -147,7 +147,9 @@ T3 could start with alerts that carry no details at all, only “An agent needs 
 
 **Why it’s optional.** T3 has already said no to something close to this. Pull request 32945 replaced cloudflared with a gateway that T3 ran, to cut the cost of tunnels. T3 closed it on 28 November as not something the project wants to take on. With this part, T3 runs nothing and pays for nothing.
 
-It helps on networks that block cloudflared, as ideas 40823 and 42895 describe. A server that uses Cloudflare tunnels doesn’t need it.
+It helps on managed work machines and networks like those in ideas 40823 and 42895, where cloudflared can’t run or can’t connect. A server that uses Cloudflare tunnels doesn’t need it.
+
+As with T3’s server, each machine gets its own hostname. Without Cloudflare tunnels, whoever runs the server sets up one wildcard DNS record and certificate.
 
 **What changes.** T3 Code accepts a link whose tunnel kind is `t3_relay`. It then starts a connector that is already installed on the machine, instead of cloudflared.
 
@@ -178,14 +180,13 @@ One thing does change for everyone: the T3 Connect sign-in buttons ask which ser
 ## What it doesn’t do
 
 - It uses one server at a time, with no preset or locked server for a company.
-- Each machine needs its own hostname, so the server needs a wildcard name and certificate.
 - A machine that already has its own secure address can’t use it here. It still needs the tunnel.
 - A machine has to be unlinked before it moves to another server.
 - A machine can’t link itself with nobody there, which containers and build machines would need.
 - The connector doesn’t read a machine’s usual proxy setting. It has its own.
 - Alerts come only from machines linked to the account, and don’t work on Android.
 - The newer native mobile app has no sign-in to another server.
-- Traffic isn’t encrypted between the app and the machine, so whoever runs the server can read it.
+- As with T3’s Cloudflare tunnels, encryption is per hop, so whoever runs the server can read the traffic.
 
 ## Security
 
