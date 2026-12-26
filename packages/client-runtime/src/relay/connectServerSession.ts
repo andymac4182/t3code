@@ -71,7 +71,8 @@ export function createConnectServerSession(options: {
   let { server } = options.record;
   let account = options.record.account;
   let replacedServer = options.record.replacedServer ?? false;
-  let signedOutAccount: ConnectServerAccount | null = null;
+  // With its server: a new sign-in may use another provider, which must not get this account's tokens.
+  let signedOut: { server: ConnectServer; account: ConnectServerAccount } | null = null;
   let refreshing: Promise<string | null> | null = null;
   let saves: Promise<void> = Promise.resolve();
   const accountListeners = new Set<Parameters<CloudAccountSource["addListener"]>[0]>();
@@ -106,12 +107,13 @@ export function createConnectServerSession(options: {
   };
 
   const refresh = async (current: ConnectServerAccount): Promise<string | null> => {
+    const from = signedOut?.account === current ? signedOut.server : server;
     try {
       const grant = await options.runPromise(
-        refreshConnectServerGrant({ server, clientId, refreshToken: current.grant.refreshToken }),
+        refreshConnectServerGrant({ server: from, clientId, account: current }),
       );
       const next = { ...current, grant };
-      if (signedOutAccount === current) signedOutAccount = next;
+      if (signedOut?.account === current) signedOut = { server: from, account: next };
       if (account === current) {
         account = next;
         // The old refresh token stops working soon, so the new one is saved before it is relied on.
@@ -120,7 +122,7 @@ export function createConnectServerSession(options: {
       return grant.accessToken;
     } catch (error) {
       if (isConnectServerSessionEndedError(error)) {
-        if (signedOutAccount === current) signedOutAccount = null;
+        if (signedOut?.account === current) signedOut = null;
         if (account === current) await setAccount(null);
         return null;
       }
@@ -130,15 +132,16 @@ export function createConnectServerSession(options: {
   };
 
   const refreshCurrent = (): Promise<string | null> => {
-    const current = account ?? signedOutAccount;
-    if (current === null) return Promise.resolve(null);
-    if (options.exclusively === undefined || current === signedOutAccount) return refresh(current);
+    const current = account ?? signedOut?.account;
+    if (!current) return Promise.resolve(null);
+    if (options.exclusively === undefined || current !== account) return refresh(current);
     return options.exclusively(async (record) => {
       // Another window may have moved to another server, whose tokens must not reach this one.
       const sameServer = record?.server.url === server.url ? record : null;
       const saved = sameServer?.account ?? null;
       if (account !== current) return account?.grant.accessToken ?? null;
-      if (saved?.grant.refreshToken === current.grant.refreshToken) return await refresh(current);
+      // By the token, because a provider need not give a new refresh token with each one.
+      if (saved?.grant.accessToken === current.grant.accessToken) return await refresh(current);
       adopt(sameServer);
       if (saved === null) return null;
       return isFresh(saved) ? saved.grant.accessToken : await refresh(saved);
@@ -167,8 +170,8 @@ export function createConnectServerSession(options: {
     },
     readToken: async () => {
       if (refreshing !== null) return await refreshing;
-      const current = account ?? signedOutAccount;
-      if (current === null) return null;
+      const current = account ?? signedOut?.account;
+      if (!current) return null;
       if (isFresh(current)) return current.grant.accessToken;
       refreshing = refreshCurrent().finally(() => {
         refreshing = null;
@@ -181,16 +184,14 @@ export function createConnectServerSession(options: {
     },
     adopt,
     signOut: async () => {
-      signedOutAccount = account;
+      signedOut = account === null ? null : { server, account };
       await setAccount(null);
     },
     finishSignOut: async () => {
-      const leaving = signedOutAccount;
-      signedOutAccount = null;
+      const leaving = signedOut;
+      signedOut = null;
       if (leaving === null) return;
-      await options.runPromise(
-        revokeConnectServerGrant({ server, clientId, refreshToken: leaving.grant.refreshToken }),
-      );
+      await options.runPromise(revokeConnectServerGrant({ ...leaving, clientId }));
     },
   };
 }

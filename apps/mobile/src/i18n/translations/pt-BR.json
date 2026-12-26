@@ -6007,6 +6007,8 @@
   "fa3c7c5e3847f4d6": ["Seu próprio servidor do ", ["product"]],
   "259dadbb84687b08": ["Para um servidor mantido por você ou pela sua organização. Os computadores dele são acessados por ele e nunca pela ", ["company"], "."],
   "56dc8a48c71278a4": "Você faz login na página deste servidor, no navegador. Este app nunca vê sua senha.",
+  "99bb6fb37c6cb92c": ["Este servidor deixa o login a cargo de ", ["provider"], ". Você entra na página dele no navegador, e ele informa a ", ["host"], " quem você é. Este app nunca vê sua senha."],
+  "a31502362e69f65d": ["Página de login: ", ["provider"]],
   "c200e33881fb6f18": "Este servidor não envia notificações, então este dispositivo só mostra o que os agentes estão fazendo enquanto o app está aberto.",
   "c1815975637a5d53": "Usar outro endereço",
   "62cf69c1ad3d7264": ["Usar o ", ["product"], " da ", ["company"]],

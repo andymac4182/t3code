@@ -2,6 +2,7 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   type ConnectServer,
   connectServerHost,
+  connectServerProviderHost,
   parseConnectServerAddress,
 } from "@t3tools/client-runtime/relay";
 import {
@@ -68,6 +69,8 @@ export function ConnectServerSignIn(props: {
     setServer(await run(() => settleAsyncResult(() => findConnectServer(url))));
   };
 
+  const providerHost = server === null ? null : connectServerProviderHost(server);
+
   const leave = () => {
     if (connectServerSession === null) props.onLeave();
     else void leaveConnectServer();
@@ -125,12 +128,20 @@ export function ConnectServerSignIn(props: {
           <>
             <ListSection
               problem={problem}
-              footer={gt`You sign in on this server's own page in your browser. This app never sees your password.`}
+              footer={
+                providerHost === null
+                  ? gt`You sign in on this server's own page in your browser. This app never sees your password.`
+                  : gt`This server leaves sign-in to ${{ provider: providerHost }}. You sign in on its page in your browser, and it tells ${{ host: connectServerHost(server) }} who you are. This app never sees your password.`
+              }
             >
               <ListRowLayout
                 icon="server.rack"
                 label={connectServerHost(server)}
-                description={server.name}
+                description={
+                  providerHost === null
+                    ? server.name
+                    : gt`Sign-in page: ${{ provider: providerHost }}`
+                }
               />
             </ListSection>
             {server.pushNotifications || canReceiveSealedAlerts(server.sealedPushGateway) ? null : (

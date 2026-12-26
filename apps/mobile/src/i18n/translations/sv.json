@@ -5813,6 +5813,8 @@
   "fa3c7c5e3847f4d6": ["Din egen ", ["product"], "-server"],
   "259dadbb84687b08": ["För en server som du eller din organisation driver. Dess datorer nås via den och aldrig via ", ["company"], "."],
   "56dc8a48c71278a4": "Du loggar in på serverns egen sida i webbläsaren. Appen ser aldrig ditt lösenord.",
+  "99bb6fb37c6cb92c": ["Den här servern överlåter inloggningen till ", ["provider"], ". Du loggar in på dess sida i webbläsaren, och den talar om för ", ["host"], " vem du är. Appen ser aldrig ditt lösenord."],
+  "a31502362e69f65d": ["Inloggningssida: ", ["provider"]],
   "c200e33881fb6f18": "Den här servern skickar inga aviseringar, så enheten visar bara vad agenterna gör medan appen är öppen.",
   "c1815975637a5d53": "Använd en annan adress",
   "62cf69c1ad3d7264": ["Använd ", ["product"], " från ", ["company"], " i stället"],

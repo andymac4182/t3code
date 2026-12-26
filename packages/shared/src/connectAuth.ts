@@ -89,6 +89,9 @@ export function connectDesktopSignInRequest(authorizationUrl: string) {
   };
 }
 
+/** The CLI's port. An identity provider that knows T3 Code has its loopback address registered. */
+export const CONNECT_CLI_LOOPBACK_PORT = 34338;
+
 /** Must match the loopback redirect URI registered on the Clerk CLI OAuth app and the desktop app's. */
 export function connectLoopbackRedirectUri(port: number): string {
   return `http://127.0.0.1:${port}${CONNECT_LOOPBACK_CALLBACK_PATH}`;

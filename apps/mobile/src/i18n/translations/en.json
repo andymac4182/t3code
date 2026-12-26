@@ -5561,6 +5561,8 @@
   "fa3c7c5e3847f4d6": ["Your own ", ["product"], " server"],
   "259dadbb84687b08": ["For a server that you or your organization runs. Its machines are reached through it and never through ", ["company"], "."],
   "56dc8a48c71278a4": "You sign in on this server's own page in your browser. This app never sees your password.",
+  "99bb6fb37c6cb92c": ["This server leaves sign-in to ", ["provider"], ". You sign in on its page in your browser, and it tells ", ["host"], " who you are. This app never sees your password."],
+  "a31502362e69f65d": ["Sign-in page: ", ["provider"]],
   "c200e33881fb6f18": "This server does not send notifications, so this device only shows what agents are doing while the app is open.",
   "c1815975637a5d53": "Use another address",
   "62cf69c1ad3d7264": ["Use ", ["product"], " by ", ["company"], " instead"],

@@ -10,6 +10,7 @@ import {
 } from "@t3tools/client-runtime/relay";
 import { RelayWebClientId } from "@t3tools/contracts/relay";
 import {
+  CONNECT_CLI_LOOPBACK_PORT,
   CONNECT_DESKTOP_SIGN_IN_CLIENT_ID,
   CONNECT_WEB_SIGN_IN_CALLBACK_PATH,
   connectLoopbackRedirectUri,
@@ -117,8 +118,11 @@ const signInOnDesktop = Effect.fn("web.connectServer.signInOnDesktop")(function*
   server: ConnectServer,
   receiveCallback: (authorizationUrl: string) => Promise<string>,
 ) {
-  // The operating system hands out the ports above these itself.
-  const port = yield* Random.nextIntBetween(20_000, 32_000);
+  // A provider may accept only the port it was given. Otherwise any will do: the operating system
+  // hands out the ports above these itself.
+  const port = server.provider
+    ? CONNECT_CLI_LOOPBACK_PORT
+    : yield* Random.nextIntBetween(20_000, 32_000);
   const { request, authorizationUrl } = yield* makeConnectServerSignInRequest({
     server,
     clientId: signInClientId,

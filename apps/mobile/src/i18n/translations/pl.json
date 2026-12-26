@@ -6473,6 +6473,8 @@
   "fa3c7c5e3847f4d6": ["Twój własny serwer ", ["product"]],
   "259dadbb84687b08": ["Dla serwera prowadzonego przez Ciebie lub Twoją organizację. Połączenia z jego komputerami przechodzą przez niego i nigdy przez ", ["company"], "."],
   "56dc8a48c71278a4": "Logujesz się w przeglądarce na stronie tego serwera. Ta aplikacja nigdy nie widzi Twojego hasła.",
+  "99bb6fb37c6cb92c": ["Ten serwer powierza logowanie hostowi ", ["provider"], ". Logujesz się w przeglądarce na jego stronie, a on informuje ", ["host"], ", kim jesteś. Ta aplikacja nigdy nie widzi Twojego hasła."],
+  "a31502362e69f65d": ["Strona logowania: ", ["provider"]],
   "c200e33881fb6f18": "Ten serwer nie wysyła powiadomień, więc to urządzenie pokazuje działania agentów tylko przy otwartej aplikacji.",
   "c1815975637a5d53": "Użyj innego adresu",
   "62cf69c1ad3d7264": ["Użyj zamiast tego ", ["product"], " od ", ["company"]],

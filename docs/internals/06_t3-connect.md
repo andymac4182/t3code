@@ -170,14 +170,24 @@ slots.
 
 ## Servers other than T3's
 
-A client can use a T3 Connect server the user names. That server signs people in itself, over OpenID
-Connect ([`connectServer.ts`](../../packages/client-runtime/src/relay/connectServer.ts)), and Clerk is
-not involved.
+A client can use a T3 Connect server the user names
+([`connectServer.ts`](../../packages/client-runtime/src/relay/connectServer.ts)), and Clerk is not
+involved. The server signs people in itself or leaves that to an OpenID Connect provider.
 
-- **One origin is everything.** The typed address is the relay URL, the OAuth issuer and the token
-  audience. Every endpoint must stay on it and no redirect is followed, so the host the user reads
-  before signing in is the only one that ever sees their tokens. The server's own name is not proof
-  of anything: show it beside the host, never in its place.
+- **With its own sign-in page, one origin is everything.** The server describes it in
+  `/.well-known/openid-configuration`, with a `t3_connect` block. The typed address is the relay URL,
+  the OAuth issuer and the token audience. Every endpoint must stay on it and no redirect is followed,
+  so the host the user reads before signing in is the only one that ever sees their tokens. The
+  server's own name is not proof of anything: show it beside the host, never in its place.
+- **With a provider, the user reads both hosts.** The server names the issuer and one client ID for
+  all apps in `/.well-known/t3-relay`, in the format of
+  [#65698](https://github.com/pingdotgg/t3code/pull/65698) at `3418199dc0e1`. The provider's own
+  discovery document names its endpoints, which may be on other hosts, so when the sign-in page is not
+  on the issuer's host the user reads that one too. The server gets the ID token as the bearer. The
+  provider's access and refresh tokens never go to the server.
+- **With a provider, the sign-in lasts as long as the provider renews the ID token.** A refresh that
+  brings none, or one for another account, ends it. The account is `oidc:<issuer>|<sub>`, the relay's
+  own name for it, because a linked machine reports its owner that way.
 - **The choice is settled at launch.** The relay client, Clerk and push registration all take their
   server when they start, so changing server saves one record and reloads the app. The server and
   its tokens are that one record, which is why a token can never be read for another server.
@@ -194,7 +204,8 @@ not involved.
   window reloads the others.
 - **Each app gets its answer differently.** The phone has its own scheme, the web app a page at
   `/connect/callback` (a T3 Code server answers `/oauth` itself), and the desktop app a loopback
-  listener, because the user's own browser signs in there. Only the desktop app and the phone keep
+  listener, because the user's own browser signs in there. A provider must have these addresses
+  registered ([setup](../operations/02_connect-setup.md#sign-in-provider-for-another-server)). Only the desktop app and the phone keep
   the tokens encrypted; a browser tab has `localStorage`, as with any site.
 
 ## Sealed alerts

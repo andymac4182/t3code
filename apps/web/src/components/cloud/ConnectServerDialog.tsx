@@ -2,6 +2,7 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   type ConnectServer,
   connectServerHost,
+  connectServerProviderHost,
   type ConnectServerSession,
   parseConnectServerAddress,
 } from "@t3tools/client-runtime/relay";
@@ -148,6 +149,7 @@ function SignInView({ onClose }: { readonly onClose: () => void }) {
   };
 
   const host = server === null ? null : connectServerHost(server);
+  const providerHost = server === null ? null : connectServerProviderHost(server);
   return (
     <>
       <DialogHeader>
@@ -159,6 +161,12 @@ function SignInView({ onClose }: { readonly onClose: () => void }) {
             <T>
               For a server that you or your organization runs. Its machines are reached through it
               and never through T3.
+            </T>
+          ) : providerHost !== null ? (
+            <T>
+              This server leaves sign-in to <Var>{providerHost}</Var>. You sign in on its page in
+              your browser, and it tells <Var>{host}</Var> who you are. This app never sees your
+              password.
             </T>
           ) : isElectron ? (
             <T>
@@ -202,9 +210,17 @@ function SignInView({ onClose }: { readonly onClose: () => void }) {
           ) : (
             <div className="rounded-lg border px-3 py-2.5">
               <p className="truncate text-sm font-medium">{host}</p>
-              <p dir="auto" className="truncate text-xs text-muted-foreground">
-                {server.name}
-              </p>
+              {providerHost === null ? (
+                <p dir="auto" className="truncate text-xs text-muted-foreground">
+                  {server.name}
+                </p>
+              ) : (
+                <p className="text-xs break-words text-muted-foreground">
+                  <T>
+                    Sign-in page: <Var>{providerHost}</Var>
+                  </T>
+                </p>
+              )}
             </div>
           )}
         </form>

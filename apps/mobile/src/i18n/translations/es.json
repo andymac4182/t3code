@@ -6043,6 +6043,8 @@
   "fa3c7c5e3847f4d6": ["Tu propio servidor de ", ["product"]],
   "259dadbb84687b08": ["Para un servidor que gestionas tú o tu organización. Se accede a sus equipos a través de él y nunca a través de ", ["company"], "."],
   "56dc8a48c71278a4": "Inicias sesión en la página de este servidor, en el navegador. Esta app nunca ve tu contraseña.",
+  "99bb6fb37c6cb92c": ["Este servidor delega el inicio de sesión en ", ["provider"], ". Inicias sesión en su página en el navegador, y este le dice a ", ["host"], " quién eres. Esta app nunca ve tu contraseña."],
+  "a31502362e69f65d": ["Página de inicio de sesión: ", ["provider"]],
   "c200e33881fb6f18": "Este servidor no envía notificaciones, así que este dispositivo solo muestra lo que hacen los agentes mientras la app está abierta.",
   "c1815975637a5d53": "Usar otra dirección",
   "62cf69c1ad3d7264": ["Usar ", ["product"], " de ", ["company"], " en su lugar"],

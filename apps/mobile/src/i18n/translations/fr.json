@@ -6071,6 +6071,8 @@
   "fa3c7c5e3847f4d6": ["Votre propre serveur ", ["product"]],
   "259dadbb84687b08": ["Pour un serveur que vous ou votre organisation gérez. Ses ordinateurs sont joints par ce serveur et jamais par ", ["company"], "."],
   "56dc8a48c71278a4": "Vous vous connectez sur la page de ce serveur, dans le navigateur. Cette app ne voit jamais votre mot de passe.",
+  "99bb6fb37c6cb92c": ["Ce serveur confie la connexion à ", ["provider"], ". Vous vous connectez sur sa page dans votre navigateur, et il indique à ", ["host"], " qui vous êtes. Cette app ne voit jamais votre mot de passe."],
+  "a31502362e69f65d": ["Page de connexion : ", ["provider"]],
   "c200e33881fb6f18": "Ce serveur n’envoie pas de notifications. Cet appareil n’affiche donc l’activité des agents que lorsque l’app est ouverte.",
   "c1815975637a5d53": "Utiliser une autre adresse",
   "62cf69c1ad3d7264": ["Utiliser plutôt ", ["product"], " de ", ["company"]],

@@ -19,6 +19,18 @@ T3CODE_RELAY_URL=https://relay.example.com
 
 The relay decides which kind of managed tunnel an environment runs. For `cloudflare_tunnel` the server uses cloudflared, which it can download. For `t3_relay` it runs the relay's own connector, which must already be installed on the environment's machine: set `T3CODE_RELAY_CONNECTOR_PATH` to its path in the server's environment, or put `tunnel-exit-node` on the server's `PATH`. `t3 service install` does not copy the variable from your shell, so add it to the service's own environment. The variable also stops linking from asking to download cloudflared; an install found only on `PATH` does not, because linking checks before the relay has answered.
 
+## Sign-in provider for another server
+
+A relay that is not T3's can leave sign-in to an OpenID Connect provider and name it at `/.well-known/t3-relay`. The apps then sign in there with the client ID the relay names. Register these addresses on that public client, next to the CLI's:
+
+| App                                        | Redirect URI                                                                                                       |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| Desktop                                    | `http://127.0.0.1:34338/callback`, the same as the CLI                                                             |
+| Phone                                      | the value of `CONNECT_MOBILE_SIGN_IN_REDIRECT_URI` in [`connectAuth.ts`](../../packages/shared/src/connectAuth.ts) |
+| Web, for each address the app is opened at | `https://<web app>/connect/callback`                                                                               |
+
+The web app reads the provider's discovery document and token endpoint from the page, so the provider must allow its origin (CORS). Allow the scopes `openid profile email offline_access`, and have the provider issue a refresh token and a new ID token on each refresh, or people must sign in again whenever one expires. The apps don't send `prompt=consent`, and some providers leave out the refresh token without it unless a setting says otherwise.
+
 ## Clerk setup
 
 ### CLI OAuth application
