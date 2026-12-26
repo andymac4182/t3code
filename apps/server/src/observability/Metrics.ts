@@ -143,6 +143,15 @@ export const secretRefsConsumedTotal = Metric.counter("t3_secret_refs_consumed_t
   incremental: true,
 });
 
+export const sealedAlertsTotal = Metric.counter("t3_sealed_alerts_total", {
+  description: "Encrypted phone alerts, by how each delivery attempt ended.",
+  incremental: true,
+});
+
+export const sealedAlertDelay = Metric.timer("t3_sealed_alert_delay", {
+  description: "Time from an agent needing a person until T3 Connect took the alert.",
+});
+
 export const metricAttributes = (
   attributes: Readonly<Record<string, unknown>>,
 ): ReadonlyArray<[string, string]> => Object.entries(compactMetricAttributes(attributes));

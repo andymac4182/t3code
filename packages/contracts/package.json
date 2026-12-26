@@ -66,6 +66,7 @@
     "./pullRequestReviewGuide": "./src/pullRequestReviewGuide.ts",
     "./readAloud": "./src/readAloud.ts",
     "./relay": "./src/relay.ts",
+    "./sealedAlerts": "./src/sealedAlerts.ts",
     "./relayClient": "./src/relayClient.ts",
     "./remoteAccess": "./src/remoteAccess.ts",
     "./resourceTelemetry": "./src/resourceTelemetry.ts",

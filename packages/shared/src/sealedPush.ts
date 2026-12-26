@@ -2,14 +2,8 @@
  * Alerts only the phone can read. This is Web Push message encryption (RFC 8291, `aes128gcm`), so
  * everything between the machine and the phone carries bytes it cannot open.
  */
+import type { SealedPushKeys } from "@t3tools/contracts/sealedAlerts";
 import * as Schema from "effect/Schema";
-
-/** A phone's half: an uncompressed P-256 public key and a 16-byte secret, both base64url. */
-export const SealedPushKeys = Schema.Struct({
-  p256dh: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{87}$/)),
-  auth: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{22}$/)),
-});
-export type SealedPushKeys = typeof SealedPushKeys.Type;
 
 // Every alert is padded to one size, so its length says nothing about its text. Encoded, it is
 // 2868 characters, which fits the 4 KB that Apple and Google allow with room for their envelope.

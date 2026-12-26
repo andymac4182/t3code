@@ -327,6 +327,7 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
+import * as SealedAlerts from "./relay/SealedAlerts.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
@@ -1281,6 +1282,7 @@ export const ServerConfigWsRpcGroup = pickServerWsRpcGroup(SERVER_CONFIG_WS_RPC_
 const SERVER_LIFECYCLE_TELEMETRY_WS_RPC_TAGS = [
   WS_METHODS.serverProbe,
   WS_METHODS.serverReportClientActivity,
+  WS_METHODS.serverSetSealedAlerts,
   WS_METHODS.serverReportClientError,
   WS_METHODS.subscribeServerLifecycle,
   WS_METHODS.serverGetResourceTelemetryHistory,
@@ -2906,12 +2908,16 @@ export const layerServerConfigWsRpc = (options: {
     }),
   );
 
-export const layerServerLifecycleAndTelemetryWsRpc = (currentSessionId: AuthSessionId) =>
+export const layerServerLifecycleAndTelemetryWsRpc = (
+  currentSession: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId" | "proofKeyThumbprint">,
+) =>
   ServerLifecycleAndTelemetryWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const analytics = yield* AnalyticsService.AnalyticsService;
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+      const sealedAlerts = yield* SealedAlerts.SealedAlerts;
+      const currentSessionId = currentSession.sessionId;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2928,6 +2934,8 @@ export const layerServerLifecycleAndTelemetryWsRpc = (currentSessionId: AuthSess
       );
       return ServerLifecycleAndTelemetryWsRpcGroup.of({
         [WS_METHODS.serverReportClientError]: (input) => analytics.recordError(input),
+        [WS_METHODS.serverSetSealedAlerts]: (input) =>
+          sealedAlerts.setPhone(currentSession, input.phone),
         [WS_METHODS.serverProbe]: (_input) =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
@@ -3420,7 +3428,7 @@ const layerWsRpc = (
       settingsClient,
       directFileAttachments,
     }),
-    layerServerLifecycleAndTelemetryWsRpc(currentSession.sessionId),
+    layerServerLifecycleAndTelemetryWsRpc(currentSession),
     layerAuthAccessWsRpc(currentSession.sessionId),
     layerOrchestrationReadWsRpc,
     layerOrchestrationDispatchWsRpc({

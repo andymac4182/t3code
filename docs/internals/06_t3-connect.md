@@ -201,7 +201,7 @@ not involved.
 
 Only the holder of an app's Apple and Firebase credentials can push to it, so another T3 Connect
 server cannot alert T3's app by itself. The relay delivers for it without learning what the alert
-says. Only the relay's part exists so far: no machine seals an alert and no phone opens one yet.
+says. The relay and the machine have their parts; no phone opens one yet.
 
 ```text
 machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed --> Apple/Google --> phone
@@ -214,6 +214,16 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
 - **An address stands in for the push token.** The phone gets one from the relay for each server it
   signs in to, and can cancel it. Holding it allows sealed alerts to that phone and nothing else.
   The relay keeps only its hash, with the push token and no account.
+- **The machine decides what is worth an alert.** A phone sends `server.setSealedAlerts` its key,
+  address and choices, and [`SealedAlerts.ts`](../../apps/server/src/relay/SealedAlerts.ts) follows
+  the same thread states that activity publishing does, whether or not that is on. Several alerts due
+  at once go out as one. A failed one is retried for ten minutes, and dropped sooner if the thread
+  moves on.
+- **Removing a device ends its alerts.** The machine checks that a phone is still trusted each time
+  it sends.
+- **Watch `t3_sealed_alerts_total`.** Its `outcome` is `delivered`, `failed` or `rate_limited` (both
+  retried), `address_gone`, `bad_key`, `unsupported` (the T3 Connect server cannot pass alerts on),
+  `link_rejected`, `expired` or `dropped`. `t3_sealed_alert_delay` is how long a delivered one took.
 - **An address is a secret.** It travels in request bodies, never in a URL, where traces would keep it.
 - **`410` is final.** Whoever sent the alert forgets the address. `429` and `500` can be retried.
 - **The relay writes the visible text**, "An agent needs your attention". iOS shows it when the app
