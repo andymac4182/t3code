@@ -132,15 +132,15 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
         },
         { endStream: !hasBody },
       );
-      let whole = false;
-      stream.once("end", () => (whole = true));
-      stream.once("response", (answered) => {
+      const pass = (
+        answered: NodeHttp2.IncomingHttpHeaders & NodeHttp2.IncomingHttpStatusHeader,
+      ) => {
         let answer;
         try {
           answer = unpackedAnswer(responseHeaders(answered));
-        } catch {
-          stream.close(NodeHttp2.constants.NGHTTP2_CANCEL);
-          return failed();
+        } catch (error) {
+          stream.destroy(error as Error);
+          return;
         }
         response.writeHead(answered[":status"] ?? 502, answer.headers);
         // The windows wait for the head of an event stream before its first event.
@@ -153,13 +153,9 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
         unpacked.once("error", failed);
         unpacked.pipe(response);
         stream.pipe(unpacked);
-      });
-      stream.once("error", failed);
-      stream.once("aborted", failed);
-      stream.once("close", () => {
-        // What came whole may still be on its way out.
-        if (!whole && !response.writableEnded) failed();
-      });
+      };
+      // What came whole may still be on its way out.
+      whenAnswered(stream, pass, failed, () => response.writableEnded);
       response.once("close", () => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
       if (packs) {
         const packed = packer();
@@ -208,6 +204,34 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
       }
     },
   };
+}
+
+/**
+ * Tells once that the answer began and once that the stream was lost, and nothing after that: an
+ * answer that comes as its connection ends is told later than the loss.
+ */
+export function whenAnswered(
+  stream: NodeHttp2.ClientHttp2Stream,
+  answered: (headers: NodeHttp2.IncomingHttpHeaders & NodeHttp2.IncomingHttpStatusHeader) => void,
+  lost: () => void,
+  isDone: () => boolean,
+) {
+  let whole = false;
+  let over = false;
+  const end = () => {
+    if (over) return;
+    over = true;
+    lost();
+  };
+  stream.once("end", () => (whole = true));
+  stream.once("response", (headers) => {
+    if (!over) answered(headers);
+  });
+  stream.once("error", end);
+  stream.once("aborted", end);
+  stream.once("close", () => {
+    if (!whole && !isDone()) end();
+  });
 }
 
 /** RFC 6455 from the window, RFC 8441 to the machine, and the same frames between them. */
