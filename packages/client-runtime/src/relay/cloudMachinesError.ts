@@ -16,6 +16,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
   unsupported: msg("This cloud provider cannot do this."),
   forbidden: msg("You are not allowed to do this."),
   not_found: msg("This cloud machine no longer exists."),
+  not_linked_yet: msg("The environment's T3 Connect tunnel is still being set up."),
   invalid: msg("The server did not understand this request. Check what you entered."),
 };
 

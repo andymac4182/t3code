@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type CloudMachine,
   CloudMachine as CloudMachineSchema,
@@ -13,7 +14,7 @@ import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { type AtomCommandScheduler, createRuntimeCommand } from "../state/runtime.ts";
-import type { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
+import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import { type ManagedRelaySessionError, requireSessionClerkToken } from "./managedRelayState.ts";
 
@@ -23,6 +24,8 @@ const CHANGES_TIMEOUT_MS = 40_000;
 const CHANGE_TIMEOUT_MS = 35_000;
 const OPTIONS_STALE_MS = 60_000;
 const LONGEST_RETRY_SECONDS = 30;
+/** A machine names its environment about a second before the environment is linked. */
+const LINK_CHECKS = 20;
 /** Well within the half hour after which an idle machine is paused. */
 const CLOUD_MACHINE_EXTEND_MS = 10 * 60_000;
 
@@ -126,6 +129,23 @@ export const followCloudMachines = (registry: AtomRegistry.AtomRegistry, account
   );
 };
 
+/**
+ * Waits until the environment of a new machine is linked. A connection made before that is
+ * refused as not linked, which is final for any other environment and so is not tried again.
+ */
+export const waitForCloudMachineLink = Effect.fn("clientRuntime.cloudMachines.waitForLink")(
+  function* (registry: AtomRegistry.AtomRegistry, accountId: string, environmentId: EnvironmentId) {
+    const clerkToken = yield* requireSessionClerkToken(registry, accountId, "use-cloud-machines");
+    const relay = yield* ManagedRelay.ManagedRelayClient;
+    for (let check = 0; check < LINK_CHECKS; check++) {
+      if (check > 0) yield* Effect.sleep(Duration.seconds(1));
+      const linked = yield* relay.listEnvironments({ clerkToken });
+      if (linked.some((environment) => environment.environmentId === environmentId)) return;
+    }
+    return yield* new CloudMachinesRefusedError({ code: "not_linked_yet", work: [] });
+  },
+);
+
 export interface CloudMachineTarget {
   readonly accountId: string;
   readonly machineId: string;
@@ -196,6 +216,15 @@ export function createCloudMachinesManager<R, E>(
           payload,
           schema: CloudMachineSchema,
         }),
+    }),
+    /** Before a machine is opened. */
+    waitForLink: createRuntimeCommand(runtime, {
+      label: "cloud-machines:wait-for-link",
+      ...(scheduler === undefined ? {} : { scheduler }),
+      execute: (
+        input: { readonly accountId: string; readonly environmentId: EnvironmentId },
+        registry,
+      ) => waitForCloudMachineLink(registry, input.accountId, input.environmentId),
     }),
     pause: command("pause"),
     resume: command("resume"),
