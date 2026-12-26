@@ -10,7 +10,11 @@ import * as Layer from "effect/Layer";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type M, mSource } from "gt-i18n";
 
-import { followCloudMachines, mergeCloudMachines } from "./cloudMachines.ts";
+import {
+  followCloudMachines,
+  mergeCloudMachines,
+  waitForCloudMachineLink,
+} from "./cloudMachines.ts";
 import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import {
   cloudMachineStatusText,
@@ -117,6 +121,49 @@ describe("cloud machines", () => {
         Stream.runCollect,
       );
       expect(state?.error).toMatchObject({ code: "unsaved_work", work: ["app: 1 file"] });
+    }).pipe(Effect.provide(relay));
+  });
+
+  it.effect("waits for the link of a machine that has only just joined", () => {
+    const environment = {
+      environmentId: "environment-1",
+      label: "Machine",
+      endpoint: {
+        httpBaseUrl: "https://machine.relay.test/",
+        wsBaseUrl: "wss://machine.relay.test/ws",
+        providerKind: "t3_relay",
+      },
+      linkedAt: "2026-12-26T00:00:00.000Z",
+    };
+    const { asked, registry, relay } = serverOf([
+      [200, { environments: [] }],
+      [200, { environments: [] }],
+      [200, { environments: [environment] }],
+    ]);
+    return Effect.gen(function* () {
+      const waiting = yield* waitForCloudMachineLink(
+        registry,
+        "a",
+        EnvironmentId.make("environment-1"),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(waiting);
+      expect(asked).toHaveLength(3);
+    }).pipe(Effect.provide(relay));
+  });
+
+  it.effect("gives up on a machine that is never linked", () => {
+    const { registry, relay } = serverOf(
+      Array.from({ length: 30 }, () => [200, { environments: [] }] as const),
+    );
+    return Effect.gen(function* () {
+      const waiting = yield* waitForCloudMachineLink(
+        registry,
+        "a",
+        EnvironmentId.make("environment-1"),
+      ).pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("20 seconds");
+      expect(yield* Fiber.join(waiting)).toMatchObject({ code: "not_linked_yet" });
     }).pipe(Effect.provide(relay));
   });
 
