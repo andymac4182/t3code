@@ -1,17 +1,14 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   cloudMachineRepositories,
+  cloudMachineSizeText,
   parseCloudMachineRepository,
 } from "@t3tools/client-runtime/relay";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  AvailableCloudMachineOptions,
-  CloudMachineSize,
-} from "@t3tools/contracts/cloudMachines";
-import { formatUsd } from "@t3tools/shared/usageFormat";
+import type { AvailableCloudMachineOptions } from "@t3tools/contracts/cloudMachines";
 import { T, useGT, useMessages } from "gt-react";
 import { useId, useState } from "react";
 
@@ -60,13 +57,10 @@ function NewCloudMachineForm({
   const [error, setError] = useState<string | null>(null);
   const parsed = parseCloudMachineRepository(repository);
 
-  const describe = (it: CloudMachineSize) => {
-    const price = formatUsd(it.estimatedUsdPerHour, locale);
-    return it.estimatedUsdPerHour === 0
-      ? gt`${{ name: it.name }}: ${{ cpus: it.cpus }} CPU, ${{ memory: it.memoryGb }} GB memory, ${{ disk: it.diskGb }} GB disk`
-      : gt`${{ name: it.name }}: ${{ cpus: it.cpus }} CPU, ${{ memory: it.memoryGb }} GB memory, ${{ disk: it.diskGb }} GB disk, about ${{ price }} an hour`;
-  };
-  const sizes = options.sizes.map((it) => ({ value: it.name, label: describe(it) }));
+  const sizes = options.sizes.map((it) => ({
+    value: it.name,
+    label: `${it.name}: ${cloudMachineSizeText(it, locale, m)}`,
+  }));
   const repositories = choices?.map((value) => ({ value, label: value }));
 
   const change = (set: (value: string) => void) => (value: string) => {

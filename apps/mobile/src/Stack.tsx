@@ -86,6 +86,7 @@ import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScree
 import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
 import { WelcomeRouteScreen } from "./features/connection/WelcomeRouteScreen";
 import { WrappedRouteScreen } from "./features/wrapped/WrappedRouteScreen";
+import { SettingsCloudMachineNewRouteScreen } from "./features/settings/SettingsCloudMachineNewRouteScreen";
 import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
 import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
 import {
@@ -223,6 +224,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsThreads: msg("Threads"),
   SettingsAbout: msg("About"),
   SettingsEnvironmentNew: msg("Add Environment"),
+  SettingsCloudMachineNew: msg("New cloud machine"),
   SettingsArchive: msg({ context: "noun, settings page of archived threads" })`Archive`,
   SettingsNavigation: msg("Navigation tabs"),
   SettingsThreadRows: msg("Thread rows"),
@@ -401,6 +403,11 @@ const SETTINGS_SCREENS = {
   SettingsEnvironmentNew: createNativeStackScreen({
     screen: ConnectionsNewRouteScreen,
     linking: "settings/environment-new",
+    options: settingsPage(),
+  }),
+  SettingsCloudMachineNew: createNativeStackScreen({
+    screen: SettingsCloudMachineNewRouteScreen,
+    linking: "settings/cloud-machine-new",
     options: settingsPage(),
   }),
   SettingsArchive: createNativeStackScreen({

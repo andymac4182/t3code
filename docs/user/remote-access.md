@@ -49,7 +49,7 @@ A T3 Connect server that you or your team runs can start machines for you in the
 
 Every device you sign in on shows the same machines. A device connects to one when you select **Open** there, so a long list costs nothing. After that it is an environment like any other. The machine does not have the repository yet: clone it there.
 
-A machine that nobody uses is paused, and **Resume** starts it again with its files. It is not paused while an agent works on it, or while you use a thread on it.
+A machine that nobody uses is paused, and **Resume** starts it again with its files. It is not paused while an agent works on it, or while you use a thread on it in the web or desktop app.
 
 Before a machine is deleted, it is checked for work that is saved nowhere else, and you are told what would be lost. The check covers uncommitted files, unpushed commits and stashes. It does not cover files that git ignores. Conversations on the machine are deleted with it.
 

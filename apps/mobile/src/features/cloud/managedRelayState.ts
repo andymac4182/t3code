@@ -19,7 +19,7 @@ import * as Runtime from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 
-const managedRelayAtomRuntime = Atom.runtime(Runtime.layer);
+export const managedRelayAtomRuntime = Atom.runtime(Runtime.layer);
 
 const managedRelayQueryManager = createManagedRelayQueryManager(managedRelayAtomRuntime, {
   onHostLinked: (registry) =>

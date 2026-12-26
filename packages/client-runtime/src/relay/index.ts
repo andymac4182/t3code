@@ -4,6 +4,7 @@ export * from "./cloudAccountService.ts";
 export * from "./cloudMachines.ts";
 export * from "./cloudMachinesError.ts";
 export * from "./cloudMachinesPresentation.ts";
+export * from "./cloudMachinesQuestions.ts";
 export * from "./connectServer.ts";
 export * from "./connectServerSession.ts";
 export * from "./errorPresentation.ts";
