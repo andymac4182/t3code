@@ -4,8 +4,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { generateAppKey, SealedConnectionError } from "./sealedConnection.ts";
 import { openSealedGateway, type SealedGateway } from "./sealedGateway.ts";
+import { SealedTicketsFile } from "./sealedTickets.ts";
 
 interface OpenMachine {
   readonly appKey: string;
@@ -23,6 +25,10 @@ export class SealedMachines extends Context.Service<
 
 const make = Effect.gen(function* () {
   const deviceName = yield* HostProcess.Hostname;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const tickets = new SealedTicketsFile(
+    environment.path.join(environment.stateDir, "sealed-tickets.json"),
+  );
   const machines = new Map<string, OpenMachine>();
   // A machine may let this app in and the answer get lost. The same link then works again, but
   // only for the same key.
@@ -50,6 +56,7 @@ const make = Effect.gen(function* () {
         gateway: openSealedGateway({
           machine,
           appKey,
+          tickets: tickets.of(id(machine)),
           ...(inviteSecret === undefined
             ? {}
             : { invite: { secret: inviteSecret, name: deviceName } }),
@@ -112,6 +119,7 @@ const make = Effect.gen(function* () {
       Effect.sync(() => {
         void stop(machines.get(id(machine)));
         machines.delete(id(machine));
+        tickets.forget(id(machine));
       }),
     ),
   });

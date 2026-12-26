@@ -86,8 +86,9 @@ export async function openSealedGateway(options: SealedConnectionOptions): Promi
     };
     opening.then(({ http, welcomed }) => {
       welcomed.then(
-        ({ unpacks }) => {
+        ({ unpacks, tickets }) => {
           invite = undefined;
+          options.tickets?.put(tickets);
           if (unpacks) unpacking.add(http);
         },
         () => undefined,

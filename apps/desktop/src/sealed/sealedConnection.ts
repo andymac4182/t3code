@@ -11,10 +11,16 @@ import * as NodeTls from "node:tls";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
+import { readTickets, ticketOfLink, type SealedTickets } from "./sealedTickets.ts";
+
 const PATH = "/agentuplink/sealed/0";
 /** How TLS begins, sent along with the request for the WebSocket. */
 const FIRST_MESSAGE_HEADER = "x-sealed-hello";
 const PASS_HEADER = "x-sealed-pass";
+const TICKET_HEADER = "x-sealed-ticket";
+/** The server between has no place left for this machine. */
+const ERROR_HEADER = "agent-uplink-error";
+const NO_PLACE_LEFT = "busy";
 const PASS_LABEL = "agentuplink-sealed-pass-0\0";
 const ALPN = "agentuplink-sealed/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
@@ -57,6 +63,8 @@ export interface SealedConnectionOptions {
   /** This app's own key at the machine: P-256, PKCS #8 DER as base64url. */
   readonly appKey: string;
   readonly invite?: SealedInvite;
+  /** What earlier connections left for when the server between has no place left. */
+  readonly tickets?: SealedTickets;
 }
 
 export const generateAppKey = (): string =>
@@ -127,7 +135,10 @@ function readAnswer(answer: Buffer): MachineAbilities | SealedFailure {
   }
   if (typeof said !== "object" || said === null) return "unreachable";
   if ("answer" in said && said.answer === "welcome") {
-    return { unpacks: "zstd" in said && said.zstd === true };
+    return {
+      unpacks: "zstd" in said && said.zstd === true,
+      tickets: readTickets("tickets" in said ? said.tickets : undefined),
+    };
   }
   const why = "why" in said ? said.why : undefined;
   if (why === "not_approved") return "not-approved";
@@ -251,6 +262,8 @@ export function openTls(
 export interface MachineAbilities {
   /** It takes bodies that are packed with zstd. */
   readonly unpacks: boolean;
+  /** For the next time that the server between has no place left. */
+  readonly tickets: readonly string[];
 }
 
 export interface SealedConnection {
@@ -268,6 +281,8 @@ class Carrier extends NodeStream.Duplex {
   readonly #open: (first: Buffer) => NodeWS.WebSocket;
   #webSocket: NodeWS.WebSocket | undefined;
   #messages: NodeStream.Duplex | undefined;
+  /** Why no connection came about, if that was all. */
+  noPlaceLeft = false;
 
   constructor(open: (first: Buffer) => NodeWS.WebSocket) {
     super();
@@ -286,6 +301,11 @@ class Carrier extends NodeStream.Duplex {
     let read = false;
     webSocket.once("upgrade", (answer) => {
       read = answer.headers[FIRST_MESSAGE_HEADER] === "read";
+    });
+    webSocket.once("unexpected-response", (request, answer) => {
+      this.noPlaceLeft = answer.headers[ERROR_HEADER] === NO_PLACE_LEFT;
+      request.destroy();
+      this.destroy(new Error(`The server between answered ${answer.statusCode}`));
     });
     webSocket.once("open", () => {
       if (!read) messages.write(chunk);
@@ -314,11 +334,16 @@ class Carrier extends NodeStream.Duplex {
   }
 }
 
-function openWebSocket(options: SealedConnectionOptions, first: Buffer): NodeWS.WebSocket {
+function openWebSocket(
+  options: SealedConnectionOptions,
+  first: Buffer,
+  ticket: string | undefined,
+): NodeWS.WebSocket {
   const webSocket = new NodeWS.WebSocket(`wss://${options.machine.hostname}${PATH}`, {
     headers: {
       [FIRST_MESSAGE_HEADER]: first.toString("base64url"),
       [PASS_HEADER]: passFor(options, first),
+      ...(ticket === undefined ? {} : { [TICKET_HEADER]: ticket }),
     },
     perMessageDeflate: false,
     handshakeTimeout: OPEN_TIMEOUT_MS,
@@ -337,7 +362,29 @@ function openWebSocket(options: SealedConnectionOptions, first: Buffer): NodeWS.
 export async function openSealedConnection(
   options: SealedConnectionOptions,
 ): Promise<SealedConnection> {
-  const carrier = new Carrier((first) => openWebSocket(options, first));
+  try {
+    return await openOnce(options);
+  } catch (error) {
+    if (!(error instanceof NoPlaceLeftError)) throw error;
+    // Only now: it tells the server that some app comes which the machine knows.
+    const ticket =
+      options.invite === undefined ? options.tickets?.take() : ticketOfLink(options.invite.secret);
+    if (ticket === undefined) throw error;
+    return openOnce(options, ticket);
+  }
+}
+
+class NoPlaceLeftError extends SealedConnectionError {
+  constructor(cause: unknown) {
+    super("unreachable", cause);
+  }
+}
+
+async function openOnce(
+  options: SealedConnectionOptions,
+  ticket?: string,
+): Promise<SealedConnection> {
+  const carrier = new Carrier((first) => openWebSocket(options, first, ticket));
   // Whoever reads the stream hears of an error too; without a listener here one would end the app.
   carrier.on("error", () => undefined);
   const timer = setTimeout(() => carrier.destroy(), OPEN_TIMEOUT_MS);
@@ -354,6 +401,7 @@ export async function openSealedConnection(
   } catch (error) {
     clearTimeout(timer);
     carrier.destroy();
+    if (carrier.noPlaceLeft) throw new NoPlaceLeftError(error);
     throw error instanceof SealedConnectionError
       ? error
       : new SealedConnectionError("unreachable", error);
