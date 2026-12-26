@@ -6,7 +6,9 @@ import type { CloudMachineChange } from "./cloudMachines.ts";
 
 /** What a person has to answer before a machine is paused or deleted. */
 export type CloudMachineQuestion =
-  | { readonly kind: "pause-busy" | "delete" | "delete-busy" | "delete-unchecked" }
+  | {
+      readonly kind: "pause-busy" | "delete" | "delete-paused" | "delete-busy" | "delete-unchecked";
+    }
   | { readonly kind: "delete-work"; readonly work: ReadonlyArray<string> };
 
 /** `lost` is for a list under the detail, in the machine's own words. */
@@ -28,6 +30,16 @@ export function cloudMachineQuestionText(
         detail: m(
           msg(
             "Its T3 Code conversations are deleted with it. It is checked for unsaved work first.",
+          ),
+        ),
+        lost: [],
+      };
+    case "delete-paused":
+      return {
+        title: m(msg`Delete ${{ name }}?`),
+        detail: m(
+          msg(
+            "Nothing on it was unsaved when it was paused. If its branch has been deleted from the repository since, this machine has the only copy. Its T3 Code conversations are deleted with it.",
           ),
         ),
         lost: [],
@@ -91,9 +103,11 @@ export async function deleteCloudMachine(
   const aboutWork = (work: ReadonlyArray<string>): CloudMachineQuestion =>
     work.length > 0 ? { kind: "delete-work", work } : { kind: "delete-unchecked" };
 
-  if (machine.state === "paused" && machine.unsaved !== 0) {
+  if (machine.state === "paused") {
     // Nothing can look at it now. What its pause found is the answer, for this version alone.
-    if (!(await ask(aboutWork(machine.work)))) return { outcome: "kept" };
+    const found: CloudMachineQuestion =
+      machine.unsaved === 0 ? { kind: "delete-paused" } : aboutWork(machine.work);
+    if (!(await ask(found))) return { outcome: "kept" };
     return outcomeOf(
       await attempt({ confirmed: ["busy", "unsaved_work"], version: machine.version }),
     );

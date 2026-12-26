@@ -30,6 +30,8 @@ export const CloudMachine = Schema.Struct({
   /** As `github.com/owner/name`. */
   repository: Schema.String,
   branch: Schema.optionalKey(Schema.String),
+  /** `waiting`, `ready`, `no_access` or `failed`: whether the repository is on the machine. */
+  checkout: Schema.optionalKey(Schema.String),
   /** The environment to open. Absent until T3 Code on the machine has joined the account. */
   environmentId: Schema.optionalKey(EnvironmentId),
   createdAt: Schema.String,

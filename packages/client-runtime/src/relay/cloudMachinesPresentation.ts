@@ -30,7 +30,14 @@ const PAUSED_BECAUSE: Readonly<Record<string, string>> = {
   budget_reached: msg("Paused, because the money set aside for this month is used up"),
   longest_run: msg("Paused, because it ran for as long as an admin allows"),
   time_ran_out: msg("Paused by the cloud provider"),
-  unsaved_work: msg("Paused, and kept because it has unsaved work"),
+  start_failed: msg("Paused, because it did not start properly"),
+  unsaved_work: msg("Paused, and it may have unsaved work"),
+  expired: msg("Paused for a long time. Delete it if nobody needs it"),
+};
+const WITHOUT_ITS_REPOSITORY: Readonly<Record<string, string>> = {
+  waiting: msg("Fetching the repository…"),
+  no_access: msg("Running, but it may not read the repository. An admin can allow it"),
+  failed: msg("Running, but the repository could not be fetched. It keeps trying"),
 };
 const WAITS_BECAUSE: Readonly<Record<string, string>> = {
   provider_quota: msg("Waiting for room in the provider's plan"),
@@ -45,7 +52,7 @@ const FAILED_BECAUSE: Readonly<Record<string, string>> = {
 };
 
 export function cloudMachineStatusText(
-  machine: Pick<CloudMachine, "state" | "reason" | "busy" | "environmentId">,
+  machine: Pick<CloudMachine, "state" | "reason" | "busy" | "environmentId" | "checkout">,
   m: M,
 ): string {
   const reason = machine.reason ?? "";
@@ -54,8 +61,10 @@ export function cloudMachineStatusText(
       return m(WAITS_BECAUSE[reason] ?? msg("Starting…"));
     case "running":
       if (machine.environmentId === undefined) return m(msg("T3 Code is starting on it…"));
+      if (machine.busy) return m(msg("An agent is working"));
       return m(
-        machine.busy ? msg("An agent is working") : msg({ context: "a machine is on" })`Running`,
+        WITHOUT_ITS_REPOSITORY[machine.checkout ?? ""] ??
+          msg({ context: "a machine is on" })`Running`,
       );
     case "pausing":
       return m(msg("Pausing…"));
