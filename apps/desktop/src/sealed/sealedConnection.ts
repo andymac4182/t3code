@@ -12,6 +12,7 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
 import { readDirectAddresses } from "@t3tools/shared/remote";
+import { addressesHere } from "./networkAddresses.ts";
 import { readTickets, ticketOfLink, type SealedTickets } from "./sealedTickets.ts";
 
 const PATH = "/agentuplink/sealed/0";
@@ -104,7 +105,11 @@ export function passFor(options: SealedConnectionOptions, first: Buffer): string
   return NodeCrypto.createHmac("sha256", key).update(PASS_LABEL).update(first).digest("base64url");
 }
 
-function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
+function hello(
+  options: SealedConnectionOptions,
+  exported: Buffer,
+  here: readonly string[] | undefined,
+): Buffer {
   const privateKey = readAppKey(options.appKey);
   const point = publicPoint(privateKey);
   const signature = NodeCrypto.sign(
@@ -117,6 +122,7 @@ function hello(options: SealedConnectionOptions, exported: Buffer): Buffer {
       key: point.toString("base64url"),
       signature: signature.toString("base64url"),
       zstd: true,
+      ...(here === undefined ? {} : { here }),
       ...(options.invite === undefined
         ? {}
         : { invite: options.invite.secret, name: options.invite.name }),
@@ -141,6 +147,7 @@ function readAnswer(answer: Buffer): MachineAbilities | SealedFailure {
       unpacks: "zstd" in said && said.zstd === true,
       tickets: readTickets("tickets" in said ? said.tickets : undefined),
       direct: readDirectAddresses("direct" in said ? said.direct : undefined) ?? [],
+      passing: "passing" in said && said.passing === true,
     };
   }
   const why = "why" in said ? said.why : undefined;
@@ -269,6 +276,8 @@ export interface MachineAbilities {
   readonly tickets: readonly string[];
   /** Where it takes connections itself now. */
   readonly direct: readonly string[];
+  /** It opened these because this app asked, and closes them again. They are not to be kept. */
+  readonly passing: boolean;
 }
 
 export interface SealedConnection {
@@ -414,7 +423,10 @@ async function openOnce(
       settle = (said) => (said instanceof SealedConnectionError ? reject(said) : resolve(said));
     }).finally(() => clearTimeout(timer));
     welcomed.catch(() => undefined);
-    socket.write(hello(options, exported));
+    // By the server the app also asks for a direct way. Only the machine can read what its
+    // computer is called on this network, and compares that with its own addresses.
+    const here = way.direct === undefined ? addressesHere() : undefined;
+    socket.write(hello(options, exported, here));
     return {
       http: openHttp(
         new AfterWelcome(socket, settle),

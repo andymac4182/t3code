@@ -9,7 +9,12 @@ import type * as NodeStream from "node:stream";
 
 import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import type { KnownAddresses } from "./sealedAddresses.ts";
-import type { SealedConnectionOptions } from "./sealedConnection.ts";
+import { networkHere } from "./networkAddresses.ts";
+import {
+  openSealedConnection,
+  type MachineAbilities,
+  type SealedConnectionOptions,
+} from "./sealedConnection.ts";
 import { openBestWay, openDirectWay, watchNetwork, type Way } from "./sealedWays.ts";
 
 const HOP_BY_HOP = new Set([
@@ -89,6 +94,8 @@ export async function openSealedGateway(
   const retired = new WeakSet<NodeHttp2.ClientHttp2Session>();
   /** Connections whose machine said that it unpacks bodies. */
   const unpacking = new WeakSet<NodeHttp2.ClientHttp2Session>();
+  /** What the machine opened for this app, and the network it is on then. */
+  let passing: { readonly at: readonly string[]; readonly network: string } | undefined;
   let closed = false;
   let serverFirstUntil = 0;
   const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
@@ -100,9 +107,31 @@ export async function openSealedGateway(
     return invite === undefined ? rest : { ...rest, invite };
   };
 
+  /**
+   * Where to look for the machine now. What it opened for this app is asked for on that network
+   * alone: elsewhere somebody else has the address, and would learn of it.
+   */
+  const directAddresses = () =>
+    passing?.network === networkHere() ? [...addresses.get(), ...passing.at] : addresses.get();
+
+  /** Whether the machine named a way that this app did not know. */
+  const learn = (said: MachineAbilities, network: string, direct: boolean): boolean => {
+    options.tickets?.put(said.tickets);
+    if (said.passing) {
+      const known = passing?.network === network && passing.at.join() === said.direct.join();
+      passing = { at: said.direct, network };
+      addresses.put([]);
+      return !known;
+    }
+    // Over a connection of its own it has no reason to say this again.
+    if (!direct) passing = undefined;
+    return addresses.put(said.direct) && !direct;
+  };
+
   /** Let `way` serve what `lane` asks for from now on, for as long as it is open. */
   const use = (lane: Lane, opening: Promise<Way>) => {
     lanes.set(lane, opening);
+    const network = networkHere();
     const forget = () => {
       if (lanes.get(lane) === opening) lanes.delete(lane);
     };
@@ -110,10 +139,8 @@ export async function openSealedGateway(
       welcomed.then(
         (said) => {
           invite = undefined;
-          options.tickets?.put(said.tickets);
           if (said.unpacks) unpacking.add(http);
-          // The machine may have said for the first time where it is.
-          if (addresses.put(said.direct) && !direct) void lookForDirect();
+          if (learn(said, network, direct)) void lookForDirect();
         },
         () => undefined,
       );
@@ -164,7 +191,7 @@ export async function openSealedGateway(
     if (current !== undefined) return current;
     const opening = use(
       lane,
-      openBestWay(known(), addresses.get(), (better) => improve(lane, better), serverFirst()),
+      openBestWay(known(), directAddresses(), (better) => improve(lane, better), serverFirst()),
     );
     // A window that comes back wants both, and two at once cost no more time than one.
     if (invite === undefined)
@@ -187,10 +214,23 @@ export async function openSealedGateway(
       LANES.map(async (lane) => {
         const way = await lanes.get(lane)?.catch(() => undefined);
         if (way === undefined || way.direct || invite !== undefined || serverFirst()) return;
-        const better = await openDirectWay(known(), addresses.get()).catch(() => undefined);
+        const better = await openDirectWay(known(), directAddresses()).catch(() => undefined);
         if (better !== undefined) improve(lane, better);
       }),
     );
+
+  /** Ask over a connection of its own, because one that is open has asked on another network. */
+  const askForDirect = async () => {
+    const byServer = await lanes.get("requests")?.catch(() => undefined);
+    if (byServer === undefined || byServer.direct || invite !== undefined || closed) return;
+    const network = networkHere();
+    const { http, welcomed } = await openSealedConnection(known());
+    try {
+      if (learn(await welcomed, network, false)) await lookForDirect();
+    } finally {
+      http.destroy();
+    }
+  };
 
   const stopWatching = watchNetwork(() => {
     // Another network, or the same after a while, has others on it.
@@ -200,7 +240,8 @@ export async function openSealedGateway(
       const late = setTimeout(() => http.destroy(), STILL_THERE_MS);
       http.ping(() => clearTimeout(late));
     }
-    void lookForDirect();
+    if (directAddresses().length > 0) void lookForDirect();
+    else askForDirect().catch(() => undefined);
   });
 
   const server = NodeHttp.createServer({ requestTimeout: 0 });

@@ -2,8 +2,7 @@
 // The ways to one machine: its own addresses, such as the one it has at home, and the T3 Connect
 // server that finds it from anywhere. All of them end at the machine's key, so none is trusted
 // more than another. A direct one is only faster.
-import * as NodeOS from "node:os";
-
+import { networkHere } from "./networkAddresses.ts";
 import {
   openDirectConnection,
   openSealedConnection,
@@ -99,23 +98,15 @@ export function openBestWay(
   });
 }
 
-const addressesHere = () =>
-  Object.values(NodeOS.networkInterfaces())
-    .flatMap((all) => all ?? [])
-    .filter(({ internal }) => !internal)
-    .map(({ address }) => address)
-    .toSorted()
-    .join(" ");
-
 /**
  * Calls `onChange` once this computer has other addresses than before, or has slept. What is open
  * then may be dead without a word. Returns how to stop.
  */
 export function watchNetwork(onChange: () => void): () => void {
-  let here = addressesHere();
+  let here = networkHere();
   let looked = Date.now();
   const timer = setInterval(() => {
-    const [now, there] = [Date.now(), addressesHere()];
+    const [now, there] = [Date.now(), networkHere()];
     const slept = now - looked > LOOK_AT_NETWORK_MS * 3;
     looked = now;
     if (!slept && there === here) return;
