@@ -1,10 +1,18 @@
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
-import { describe, it } from "@effect/vitest";
+import type { SealedMachine } from "@t3tools/contracts/ipc";
+import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+  BearerConnectionRegistration,
+} from "../src/connection/catalog.ts";
+import { BearerConnectionTarget } from "../src/connection/model.ts";
+import { sealedConnectionId } from "../src/connection/routes.ts";
 import type { MarkedText } from "../src/errors/translatable.ts";
-import { ClientCapabilities } from "../src/platform/index.ts";
+import { ClientCapabilities, Persistence } from "../src/platform/index.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Auth, Connection, Onboarding } = Story;
@@ -502,6 +510,70 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
       );
     },
   );
+
+  it.effect("closes only the sealed machines retired by a relink or route removal", () => {
+    const desk = Story.Host.define("env-relink", {
+      label: "Desk",
+      httpBaseUrl: "http://127.0.0.1:5123",
+    });
+    const registration = (sealed: SealedMachine) => {
+      const address = {
+        environmentId: desk.environmentId,
+        label: "Desk",
+        connectionId: sealedConnectionId(desk.environmentId, sealed),
+      };
+      return new BearerConnectionRegistration({
+        target: new BearerConnectionTarget(address),
+        profile: new BearerConnectionProfile({
+          ...address,
+          httpBaseUrl: "https://desk.sealed.invalid/",
+          wsBaseUrl: "wss://desk.sealed.invalid/",
+          sealed,
+        }),
+        credential: new BearerConnectionCredential({ token: "fixture", sealedAppKey: "app" }),
+      });
+    };
+    const register = (machine: SealedMachine) =>
+      Story.Client.register("sealed route", registration(machine));
+    const original = { hostname: "desk.example.test", key: "a".repeat(43) };
+    const moved = { ...original, direct: ["192.168.1.25:7443"] };
+    const replacement = { ...original, key: "b".repeat(43) };
+    const other = { hostname: "other.example.test", key: "c".repeat(43) };
+    const expectClosed = (...machines: SealedMachine[]) =>
+      Story.do("check retired gateways", (state) => {
+        expect(state.platform.sealed.closed).toEqual(machines);
+      });
+    return Story.make({ name: "retire-sealed-routes", hosts: [desk] })(
+      Onboarding.configureSealed({
+        httpBaseUrl: "http://127.0.0.1:5123/",
+        wsBaseUrl: "ws://127.0.0.1:5123/",
+      }),
+      register(original),
+      register(moved),
+      expectClosed(),
+      Story.do("fail the replacement write", (state) =>
+        Effect.gen(function* () {
+          const failed = new Persistence.ConnectionPersistenceError({
+            operation: "register-connection",
+            message: "write failed",
+          });
+          state.storage.beforeRegister = () => Effect.fail(failed);
+          expect(yield* Effect.flip(state.registry().register(registration(replacement)))).toBe(
+            failed,
+          );
+          state.storage.beforeRegister = undefined;
+        }),
+      ),
+      expectClosed(),
+      register(replacement),
+      expectClosed(moved),
+      register(other),
+      Connection.removeRoute(desk, sealedConnectionId(desk.environmentId, replacement)),
+      expectClosed(moved, replacement),
+      Story.Client.remove(desk),
+      expectClosed(moved, replacement, other),
+    );
+  });
 
   it.effect("leaves a sealed machine no way back to a connection that can be read", () => {
     const desk = Story.Host.define("env-sealed", {

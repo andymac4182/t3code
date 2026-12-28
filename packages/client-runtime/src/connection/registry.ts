@@ -54,6 +54,7 @@ import {
   findRouteToSameAddress,
   hasSavedBearerRoute,
   isRelayLearnedRoute,
+  isSealedEntry,
   isSealedTarget,
   mergeLearnedRoutes,
   routesAfterRemoving,
@@ -601,6 +602,22 @@ export const make = Effect.gen(function* () {
     );
   }).pipe(Effect.withSpan("EnvironmentRegistry.start"));
 
+  const closeRetiredSealedMachines = Effect.fn("EnvironmentRegistry.closeRetiredSealedMachines")(
+    function* (previous: ConnectionCatalogEntry) {
+      const remaining = [...(yield* SubscriptionRef.get(entries)).values()]
+        .filter(isSealedEntry)
+        .flatMap(connectionRoutes);
+      for (const route of connectionRoutes(previous)) {
+        const profile = Option.getOrNull(route.profile);
+        if (profile?._tag !== "BearerConnectionProfile" || profile.sealed === undefined) continue;
+        // The gateway belongs to the machine. A new key can reuse its connection ID.
+        if (findRouteToSameAddress(remaining, route) === undefined) {
+          yield* sealedMachines.close(profile.sealed);
+        }
+      }
+    },
+  );
+
   const installEntryLocked = Effect.fn("EnvironmentRegistry.installEntryLocked")(function* (
     entry: ConnectionCatalogEntry,
     options?: { readonly retainEquivalentRuntime?: boolean },
@@ -624,6 +641,9 @@ export const make = Effect.gen(function* () {
       next.set(target.environmentId, entry);
       return next;
     });
+    if (previous !== undefined && isSealedEntry(previous)) {
+      yield* closeRetiredSealedMachines(previous);
+    }
     yield* createServiceScope(entry);
   });
 
@@ -1061,6 +1081,7 @@ export const make = Effect.gen(function* () {
       return next;
     });
     yield* closeServiceScope(environmentId);
+    if (isSealedEntry(entry)) yield* closeRetiredSealedMachines(entry);
     yield* Effect.all(
       [
         cache.clear(environmentId).pipe(
@@ -1080,9 +1101,6 @@ export const make = Effect.gen(function* () {
       const profile = Option.getOrNull(route.profile);
       if (profile !== null && isSshConnectionProfile(profile)) {
         yield* disconnectSsh(environmentId, profile);
-      }
-      if (profile?._tag === "BearerConnectionProfile" && profile.sealed !== undefined) {
-        yield* sealedMachines.close(profile.sealed);
       }
     }
   });
