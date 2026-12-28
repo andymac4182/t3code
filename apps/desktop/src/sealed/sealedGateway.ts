@@ -45,10 +45,11 @@ interface Pending {
   readonly stop: AbortController;
   readonly waiters: Set<{ readonly deadline: number; readonly cancelled?: () => boolean }>;
   changed?: () => void;
+  retained?: Promise<void>;
   replacement?: {
     readonly start: () => void;
     readonly cancel: () => void;
-    readonly result: Promise<Opening | undefined>;
+    readonly result: Promise<void>;
   };
 }
 
@@ -56,6 +57,7 @@ interface Opening {
   readonly way: Promise<Way>;
   /** Until admission or the first submission, the last waiter can still stop the lane. */
   pending?: Pending;
+  handoff?: Promise<void>;
   reselected?: boolean;
   /** A later caller can join this dial after a sibling has changed the address list. */
   readonly fixedRevision: number;
@@ -301,11 +303,27 @@ export async function openSealedGateway(
   };
 
   const unavailable = (lane: Lane, opening: Opening, error?: unknown) => {
-    const replacement = opening.pending?.replacement;
-    if (!replacement || (error instanceof SealedConnectionError && error.failure !== "unreachable"))
+    const pending = opening.pending;
+    if (
+      !pending ||
+      (!pending.retained && !pending.replacement) ||
+      (error instanceof SealedConnectionError && error.failure !== "unreachable")
+    )
       return forget(lane, opening);
-    replacement.start();
-    void replacement.result.then(() => forget(lane, opening));
+    if (opening.handoff) return;
+    // A winner installs its lane before settling. Only a failed dial needs to wait for the other.
+    const finish = async () => {
+      const { retained, replacement } = pending;
+      replacement?.start();
+      if (retained && replacement) {
+        await Promise.race([retained, replacement.result]);
+        if (lanes.get(lane) !== opening) return;
+      }
+      await retained;
+      await pending.replacement?.result;
+      forget(lane, opening);
+    };
+    opening.handoff = finish();
   };
 
   /** Check and install together so a stale candidate never retires a live lane. */
@@ -384,7 +402,7 @@ export async function openSealedGateway(
    * window's socket moves when it next opens, which it does after every change of network.
    */
   const improve = (lane: Lane, current: Opening, better: Way) => {
-    current.way.then(
+    return current.way.then(
       (old) => {
         if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
         if (!installDirect(lane, better)) return;
@@ -438,11 +456,9 @@ export async function openSealedGateway(
         better.connection.http.destroy();
         return;
       }
-      const next = installDirect(lane, better);
-      if (!next) return;
+      if (!installDirect(lane, better)) return;
       forget(lane, opening);
       pending.stop.abort();
-      return next;
     });
     return { start: start.resolve, cancel, result };
   };
@@ -457,9 +473,7 @@ export async function openSealedGateway(
     if (current !== undefined && !current.pending?.stop.signal.aborted) return current;
     const probes = new AbortController();
     const preferred = mode !== "replacement" && serverFirst();
-    const changing =
-      mode !== "replacement" &&
-      (preferred || (options.machine.hostname !== "" && addresses.get().length > 0));
+    const changing = mode !== "replacement" && options.machine.hostname !== "";
     const changed = preferred ? Promise.withResolvers<void>() : undefined;
     const pending: Pending | undefined =
       changing || mode === "replacement"
@@ -509,7 +523,15 @@ export async function openSealedGateway(
             preferred,
             {
               deadline,
-              ...(changed ? { replacement: { changed: changed.promise, select } } : {}),
+              ...(changed && pending
+                ? {
+                    replacement: {
+                      changed: changed.promise,
+                      timeLeft: () => timeLeft(pending),
+                      select,
+                    },
+                  }
+                : {}),
             },
           );
     const opening: Opening = {
@@ -524,6 +546,7 @@ export async function openSealedGateway(
           throw new SealedConnectionError("unreachable");
         }
         if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
+        if (pending && way.retained && original.length > 0) pending.retained = way.retained;
         if (way.direct || preferred) admitted(opening);
         return way;
       }),
@@ -618,11 +641,14 @@ export async function openSealedGateway(
             caller?.cancelled()
           )
             throw error;
-          if (opening.pending?.replacement) {
-            const next = await wait(opening.pending.replacement.result);
-            if (!next) throw error;
-            move(next);
-            continue;
+          if (opening.handoff) {
+            await wait(opening.handoff);
+            if (expired() || caller?.cancelled()) throw error;
+            const next = lanes.get(lane);
+            if (next && next !== opening) {
+              move(next);
+              continue;
+            }
           }
           if (step !== 0 || opening.reselected) throw error;
           // A sibling can replace the only fixed address while this dial awaits admission.
@@ -672,7 +698,7 @@ export async function openSealedGateway(
           known(lane),
           directAddresses(opening.probes.signal),
         ).catch(() => undefined);
-        if (better !== undefined) improve(lane, opening, better);
+        if (better !== undefined) await improve(lane, opening, better);
       }),
     );
 
