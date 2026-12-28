@@ -36,7 +36,12 @@ import * as SealedConnections from "./cloud/SealedConnections.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
-import { ATOMIC_WRITE_TEMP_PREFIX, writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import {
+  ATOMIC_WRITE_TEMP_PREFIX,
+  isWindowsRenameLock,
+  writeFileStringAtomically,
+} from "@t3tools/shared/atomicWrite";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
@@ -1676,6 +1681,69 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("confirms missing MCP values in the pinned store before clearing a reference", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-link-" }),
+      );
+      const original = path.join(base, "original");
+      const link = path.join(base, "userdata");
+      yield* fs.makeDirectory(original);
+      yield* fs.symlink(original, link);
+      let interrupted = false;
+      let missingAt: string | undefined;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        readFile: (file) =>
+          Effect.gen(function* () {
+            if (file !== missingAt) return yield* fs.readFile(file);
+            interrupted = true;
+            yield* fs.remove(link);
+            return yield* fs
+              .readFile(file)
+              .pipe(Effect.ensuring(fs.symlink(original, link).pipe(Effect.orDie)));
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath, secretsDir } = yield* ServerConfig.ServerConfig;
+        yield* service.updateSettings({
+          mcpServers: {
+            db: {
+              enabled: true,
+              transport: {
+                type: "stdio",
+                command: "db",
+                args: [],
+                env: [{ name: "TOKEN", value: "saved", sensitive: true }],
+              },
+            },
+          },
+        });
+        const files = yield* fs.readDirectory(secretsDir);
+        assert.lengthOf(files, 1);
+        const file = path.join(secretsDir, files[0]!);
+        missingAt = file;
+        const saved = yield* service.updateSettings({ defaultAutoPull: true });
+        missingAt = undefined;
+        assert.isTrue(interrupted);
+        const transport = saved.mcpServers.db?.transport;
+        assert.equal(transport?.type === "stdio" ? transport.env[0]?.value : undefined, "saved");
+        assert.equal(yield* fs.readFileString(file), "saved");
+        assert.include(yield* fs.readFileString(settingsPath), '"valueRedacted"');
+
+        yield* fs.remove(file);
+        yield* service.updateSettings({ defaultAutoPull: false });
+        assert.notInclude(yield* fs.readFileString(settingsPath), '"valueRedacted"');
+      }).pipe(
+        Effect.provide(layerServerSettingsWithSecrets(base)),
+        Effect.provideService(FileSystem.FileSystem, racingFs),
+      );
+    }),
+  );
+
   it.effect("keeps an MCP server's OAuth client secret in the secret store", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
@@ -2097,21 +2165,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
   );
 
-  it.effect.each(["provider update", "inline migration"] as const)(
-    "rolls back a rejected %s in the original store after userdata is repointed",
-    (kind) =>
+  it.effect.each([
+    ["provider update", "link"],
+    ["inline migration", "link"],
+    ["provider update", "userdata"],
+    ["inline migration", "secrets"],
+    ["provider update", "detached secrets"],
+  ] as const)(
+    "rolls back a rejected %s only in the original store after moving %s",
+    ([kind, moved]) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
         const base = yield* fs.realPath(
           yield* fs.makeTempDirectoryScoped({ prefix: "t3-secret-swap-" }),
         );
-        const first = path.join(base, "first");
-        const second = path.join(base, "second");
         const link = path.join(base, "userdata");
+        const first = moved === "link" ? path.join(base, "first") : link;
+        const second = path.join(base, "second");
+        const source = moved === "userdata" ? first : path.join(first, "secrets");
+        const replacement = moved === "userdata" ? second : path.join(second, "secrets");
+        const parked =
+          moved === "detached secrets" ? path.join(base, "archive", "original") : source + ".old";
         yield* fs.makeDirectory(first);
         yield* fs.makeDirectory(path.join(second, "secrets"), { recursive: true });
-        yield* fs.symlink(first, link);
+        if (moved === "link") yield* fs.symlink(first, link);
+        if (moved === "detached secrets") yield* fs.makeDirectory(path.dirname(parked));
         const readSecrets = Effect.fnUntraced(function* (root: string) {
           const directory = path.join(root, "secrets");
           const values: Record<string, string> = {};
@@ -2121,6 +2201,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           return values;
         });
         let armed = false;
+        let protectedByOs = false;
         const independent: Record<string, string> = {};
         const racingFs = FileSystem.FileSystem.of({
           ...fs,
@@ -2138,8 +2219,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                   independent[file] = "independent";
                   yield* fs.writeFileString(path.join(second, "secrets", file), "independent");
                 }
-                yield* fs.remove(link);
-                yield* fs.symlink(second, link);
+                if (moved === "link") {
+                  yield* fs.remove(link);
+                  yield* fs.symlink(second, link);
+                } else {
+                  const result = yield* Effect.result(fs.rename(source, parked));
+                  if (result._tag === "Failure") {
+                    protectedByOs =
+                      platform === "win32" &&
+                      moved === "userdata" &&
+                      isWindowsRenameLock(result.failure);
+                    return yield* result.failure;
+                  }
+                  yield* fs.rename(replacement, source);
+                }
               }
               return yield* fs.makeTempDirectory(options);
             }),
@@ -2177,7 +2270,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               }),
             );
           }
-          const before = yield* readSecrets(first);
+          const expected = yield* readSecrets(first);
           const original = yield* fs.readFileString(file);
           armed = true;
           const error = yield* Effect.flip(
@@ -2187,7 +2280,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           );
           assert.isFalse(armed);
           assert.equal(error.operation, "write-file");
-          assert.deepEqual(yield* readSecrets(first), before);
+          if (moved !== "link" && !protectedByOs) {
+            assert.deepEqual(yield* readSecrets(first), independent);
+            if (moved === "detached secrets") {
+              assert.include(error.message, "Restore the original");
+              assert.include(
+                (yield* Effect.flip(service.getSettings)).message,
+                "before restarting",
+              );
+              assert.isTrue(
+                yield* Effect.isFailure(service.updateSettings({ defaultAutoPull: true })),
+              );
+              assert.deepEqual(yield* readSecrets(first), independent);
+              const added = Object.keys(independent).find(
+                (name) => !Object.hasOwn(expected, name),
+              )!;
+              yield* fs.writeFileString(path.join(parked, added), "later edit");
+              expected[added] = "later edit";
+            }
+            yield* fs.rename(source, replacement);
+            yield* fs.rename(parked, source);
+            if (moved === "detached secrets") {
+              const restored = yield* service.getSettings;
+              const instance = restored.providerInstances[ProviderInstanceId.make("codex_swap")];
+              assert.equal(instance?.environment?.[0]?.value, "previous");
+            }
+          }
+          assert.deepEqual(yield* readSecrets(first), expected);
           assert.deepEqual(yield* readSecrets(second), independent);
           assert.equal(yield* fs.readFileString(file), original);
           assert.isFalse(yield* fs.exists(path.join(second, "settings.json")));
