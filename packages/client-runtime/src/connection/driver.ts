@@ -495,7 +495,9 @@ export const make = Effect.gen(function* () {
               ...(prepared.httpAuthorization.directConnection
                 ? { directConnection: prepared.httpAuthorization.directConnection }
                 : prepared.target._tag === "RelayConnectionTarget"
-                  ? {}
+                  ? prepared.target.relayUrl === undefined
+                    ? {}
+                    : { relayUrl: prepared.target.relayUrl }
                   : { directHttpBaseUrl: prepared.httpBaseUrl }),
             })
             .pipe(

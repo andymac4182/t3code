@@ -133,6 +133,8 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
     readonly renewDpopBeforeExpiry: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
       readonly expiresAtEpochMs: number;
+      /** Origin of the custom T3 Connect server when not the build's default hosted relay. */
+      readonly relayUrl?: string;
       /** A learned route still needs cloud bootstrap, unlike a directly paired connection. */
       readonly directHttpBaseUrl?: string;
       readonly directConnection?: DirectDpopConnection;
@@ -869,6 +871,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     });
     const request = {
       expectedEnvironmentId: input.expectedEnvironmentId,
+      ...(input.relayUrl === undefined ? {} : { relayUrl: input.relayUrl }),
       ...(endpoint === undefined ? {} : { directHttpBaseUrl: endpoint.httpBaseUrl }),
     };
     let selected = yield* getDpopToken(request);

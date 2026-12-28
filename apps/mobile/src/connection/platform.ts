@@ -26,6 +26,7 @@ import { AppState } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
 import { launchPairingDenial } from "../lib/managedAppConfig";
+import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
 import * as Runtime from "../lib/runtime";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
@@ -131,7 +132,13 @@ const layerCapabilities = Layer.effectContext(
         forRelay: Effect.fn("ClientCapabilities.CloudSession.forRelay")((relayUrl) =>
           Effect.sync(() =>
             Option.map(
-              Option.fromNullishOr(findManagedRelaySessionForRelay(appAtomRegistry, relayUrl)),
+              Option.fromNullishOr(
+                findManagedRelaySessionForRelay(
+                  appAtomRegistry,
+                  relayUrl,
+                  resolveCloudPublicConfig().relay.url,
+                ),
+              ),
               toSessionHandle,
             ),
           ),

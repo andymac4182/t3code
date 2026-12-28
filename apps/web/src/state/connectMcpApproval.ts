@@ -8,6 +8,7 @@ import * as Result from "effect/Result";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { relayEnvironmentDiscovery } from "./relay";
 
 const connectMcpApproval = createConnectMcpApprovalCommand(connectionAtomRuntime);
 
@@ -16,10 +17,17 @@ export async function runConnectMcpApproval(
   environmentId: EnvironmentId,
   call: ConnectMcpApprovalCall,
 ) {
+  const relayUrl = appAtomRegistry
+    .get(relayEnvironmentDiscovery.stateValueAtom)
+    .environments.get(environmentId)?.relayUrl;
   const result = await runAtomCommand(
     appAtomRegistry,
     connectMcpApproval,
-    { environmentId, call },
+    {
+      environmentId,
+      call,
+      ...(relayUrl !== undefined ? { relayUrl } : {}),
+    },
     { reportFailure: false },
   );
   return result._tag === "Success"

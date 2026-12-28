@@ -256,8 +256,11 @@ function findManagedRelaySession(
 export function findManagedRelaySessionForRelay(
   registry: AtomRegistry.AtomRegistry,
   relayUrl: string | undefined,
+  hostedRelayUrl?: string | null,
 ): ManagedRelaySession | null {
-  const key = sessionSlotKey(relayUrl);
+  const slot =
+    relayUrl !== undefined && hostedRelayUrl && relayUrl === hostedRelayUrl ? undefined : relayUrl;
+  const key = sessionSlotKey(slot);
   const found = registry
     .get(managedRelaySessionsAtom)
     .find((session) => sessionSlotKey(session.relayUrl) === key);

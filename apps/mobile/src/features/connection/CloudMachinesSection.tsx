@@ -28,6 +28,7 @@ import { useState } from "react";
 import { type AlertButton, View } from "react-native";
 
 import { environmentCatalog } from "../../connection/catalog";
+import { appAtomRegistry } from "../../state/atom-registry";
 import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
@@ -161,10 +162,17 @@ function MachineRow({
   const open = async (environmentId: EnvironmentId) => {
     const linked = await attempt(waitForLink({ accountId, environmentId }));
     if (!linked.done) return fail(gt`Could not open ${{ name }}`, linked.error);
+    const relayUrl = appAtomRegistry
+      .get(relayEnvironmentDiscovery.stateValueAtom)
+      .environments.get(environmentId)?.relayUrl;
     const result = await attempt(
       register(
         new RelayConnectionRegistration({
-          target: new RelayConnectionTarget({ environmentId, label: name }),
+          target: new RelayConnectionTarget({
+            environmentId,
+            label: name,
+            ...(relayUrl !== undefined ? { relayUrl } : {}),
+          }),
         }),
       ),
     );

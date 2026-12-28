@@ -181,6 +181,7 @@ function CloudMachineRow({
   const m = useMessages();
   const locale = useFormattingLocale();
   const environment = useEnvironment(machine.environmentId ?? null);
+  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const quiet = { reportFailure: false };
   const pause = useAtomCommand(cloudMachines.pause, quiet);
   const resume = useAtomCommand(cloudMachines.resume, quiet);
@@ -223,10 +224,15 @@ function CloudMachineRow({
   const open = async (environmentId: EnvironmentId) => {
     const linked = await attempt(waitForLink({ accountId, environmentId }));
     if (!linked.done) return fail(gt`Could not open ${{ name }}`, linked.error);
+    const relayUrl = discovery.environments.get(environmentId)?.relayUrl;
     const result = await attempt(
       register(
         new RelayConnectionRegistration({
-          target: new RelayConnectionTarget({ environmentId, label: name }),
+          target: new RelayConnectionTarget({
+            environmentId,
+            label: name,
+            ...(relayUrl !== undefined ? { relayUrl } : {}),
+          }),
         }),
       ),
     );

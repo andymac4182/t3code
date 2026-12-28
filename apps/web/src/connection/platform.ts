@@ -30,6 +30,7 @@ import {
   managedRelaySessionAtom,
   managedRelaySessionsAtom,
 } from "@t3tools/client-runtime/relay";
+import { resolveCloudPublicConfig } from "../cloud/publicConfig";
 import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -517,7 +518,13 @@ const layerCapabilities = Layer.effectContext(
       forRelay: Effect.fn("ClientCapabilities.CloudSession.forRelay")((relayUrl) =>
         Effect.sync(() =>
           Option.map(
-            Option.fromNullishOr(findManagedRelaySessionForRelay(appAtomRegistry, relayUrl)),
+            Option.fromNullishOr(
+              findManagedRelaySessionForRelay(
+                appAtomRegistry,
+                relayUrl,
+                resolveCloudPublicConfig().relayUrl,
+              ),
+            ),
             toSessionHandle,
           ),
         ),

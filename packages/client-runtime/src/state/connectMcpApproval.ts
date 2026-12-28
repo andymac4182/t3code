@@ -68,10 +68,12 @@ const callConnectMcpApproval = Effect.fn("clientRuntime.state.connectMcpApproval
   function* (input: {
     readonly environmentId: EnvironmentId;
     readonly call: ConnectMcpApprovalCall;
+    readonly relayUrl?: string;
   }) {
     const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
     const authorized = yield* remote.authorizeDpopHttp({
       expectedEnvironmentId: input.environmentId,
+      ...(input.relayUrl === undefined ? {} : { relayUrl: input.relayUrl }),
     });
     const common = {
       prepared: {
@@ -81,6 +83,7 @@ const callConnectMcpApproval = Effect.fn("clientRuntime.state.connectMcpApproval
         target: new RelayConnectionTarget({
           environmentId: input.environmentId,
           label: authorized.label,
+          ...(input.relayUrl === undefined ? {} : { relayUrl: input.relayUrl }),
         }),
       },
       signer: yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
