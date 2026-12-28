@@ -1151,23 +1151,29 @@ export const make = Effect.gen(function* () {
         });
         if (routes === null) return Option.none<ConnectionCatalogEntry>();
         const next = entryWithRoutes(entry, routes);
+        const expected = connectionRoutes(entry);
         const previousProfiles = new Map(
-          connectionRoutes(entry).map((route) => [
-            connectionRouteId(route.target),
-            Option.getOrNull(route.profile),
+          expected.map(({ target, profile }) => [
+            connectionRouteId(target),
+            Option.getOrNull(profile),
           ]),
         );
-        for (const route of routes) {
+        const changedProfiles = routes.flatMap((route) => {
           const profile = Option.getOrNull(route.profile);
-          if (
-            profile === null ||
-            previousProfiles.get(connectionRouteId(route.target)) === profile
-          ) {
-            continue;
-          }
-          yield* profiles.put(profile);
+          const previous = previousProfiles.get(connectionRouteId(route.target));
+          return profile === null || profile === previous ? [] : [profile];
+        });
+        if (registrations.applyServerUpdate !== undefined) {
+          const saved = yield* registrations.applyServerUpdate(input.environmentId, {
+            expected,
+            routes: persistedRoutes(next),
+            profiles: changedProfiles,
+          });
+          if (!saved) return Option.none<ConnectionCatalogEntry>();
+        } else {
+          for (const profile of changedProfiles) yield* profiles.put(profile);
+          yield* registrations.setRoutes(input.environmentId, persistedRoutes(next));
         }
-        yield* registrations.setRoutes(input.environmentId, persistedRoutes(next));
         const lease = (yield* SubscriptionRef.get(serviceScopes)).get(input.environmentId);
         if (lease !== undefined) {
           yield* lease.supervisor.updateEntry?.(next) ?? Effect.void;
@@ -1259,7 +1265,11 @@ export const make = Effect.gen(function* () {
         if (routes === null) return Option.none<ConnectionCatalogEntry>();
         const next = entryWithRoutes(entry, routes);
         if (!(yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
-          yield* registrations.setRoutes(environmentId, persistedRoutes(next));
+          if (registrations.applyServerUpdate !== undefined) {
+            yield* registrations.applyServerUpdate(environmentId, { label: reported });
+          } else {
+            yield* registrations.setRoutes(environmentId, persistedRoutes(next));
+          }
         }
         // The live service keeps running: only the labels changed.
         const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);

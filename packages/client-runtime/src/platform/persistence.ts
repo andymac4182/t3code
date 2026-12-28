@@ -11,7 +11,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { MarkedText } from "../errors/translatable.ts";
-import type { ConnectionRegistration } from "../connection/catalog.ts";
+import type {
+  ConnectionProfile,
+  ConnectionRegistration,
+  ConnectionRoute,
+} from "../connection/catalog.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
 import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import type { ShellCacheOrigin } from "./orchestrationCache.ts";
@@ -67,6 +71,14 @@ export class ConnectionTargetStore extends Context.Service<
   }
 >()("@t3tools/client-runtime/platform/persistence/ConnectionTargetStore") {}
 
+export type ServerRouteUpdate =
+  | { readonly label: string }
+  | {
+      readonly expected: ReadonlyArray<ConnectionRoute>;
+      readonly routes: ReadonlyArray<PersistedConnectionTarget>;
+      readonly profiles: ReadonlyArray<ConnectionProfile>;
+    };
+
 export class ConnectionRegistrationStore extends Context.Service<
   ConnectionRegistrationStore,
   {
@@ -85,6 +97,11 @@ export class ConnectionRegistrationStore extends Context.Service<
       environmentId: EnvironmentId,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Shared catalogs must apply a server report to the current document in one transaction. */
+    readonly applyServerUpdate?: (
+      environmentId: EnvironmentId,
+      update: ServerRouteUpdate,
+    ) => Effect.Effect<boolean, ConnectionPersistenceError>;
     readonly remove: (
       environmentId: EnvironmentId,
       options?: { readonly preservePin?: boolean },

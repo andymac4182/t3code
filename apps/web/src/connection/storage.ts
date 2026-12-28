@@ -3,6 +3,7 @@ import {
   type ConnectionCatalogDocument as ConnectionCatalogDocumentType,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   ORCHESTRATION_CACHE_SCHEMA_VERSION,
+  applyServerUpdateInCatalog,
   decodeOrDiscardOrchestrationCache,
   lastConnectedRoutesFromCatalog,
   putRemoteDpopTokenInCatalog,
@@ -746,6 +747,9 @@ function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
 
 interface CatalogStore {
   readonly credentials: CredentialStore.ConnectionCredentialStore["Service"];
+  readonly applyServerUpdate: NonNullable<
+    Persistence.ConnectionRegistrationStore["Service"]["applyServerUpdate"]
+  >;
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   /** Confirms the current document with storage, even when this tab has a cached copy. */
   readonly readStored: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
@@ -764,7 +768,9 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   // A different tab can save between reading and writing. Reapply the change to its document,
   // including the registration check for a renewal. Never retry a stale encoded document.
   const transact = Effect.fn("web.connectionStorage.updateCatalog")(function* <Conflict = never>(
-    transform?: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
+    transform?: (
+      catalog: ConnectionCatalogDocumentType,
+    ) => ConnectionCatalogDocumentType | undefined,
     sshTunnelClaim?: string,
     check?: (catalog: ConnectionCatalogDocumentType) => Conflict | undefined,
   ) {
@@ -797,12 +803,13 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         }
       }
       const conflict = check?.(catalog);
-      const changed = transform !== undefined && conflict === undefined;
+      const transformed = conflict === undefined ? transform?.(catalog) : undefined;
+      const changed = transformed !== undefined;
       if (!changed && !corrupt) {
         cached = { catalog, revision };
-        return { catalog, conflict };
+        return { catalog, conflict, changed };
       }
-      const next = changed ? transform(catalog) : catalog;
+      const next = transformed ?? catalog;
       const encoded = yield* encodeCatalog(next);
       // The desktop main process finishes a dispatched save even if its caller is interrupted.
       // Keep the permit through the acknowledgement and cache update.
@@ -828,7 +835,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         ),
         Effect.uninterruptible,
       );
-      if (stored) return { catalog: next, conflict };
+      if (stored) return { catalog: next, conflict, changed };
     }
     return yield* catalogError("write", "Concurrent catalog updates");
   });
@@ -851,6 +858,13 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   );
   const update: CatalogStore["update"] = (transform, claim) =>
     lock.withPermits(1)(transact(transform, claim)).pipe(Effect.asVoid);
+  const applyServerUpdate: CatalogStore["applyServerUpdate"] = (environmentId, report) =>
+    lock.withPermits(1)(
+      transact((document) => applyServerUpdateInCatalog(document, environmentId, report)),
+    ).pipe(
+      Effect.map(({ changed }) => changed),
+      Effect.mapError((cause) => persistenceError("set-connection-routes", cause)),
+    );
   const credentials = CredentialStore.make({
     get: (connectionId, key) =>
       readStored.pipe(
@@ -911,7 +925,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
       })),
   });
 
-  return { read, readStored, update, credentials } satisfies CatalogStore;
+  return { read, readStored, update, credentials, applyServerUpdate } satisfies CatalogStore;
 });
 
 // The stored names predate the rename and stay, so a tab still on an older version and an
@@ -1080,6 +1094,7 @@ export const layer = Layer.effectContext(
       ),
     });
     const registrationStore = Persistence.ConnectionRegistrationStore.of({
+      applyServerUpdate: catalog.applyServerUpdate,
       register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
         function (registration, routes, sshTunnelClaim) {
           return catalog

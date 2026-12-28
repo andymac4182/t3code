@@ -1,5 +1,7 @@
 import {
   BearerConnectionProfile,
+  BearerConnectionRegistration,
+  BearerConnectionTarget,
   ConnectionTransientError,
   CredentialStore,
   DpopConnectionCredential,
@@ -7,7 +9,13 @@ import {
   sealedConnectionId,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/platform";
+import {
+  ConnectionCatalogDocument,
+  Persistence,
+  registerConnectionInCatalog,
+  removeConnectionFromCatalog,
+  setRoutesInCatalog,
+} from "@t3tools/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -32,6 +40,26 @@ const emptyCatalog = {
 } as const;
 const decodeCatalog = Schema.decodeUnknownSync(Schema.fromJsonString(ConnectionCatalogDocument));
 const encodeCatalog = Schema.encodeSync(Schema.fromJsonString(ConnectionCatalogDocument));
+
+function sharedCatalog(initial: ConnectionCatalogDocument) {
+  let stored = encodeCatalog(initial);
+  return (beforeFirstCommit: Effect.Effect<void> = Effect.void) =>
+    ConnectionStorage.makeCatalogStore({
+      read: Effect.sync(() => stored),
+      write: (next, previous) => {
+        const before = beforeFirstCommit;
+        beforeFirstCommit = Effect.void;
+        return Effect.andThen(
+          before,
+          Effect.sync(() => {
+            if (stored !== previous) return false;
+            stored = next;
+            return true;
+          }),
+        );
+      },
+    });
+}
 
 afterEach(() => {
   browserCatalogIssue.setState(null);
@@ -73,6 +101,94 @@ describe("ConnectionStorage.makeCatalogStore", () => {
     credentials: [{ connectionId, credential }],
   });
   const renewal = { credential: expired, sealedMachineKey: machine.key };
+
+  const address = (connectionId: string) => {
+    const target = new BearerConnectionTarget({ connectionId, environmentId, label: "Desk" });
+    return new BearerConnectionRegistration({
+      target,
+      profile: new BearerConnectionProfile({
+        connectionId,
+        environmentId,
+        label: target.label,
+        httpBaseUrl: `https://${connectionId}.example.test/`,
+        wsBaseUrl: `wss://${connectionId}.example.test/`,
+      }),
+      credential: new DpopConnectionCredential({ ...refreshed, registrationId: connectionId }),
+    });
+  };
+
+  it.effect("renames the current routes without losing a pairing or restoring a removal", () =>
+    Effect.gen(function* () {
+      const a = address("a");
+      const b = address("b");
+      const open = sharedCatalog(registerConnectionInCatalog(emptyCatalog, a));
+      const first = yield* open();
+      const second = yield* open();
+      expect((yield* first.read).targets).toEqual([a.target]);
+      yield* second.update((doc) => registerConnectionInCatalog(doc, b, [b.target, a.target]));
+      yield* first.applyServerUpdate(environmentId, { label: "Renamed" });
+      const reopened = yield* open();
+      const saved = yield* reopened.read;
+      expect(saved.targets).toEqual([
+        new BearerConnectionTarget({ ...b.target, label: "Renamed" }),
+        new BearerConnectionTarget({ ...a.target, label: "Renamed" }),
+      ]);
+      expect(saved.profiles).toEqual([a.profile, b.profile]);
+      expect(saved.credentials.map(({ credential }) => credential.registrationId)).toEqual([
+        "a",
+        "b",
+      ]);
+
+      yield* second.update((doc) => setRoutesInCatalog(doc, environmentId, [b.target]));
+      yield* first.applyServerUpdate(environmentId, { label: "Again" });
+      const remaining = yield* reopened.readStored;
+      expect(remaining.targets).toEqual([
+        new BearerConnectionTarget({ ...b.target, label: "Again" }),
+      ]);
+      expect(remaining.profiles).toEqual([b.profile]);
+      expect(remaining.credentials.map((item) => item.connectionId)).toEqual(["b"]);
+      yield* second.update((doc) => removeConnectionFromCatalog(doc, environmentId));
+      expect(yield* first.applyServerUpdate(environmentId, { label: "Late" })).toBe(false);
+      expect((yield* reopened.readStored).targets).toEqual([]);
+    }),
+  );
+
+  it.effect("checks route membership and profiles again before committing discovery", () =>
+    Effect.gen(function* () {
+      const a = address("a");
+      const b = address("b");
+      const initial = registerConnectionInCatalog(emptyCatalog, a);
+      const learned = address("learned");
+      const report = {
+        expected: [{ target: a.target, profile: Option.some(a.profile) }],
+        routes: [learned.target, a.target],
+        profiles: [new BearerConnectionProfile({ ...learned.profile, learned: true })],
+      };
+      const open = sharedCatalog(initial);
+      const second = yield* open();
+      const first = yield* open(
+        second
+          .update((doc) => registerConnectionInCatalog(doc, b, [a.target, b.target]))
+          .pipe(Effect.orDie),
+      );
+      expect(yield* first.applyServerUpdate(environmentId, report)).toBe(false);
+      const reopened = yield* open();
+      const saved = yield* reopened.read;
+      expect(saved.targets).toEqual([a.target, b.target]);
+      expect(saved.profiles).toEqual([a.profile, b.profile]);
+      expect(saved.credentials.map((item) => item.connectionId)).toEqual(["a", "b"]);
+
+      const edited = new BearerConnectionProfile({ ...a.profile, network: "tailscale" });
+      yield* second.update(() => ({ ...initial, profiles: [edited] }));
+      expect(yield* first.applyServerUpdate(environmentId, report)).toBe(false);
+      expect((yield* reopened.readStored).profiles).toEqual([edited]);
+      yield* second.update(() => initial);
+      expect(yield* first.applyServerUpdate(environmentId, report)).toBe(true);
+      const updated = yield* reopened.readStored;
+      expect(updated.profiles).toEqual([a.profile, ...report.profiles]);
+      expect(updated.targets).toEqual(report.routes);
+    }),
+  );
 
   it.effect(
     "checks every warm credential against storage and reloads only a changed revision",

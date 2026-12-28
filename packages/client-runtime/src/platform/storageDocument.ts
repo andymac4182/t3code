@@ -1,5 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
@@ -8,7 +10,8 @@ import {
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
-import { connectionRouteId } from "../connection/routes.ts";
+import { connectionRouteId, targetWithLabel } from "../connection/routes.ts";
+import type { ServerRouteUpdate } from "./persistence.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -144,6 +147,41 @@ export function setRoutesInCatalog(
     targets: [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)],
     ...(lastConnectedRoutes === undefined ? {} : { lastConnectedRoutes }),
   };
+}
+
+export function applyServerUpdateInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  update: ServerRouteUpdate,
+): ConnectionCatalogDocument | undefined {
+  const saved = catalogRoutes(document, environmentId);
+  if ("label" in update) {
+    if (saved.every((target) => target.label === update.label)) return undefined;
+    return {
+      ...document,
+      targets: document.targets.map((target) =>
+        target.environmentId === environmentId ? targetWithLabel(target, update.label) : target,
+      ),
+    };
+  }
+
+  // A discovery report was computed against a particular route order and set of profiles.
+  // Discard it if another tab edited either, even when it reused a connection ID.
+  if (saved.length !== update.expected.length) return undefined;
+  const byId = new Map(document.profiles.map((profile) => [profile.connectionId, profile]));
+  for (const [index, { target, profile }] of update.expected.entries()) {
+    if (!Equal.equals(saved[index], target)) return undefined;
+    const id = connectionIdOf(target);
+    if (id !== null && !Equal.equals(byId.get(id), Option.getOrUndefined(profile))) {
+      return undefined;
+    }
+  }
+  const next = setRoutesInCatalog(document, environmentId, update.routes);
+  let profiles = next.profiles;
+  for (const profile of update.profiles) {
+    profiles = replaceCatalogValue(profiles, (value) => value.connectionId, profile);
+  }
+  return { ...next, profiles };
 }
 
 export function registerConnectionInCatalog(
