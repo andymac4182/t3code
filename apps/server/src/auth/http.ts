@@ -636,8 +636,9 @@ export const layer = HttpApiBuilder.group(
             if (!isDirectRouteRequest(yield* HttpServerRequest.HttpServerRequest)) {
               return { type: "unavailable", reason: "not-at-the-machine" } as const;
             }
-            const mode = yield* SealedConnections.chosenMode(serverSettings);
-            return yield* SealedConnections.createLink({ mode }).pipe(Effect.provide(connector));
+            return yield* SealedConnections.createLink({
+              readMode: SealedConnections.chosenMode(serverSettings),
+            }).pipe(Effect.provide(connector));
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
             failEnvironmentAuthInvalid(

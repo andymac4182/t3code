@@ -1577,8 +1577,9 @@ describe("CloudManagedEndpointRuntime", () => {
       const runtime = yield* buildRelayRuntime(fixture.spawner).pipe(
         Effect.provideService(SealedConnections.SealedConnectionsChoice, {
           current: Effect.suspend(() => choice).pipe(
-            Effect.flatMap((value) =>
-              value === null ? Effect.fail(error) : Effect.succeed(value),
+            Effect.filterOrFail(
+              (value) => value !== null,
+              () => error,
             ),
           ),
           changes: Stream.fromQueue(changes).pipe(
@@ -1617,6 +1618,50 @@ describe("CloudManagedEndpointRuntime", () => {
         expect(yield* apply).toMatchObject({ status: "running", pid: 802 });
         expect(fixture.spawned[2]?.options.env?.RELAY_CONNECTOR_DIRECT).toBe(listen);
       }),
+    );
+
+    it.effect.each(["same", "rotated"] as const)(
+      "preserves restart ownership when recovery returns during crash backoff (%s token)",
+      (token) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, apply } = yield* makeSealedRuntime(required);
+          yield* apply;
+          expect(yield* Queue.take(fixture.started)).toBe(0);
+          yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(1));
+          const request = Option.getOrThrow(yield* Stream.runHead(runtime.recoveryRequests));
+          expect(yield* Queue.take(fixture.started)).toBe(1);
+
+          // The first recovery finishes halfway through the replacement's restart delay.
+          yield* Deferred.succeed(fixture.exits[1]!, ChildProcessSpawner.ExitCode(1));
+          yield* TestClock.adjust(500);
+          const recovered = {
+            ...request.config,
+            connectorToken: token === "same" ? request.config.connectorToken : "new-token",
+          };
+          const status = yield* runtime.applyConfig(recovered);
+          if (token === "same") {
+            expect(fixture.spawned).toHaveLength(2);
+            expect(yield* runtime.inspectConnector).toBeNull();
+            expect(ManagedEndpointRuntime.isRetryableManagedEndpointRuntimeStatus(status)).toBe(
+              true,
+            );
+          } else {
+            expect(status).toMatchObject({ status: "running", pid: 802 });
+          }
+          yield* TestClock.adjust(499);
+          expect(fixture.spawned).toHaveLength(token === "same" ? 2 : 3);
+          yield* TestClock.adjust(1);
+          expect(yield* Queue.take(fixture.started)).toBe(2);
+          expect(yield* runtime.applyConfig(recovered)).toMatchObject({
+            status: "running",
+            pid: 802,
+          });
+          expect(fixture.spawned).toHaveLength(3);
+          expect(fixture.spawned[2]?.options.env).toMatchObject({
+            RELAY_CONNECTOR_TOKEN: recovered.connectorToken,
+            RELAY_CONNECTOR_SEALED: "only",
+          });
+        }),
     );
 
     it.effect("keeps crash backoff when a connector exits during a settings read", () =>

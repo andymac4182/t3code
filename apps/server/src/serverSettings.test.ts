@@ -40,6 +40,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
+import { DirectoryWatchBackend } from "./watchDirectoryReplacements.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
@@ -54,6 +55,32 @@ const decodePreHttpUsageLimitSources = Schema.decodeUnknownSync(
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
+
+const stagedSettingsEdit = Effect.fnUntraced(function* (replacement: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let target: string | undefined;
+  const racingFs = FileSystem.FileSystem.of({
+    ...fs,
+    makeTempDirectory: (options) =>
+      fs.makeTempDirectory(options).pipe(
+        Effect.tap(() => {
+          if (target === undefined || options?.directory !== path.dirname(target))
+            return Effect.void;
+          const file = target;
+          target = undefined;
+          return fs.writeFileString(file, replacement);
+        }),
+      ),
+  });
+  return {
+    fs,
+    racingFs,
+    arm: (file: string) => {
+      target = file;
+    },
+  };
+});
 
 const layerServerSettings = (policy?: ManagedPolicyDocument) =>
   ServerSettingsModule.layer.pipe(
@@ -578,28 +605,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
   it.effect("reports a conflict if an external edit lands while a save is staged", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const replacement = '{"sealedConnections":"only"}';
-      let target: string | undefined;
-      const racingFs = FileSystem.FileSystem.of({
-        ...fs,
-        makeTempDirectory: (options) =>
-          fs.makeTempDirectory(options).pipe(
-            Effect.tap(() => {
-              if (target === undefined || options?.directory !== path.dirname(target))
-                return Effect.void;
-              const file = target;
-              target = undefined;
-              return fs.writeFileString(file, replacement);
-            }),
-          ),
-      });
+      const { fs, racingFs, arm } = yield* stagedSettingsEdit(replacement);
       yield* Effect.gen(function* () {
         const { settingsPath } = yield* ServerConfig.ServerConfig;
         const service = yield* ServerSettingsModule.ServerSettingsService;
         yield* fs.writeFileString(settingsPath, '{"sealedConnections":"on"}');
-        target = settingsPath;
+        arm(settingsPath);
         const error = yield* Effect.flip(service.updateSettings({ defaultAutoPull: true }));
         assert.equal(error.operation, "write-file");
         assert.include(error.message, "Try again");
@@ -1968,6 +1980,54 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isTrue(Option.isNone(yield* secrets.get("bitbucket-access-token")));
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
+  it.effect.each(["inline", "legacy"] as const)(
+    "rolls back a rejected %s secret migration before retrying a redacted file",
+    (kind) =>
+      Effect.gen(function* () {
+        const name = (field: string) =>
+          sourceControlHostSecretName({ kind: "bitbucket", field, serverHost: null });
+        const encoder = new TextEncoder();
+        const saved = JSON.stringify({
+          sourceControlHosts: { bitbucket: { accessToken: SECRET_REDACTED } },
+        });
+        const { fs, racingFs, arm } = yield* stagedSettingsEdit(saved);
+        yield* Effect.gen(function* () {
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          yield* store.set(name("accessToken"), encoder.encode("previous"));
+          if (kind === "legacy") {
+            yield* store.set("bitbucket-access-token", encoder.encode("replacement"));
+            yield* store.set("bitbucket-api-token", encoder.encode("new"));
+          }
+          const input =
+            kind === "legacy"
+              ? { bitbucket: { accessToken: SECRET_REDACTED, apiToken: SECRET_REDACTED } }
+              : {
+                  sourceControlHosts: {
+                    bitbucket: { accessToken: "replacement", apiToken: "new" },
+                  },
+                };
+          yield* fs.writeFileString(settingsPath, JSON.stringify(input));
+          arm(settingsPath);
+          const loaded = yield* service.getSettings;
+          assert.equal(yield* fs.readFileString(settingsPath), saved);
+          assert.equal(loaded.sourceControlHosts.bitbucket?.accessToken, "previous");
+          assert.deepEqual(
+            Option.getOrThrow(yield* store.get(name("accessToken"))),
+            encoder.encode("previous"),
+          );
+          assert.isTrue(Option.isNone(yield* store.get(name("apiToken"))));
+          if (kind === "legacy") {
+            assert.isTrue(Option.isSome(yield* store.get("bitbucket-access-token")));
+          }
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets()),
+          Effect.provideService(FileSystem.FileSystem, racingFs),
+        );
+      }),
+  );
+
   it.effect("rolls back provider secret changes when the settings file commit fails", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2804,7 +2864,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
-it.effect("publishes edits made before the restored settings watch is registered", () =>
+const checkRestoredSettingsWatch = (settingsEvent: "none" | "early") =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -2812,17 +2872,33 @@ it.effect("publishes edits made before the restored settings watch is registered
     const active = path.join(dotfiles, "active");
     const restored = path.join(dotfiles, "restored");
     const target = path.join(active, "settings.json");
+    const beforeEdit = {
+      responseStreamingMode: "turn",
+      environmentName: "Restored directory",
+    } as const;
+    const afterEdit = {
+      responseStreamingMode: "paragraph",
+      environmentName: "Edited during registration",
+    } as const;
     yield* fs.makeDirectory(active);
     yield* fs.makeDirectory(restored);
     yield* fs.writeFileString(target, `{ "responseStreamingMode": "turn" }`);
-    yield* fs.writeFileString(
-      path.join(restored, "settings.json"),
-      `{ "responseStreamingMode": "turn" }`,
-    );
+    yield* fs.writeFileString(path.join(restored, "settings.json"), JSON.stringify(beforeEdit));
 
     const replaced = yield* Deferred.make<void>();
     const registering = yield* Deferred.make<void>();
+    const settingsUpdated = yield* Deferred.make<void>();
     const allowRegistration = yield* Deferred.make<void>();
+    const eventWhen = (signal: Deferred.Deferred<void>, event: FileSystem.WatchEvent) =>
+      Stream.fromEffect(Deferred.await(signal)).pipe(Stream.as(event), Stream.concat(Stream.never));
+    // Deliver on the test clock so it drains the watcher and any eager debounce.
+    const deliver = Effect.fnUntraced(function* (signal: Deferred.Deferred<void>) {
+      yield* Deferred.succeed(signal, undefined).pipe(
+        Effect.delay(1),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("1 second");
+    });
     const settingsLayer = layerServerSettings().pipe(
       Layer.provide(
         Layer.succeed(
@@ -2832,19 +2908,18 @@ it.effect("publishes edits made before the restored settings watch is registered
             watch: (directory, options) =>
               Stream.unwrap(
                 Effect.gen(function* () {
-                  if (directory === dotfiles) {
-                    options?.onReady?.();
-                    return Stream.fromEffect(Deferred.await(replaced)).pipe(
-                      Stream.as({ _tag: "Create", path: "active" } as const),
-                      Stream.concat(Stream.never),
-                    );
-                  }
-                  if (directory !== active) return fs.watch(directory, options);
-                  if (yield* Deferred.isDone(replaced)) {
+                  if (directory === active && (yield* Deferred.isDone(replaced))) {
                     yield* Deferred.succeed(registering, undefined);
                     yield* Deferred.await(allowRegistration);
                   }
                   options?.onReady?.();
+                  if (directory === dotfiles) {
+                    return eventWhen(replaced, { _tag: "Create", path: "active" });
+                  }
+                  // A native event for the settings symlink can otherwise race the target reload.
+                  if (directory !== active && settingsEvent === "early") {
+                    return eventWhen(settingsUpdated, { _tag: "Update", path: "settings.json" });
+                  }
                   return Stream.never;
                 }),
               ),
@@ -2862,25 +2937,34 @@ it.effect("publishes edits made before the restored settings watch is registered
 
       yield* fs.rename(active, path.join(dotfiles, "previous"));
       yield* fs.rename(restored, active);
-      // Deliver the event on the test clock so it drains the watcher and any eager debounce.
-      yield* Deferred.succeed(replaced, undefined).pipe(
-        Effect.delay(1),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 second");
+      yield* deliver(replaced);
       yield* Deferred.await(registering);
       yield* service.withSettingsSnapshot(() => Effect.void);
-      yield* fs.writeFileString(target, `{ "responseStreamingMode": "paragraph" }`);
-      yield* Deferred.succeed(allowRegistration, undefined).pipe(
-        Effect.delay(1),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 second");
+      if (settingsEvent === "early") {
+        yield* deliver(settingsUpdated);
+        assert.deepInclude(Option.getOrThrow(yield* Stream.runHead(changes)), beforeEdit);
+      }
+      yield* fs.writeFileString(target, JSON.stringify(afterEdit));
+      yield* deliver(allowRegistration);
 
-      const published = yield* changes.pipe(Stream.runHead);
-      assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
-    }).pipe(Effect.provide(settingsLayer));
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      assert.deepInclude(Option.getOrThrow(yield* Stream.runHead(changes)), afterEdit);
+      assert.deepInclude(yield* service.getSettings, afterEdit);
+    }).pipe(
+      Effect.provide(settingsLayer),
+      Effect.provideService(DirectoryWatchBackend, {
+        ...DirectoryWatchBackend.defaultValue(),
+        watch: () => ({ on: () => undefined, close: () => undefined }),
+      }),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+it.effect("publishes edits made before the restored settings watch is registered", () =>
+  checkRestoredSettingsWatch("none"),
+);
+
+it.effect(
+  "publishes an early settings event then the edit made during restored watch registration",
+  () => checkRestoredSettingsWatch("early"),
 );
 
 it.effect(

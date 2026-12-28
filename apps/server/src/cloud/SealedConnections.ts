@@ -95,23 +95,35 @@ const apps = Effect.fn("SealedConnections.apps")(function* (args: ReadonlyArray<
  * it, so callers must not hand it to a client that reaches them by way of the server between.
  */
 export const createLink = Effect.fn("SealedConnections.createLink")(function* (input: {
-  readonly mode: SealedConnectionsMode;
+  readonly readMode: Effect.Effect<SealedConnectionsMode, ServerSettingsError>;
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
 }) {
-  if (input.mode === "off") return unavailable("off");
+  if ((yield* input.readMode) === "off") return unavailable("off");
   const invite = yield* apps(["invite"]);
   if (Result.isFailure(invite)) return unavailable(invite.failure);
+  if ((yield* input.readMode) === "off") return unavailable("off");
   const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-  const issued = yield* environmentAuth.createPairingLink({
-    scopes: input.scopes ?? AuthStandardClientScopes,
-    subject: "one-time-token",
-    ttl: LINK_LASTS,
-  });
-  return {
-    type: "link" as const,
-    link: buildSealedPairingLink(invite.success, issued.credential),
-    expiresAt: issued.expiresAt,
-  };
+  // An opt-out can also complete while the one-time credential is being stored.
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const issued = yield* environmentAuth.createPairingLink({
+        scopes: input.scopes ?? AuthStandardClientScopes,
+        subject: "one-time-token",
+        ttl: LINK_LASTS,
+      });
+      const current = yield* Effect.exit(restore(input.readMode));
+      if (current._tag === "Failure" || current.value === "off") {
+        yield* environmentAuth.revokePairingLink(issued.id);
+        if (current._tag === "Failure") return yield* Effect.failCause(current.cause);
+        return unavailable("off");
+      }
+      return {
+        type: "link" as const,
+        link: buildSealedPairingLink(invite.success, issued.credential),
+        expiresAt: issued.expiresAt,
+      };
+    }),
+  );
 });
 
 const unavailable = (reason: SealedLinkUnavailableReason) =>

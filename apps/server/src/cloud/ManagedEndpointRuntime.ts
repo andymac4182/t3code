@@ -1301,6 +1301,39 @@ export const make = Effect.gen(function* () {
       providerKind === "t3_relay"
         ? (settingsChange?.choice ?? (yield* readSealedChoice))
         : Result.succeed(RelayConnector.UNSEALED);
+    if (active?.configKey === nextConfigKey) {
+      const isRunning =
+        settingsChange?.running === active ||
+        (yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false)));
+      const restored =
+        !isRunning && active.providerKind === "cloudflare_tunnel"
+          ? yield* restoreSupersededConnector(active)
+          : null;
+      const kept = isRunning ? active : restored;
+      // Until the supervisor clears the exited child it owns the restart and its delay.
+      if (!kept) {
+        return {
+          status: "failed",
+          providerKind,
+          failure: "spawn-failed",
+          reason: "Relay client exited. Waiting for its scheduled restart.",
+          ...tunnelIdentity(config),
+        } satisfies CloudManagedEndpointRuntimeStatus;
+      }
+      if (
+        kept.providerKind !== "t3_relay" ||
+        (Result.isSuccess(choice) &&
+          kept.sealed.mode === choice.success.mode &&
+          kept.sealed.listen === choice.success.listen)
+      ) {
+        return {
+          status: "running",
+          providerKind,
+          pid: Number(kept.child.pid),
+          ...tunnelIdentity(kept.config),
+        } satisfies CloudManagedEndpointRuntimeStatus;
+      }
+    }
     if (Result.isFailure(choice)) {
       // Keep a running sealed-only connector for this tunnel, but don't certify a new start.
       if (
@@ -1319,28 +1352,6 @@ export const make = Effect.gen(function* () {
       } satisfies CloudManagedEndpointRuntimeStatus;
     }
     const sealed = choice.success;
-    if (
-      active?.configKey === nextConfigKey &&
-      (active.providerKind !== "t3_relay" ||
-        (active.sealed.mode === sealed.mode && active.sealed.listen === sealed.listen))
-    ) {
-      const isRunning =
-        settingsChange?.running === active ||
-        (yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false)));
-      const restored =
-        !isRunning && active.providerKind === "cloudflare_tunnel"
-          ? yield* restoreSupersededConnector(active)
-          : null;
-      const kept = isRunning ? active : restored;
-      if (kept) {
-        return {
-          status: "running",
-          providerKind,
-          pid: Number(kept.child.pid),
-          ...tunnelIdentity(kept.config),
-        } satisfies CloudManagedEndpointRuntimeStatus;
-      }
-    }
 
     yield* stopActive;
 

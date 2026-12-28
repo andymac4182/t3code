@@ -5,10 +5,11 @@ import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
-import { ServerSettings } from "@t3tools/contracts/settings";
+import { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
@@ -21,22 +22,36 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { runCliWith } from "../binCli.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "../cloud/CliState.ts";
+import * as SealedConnections from "../cloud/SealedConnections.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
+import { tryLockSettingsTarget } from "../settingsFileLock.ts";
+import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
 import { acquireRelayClientForLink } from "./connect.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
+
+const decodeSettings = Schema.decodeEffect(Schema.fromJsonString(ServerSettings));
+const isSettingsError = Schema.is(ServerSettingsError);
 
 const managedExecutable = {
   status: "available",
@@ -100,6 +115,41 @@ it.effect("asks for no cloudflared download when a relay connector is configured
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, TestConsole.layer))(
   "t3 connect encryption",
   (it) => {
+    const settingsDependencies = Layer.mergeAll(
+      ServerSecretStore.layer,
+      ManagedPolicy.layerTest(),
+      Layer.fresh(SqlitePersistence.layerMemory),
+    );
+    const settingsLayer = ServerSettingsModule.layer.pipe(Layer.provide(settingsDependencies));
+    const invitation = (beforeReply: Effect.Effect<void>) =>
+      Layer.mergeAll(
+        Layer.succeed(SpawnExecutableResolution, () => "test-connector"),
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) return yield* Effect.die("pipeline");
+              assert.deepEqual(command.args.slice(0, 2), ["apps", "invite"]);
+              yield* beforeReply;
+              const code = ChildProcessSpawner.ExitCode(0);
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(code),
+                exitStatus: Effect.succeed({ _tag: "Exited", code }),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.make(new TextEncoder().encode("test-invitation")),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              });
+            }),
+          ),
+        ),
+      );
     const setup = Effect.fnUntraced(function* (
       location: "canonical" | "linked" | "default" = "default",
     ) {
@@ -145,9 +195,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
     it.effect("opts into listen ask only with encryption enabled and can turn it off", () =>
       Effect.gen(function* () {
         const { fs, settingsPath, run } = yield* setup();
-        const saved = fs
-          .readFileString(settingsPath)
-          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))));
+        const saved = fs.readFileString(settingsPath).pipe(Effect.flatMap(decodeSettings));
         assert.isTrue(yield* Effect.isFailure(run("listen", "ask")));
         assert.isFalse(yield* fs.exists(settingsPath));
         yield* run("set", "only");
@@ -165,6 +213,87 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
         yield* run("set", "off");
         assert.equal((yield* saved).sealedConnections, "off");
       }),
+    );
+
+    it.effect.each(["off", "deleted"] as const)(
+      "withholds a pending invitation after a settings change (%s)",
+      (state) =>
+        Effect.gen(function* () {
+          const { fs, settingsPath, run } = yield* setup();
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          const started = yield* Deferred.make<boolean>();
+          const resume = yield* Deferred.make<void>();
+          const pending = yield* run("link").pipe(
+            Effect.provide(
+              invitation(
+                Deferred.succeed(started, true).pipe(Effect.andThen(Deferred.await(resume))),
+              ),
+            ),
+            Effect.ensuring(Deferred.succeed(started, false)),
+            Effect.forkChild,
+          );
+          assert.isTrue(yield* Deferred.await(started));
+          const change = state === "off" ? run("set", "off") : fs.remove(settingsPath);
+          yield* change.pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+          const error = yield* Effect.flip(Fiber.join(pending));
+          if (state === "off") assert.include(String(error), "Encrypted connections are off");
+          else assert.isTrue(isSettingsError(error));
+          assert.notInclude((yield* TestConsole.logLines).join("\n"), "test-invitation");
+        }),
+    );
+
+    it.effect.each(["off", "unreadable", "enabled"] as const)(
+      "rechecks pending pairing before publication (%s)",
+      (state) =>
+        Effect.gen(function* () {
+          const { fs, baseDir, settingsPath, run } = yield* setup();
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          const issued = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const server = Layer.mergeAll(
+            settingsLayer,
+            EnvironmentAuth.layer.pipe(
+              Layer.provide(settingsDependencies),
+              Layer.provide(ServerEnvironment.layerIdentity),
+            ),
+            ProcessRunner.layer,
+          ).pipe(
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+            Layer.provideMerge(invitation(Effect.void)),
+          );
+          yield* Effect.gen(function* () {
+            const settings = yield* ServerSettingsModule.ServerSettingsService;
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            const pending = yield* SealedConnections.createLink({
+              readMode: SealedConnections.chosenMode(settings),
+            }).pipe(
+              Effect.provideService(EnvironmentAuth.EnvironmentAuth, {
+                ...auth,
+                createPairingLink: (input) =>
+                  auth.createPairingLink(input).pipe(
+                    Effect.tap(() => Deferred.succeed(issued, undefined)),
+                    Effect.tap(() => Deferred.await(resume)),
+                  ),
+              }),
+              Effect.ensuring(Deferred.succeed(issued, undefined)),
+              Effect.forkChild,
+            );
+            yield* Deferred.await(issued);
+            yield* Effect.gen(function* () {
+              assert.lengthOf(yield* auth.listPairingLinks(), 1);
+              if (state === "off") yield* run("set", "off");
+              if (state === "unreadable") yield* fs.writeFileString(settingsPath, "{");
+            }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+            if (state === "unreadable") {
+              assert.equal((yield* Effect.flip(Fiber.join(pending)))._tag, "ServerSettingsError");
+            } else {
+              const result = yield* Fiber.join(pending);
+              if (state === "off") assert.deepEqual(result, { type: "unavailable", reason: "off" });
+              else assert.equal(result.type, "link");
+            }
+            assert.lengthOf(yield* auth.listPairingLinks(), state === "enabled" ? 1 : 0);
+          }).pipe(Effect.provide(server));
+        }),
     );
 
     it.effect.each(["canonical", "linked"] as const)(
@@ -217,6 +346,88 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
         }),
     );
 
+    it.effect("follows a repointed userdata link and a later listen off edit", () =>
+      Effect.gen(function* () {
+        const { fs, baseDir, directory, settingsPath, run } = yield* setup("linked");
+        const path = yield* Path.Path;
+        const second = path.join(baseDir, "second");
+        yield* fs.makeDirectory(path.join(second, "secrets"), { recursive: true });
+        const original = '{"sealedConnections":"only","sealedConnectionsListen":"ask"}';
+        yield* fs.writeFileString(settingsPath, original);
+        yield* fs.writeFileString(
+          path.join(second, "settings.json"),
+          '{"sealedConnections":"only","sealedConnectionsListen":"127.0.0.1:7443"}',
+        );
+        const canonical = yield* fs.realPath(second);
+        const watchingSecond = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void>();
+        const edited = yield* Deferred.make<void>();
+        const deliver = Effect.fnUntraced(function* (signal: Deferred.Deferred<void>) {
+          yield* Deferred.succeed(signal, undefined).pipe(
+            Effect.delay(1),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* TestClock.adjust(200);
+        });
+        const silentFs = FileSystem.FileSystem.of({
+          ...fs,
+          watch: (folder, options) =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const current = yield* fs.realPath(folder);
+                if (current === canonical) {
+                  yield* Deferred.succeed(watchingSecond, undefined);
+                  yield* Deferred.await(ready);
+                }
+                options?.onReady?.();
+                if (current !== canonical) return Stream.never;
+                return Stream.fromEffect(Deferred.await(edited)).pipe(
+                  Stream.as({ _tag: "Update", path: "settings.json" } as const),
+                  Stream.concat(Stream.never),
+                );
+              }),
+            ),
+        });
+        const server = settingsLayer.pipe(
+          Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          yield* service.start;
+          const changes = yield* service.subscribeConnectionChanges;
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "ask");
+          NodeFS.unlinkSync(directory);
+          NodeFS.symlinkSync(
+            second,
+            directory,
+            (yield* HostProcess.Platform) === "win32" ? "junction" : "dir",
+          );
+          yield* TestClock.adjust("1 second");
+          yield* Deferred.await(watchingSecond);
+          yield* deliver(ready);
+          yield* Stream.runHead(changes);
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "127.0.0.1:7443");
+
+          yield* run("listen", "off");
+          yield* deliver(edited);
+          yield* Stream.runHead(changes);
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "");
+          assert.equal((yield* service.getConnectionSettings).sealedConnections, "only");
+          assert.equal(
+            yield* fs.readFileString(path.join(baseDir, "storage", "settings.json")),
+            original,
+          );
+        }).pipe(
+          Effect.provide(server),
+          Effect.provideService(FileSystem.FileSystem, silentFs),
+          Effect.provideService(DirectoryWatchBackend, {
+            ...DirectoryWatchBackend.defaultValue(),
+            watch: () => ({ on: () => undefined, close: () => undefined }),
+          }),
+        );
+      }),
+    );
+
     it.effect.each([
       { first: "server", operation: "update" },
       { first: "CLI", operation: "update" },
@@ -237,7 +448,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
           const canonical = yield* fs.realPath(directory);
           const target = path.join(canonical, "settings.json");
           const serverPath = linkFile ? path.join(baseDir, "linked-settings.json") : target;
-          const lockPath = path.join(canonical, ".settings.json.lock");
+          const probe = Effect.scoped(tryLockSettingsTarget(target)).pipe(
+            Effect.provideService(Path.Path, path),
+          );
           const config = yield* ServerConfig.ServerConfig.pipe(
             Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
           );
@@ -264,17 +477,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
               fs.realPath(file).pipe(
                 Effect.tap((resolved) =>
                   Effect.gen(function* () {
-                    if (resolved === canonical && (yield* Deferred.isDone(paused))) {
-                      yield* Deferred.succeed(competing, yield* fs.exists(lockPath));
+                    if (
+                      resolved === canonical &&
+                      (yield* Deferred.isDone(paused)) &&
+                      !(yield* Deferred.isDone(competing))
+                    ) {
+                      const result = yield* Effect.result(probe);
+                      yield* Deferred.succeed(
+                        competing,
+                        result._tag === "Failure" && result.failure.reason === "busy",
+                      );
                     }
                   }),
                 ),
               ),
           });
-          const server = ServerSettingsModule.layer.pipe(
-            Layer.provide(ServerSecretStore.layer),
-            Layer.provide(ManagedPolicy.layerTest()),
-            Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+          const server = settingsLayer.pipe(
             Layer.provide(ServerConfig.layer({ ...config, settingsPath: serverPath })),
           );
           yield* Effect.gen(function* () {
@@ -296,10 +514,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
             const held = yield* Deferred.await(competing);
             yield* Deferred.succeed(resume, undefined);
             yield* Fiber.join(firstWrite);
+            yield* TestClock.adjust("1 second");
             yield* Fiber.join(secondWrite);
-            const saved = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))(
-              yield* fs.readFileString(settingsPath),
-            );
+            const saved = yield* decodeSettings(yield* fs.readFileString(settingsPath));
             assert.equal(saved.sealedConnections, "only");
             if (operation !== "migration") assert.isTrue(saved.defaultAutoPull);
             if (operation !== "update") {
@@ -309,7 +526,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
               );
             }
             assert.isTrue(held);
-            assert.isFalse(yield* fs.exists(lockPath));
+            yield* probe;
             if (linkFile) assert.equal(yield* fs.readLink(serverPath), target);
           }).pipe(Effect.provide(server), Effect.provideService(FileSystem.FileSystem, racingFs));
         }),
