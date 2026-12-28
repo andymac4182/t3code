@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- watches the desktop's interfaces below the Effect runtime.
+// oxlint-disable effecttsgo/global-date, effecttsgo/global-timers -- watches the desktop's interfaces below the Effect runtime.
 import * as NodeOS from "node:os";
 
 /** More than a computer has, and as many as a machine reads. */

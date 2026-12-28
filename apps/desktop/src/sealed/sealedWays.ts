@@ -23,7 +23,7 @@ export interface Way {
   readonly connection: SealedConnection;
   readonly direct: boolean;
   /** A temporary offer must still be current when this way takes over. */
-  readonly current?: () => boolean;
+  readonly offerCurrent?: () => boolean;
 }
 
 /** The first address that admits this app to HTTP/2. The others are given up. */
@@ -50,11 +50,21 @@ export async function openDirectWay(
         return (won ??= {
           connection,
           direct: true,
-          ...(fixed ? {} : { current: candidate.current }),
+          ...(fixed ? {} : { offerCurrent: candidate.current }),
         });
       }),
     );
   } catch (error) {
+    // An authenticated refusal still tells a direct-only client what happened to its invitation.
+    if (error instanceof AggregateError) {
+      for (const cause of error.errors) {
+        if (
+          cause instanceof SealedConnectionError &&
+          (cause.failure === "link-invalid" || cause.failure === "not-approved")
+        )
+          throw cause;
+      }
+    }
     // Another machine can have the address on this network, and then it has another key. That says
     // nothing about ours, unlike a server that finds it by its name.
     throw new SealedConnectionError("unreachable", error);
