@@ -1921,6 +1921,56 @@ it.each(["sockets", "requests"])(
   },
 );
 
+it.each(["one waiter", "first cancelled", "last cancelled", "probe expired"])(
+  "an idle socket prewarm shares its first fixed probe after relay loss with %s",
+  async (outcome) => {
+    const network = setup("1");
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const app = await client(relay.address, false);
+    const opening = app.open();
+    const lanes = [await relay.connect(), await relay.connect()];
+    for (const lane of lanes) lane.welcome();
+    await opening;
+    // Learn the address only after HTTP opens, leaving the idle socket without SETTINGS.
+    network.addresses = [B];
+    vi.advanceTimersByTime(2_000);
+    const discovery = await relay.connect();
+    discovery.welcome({ direct: [direct.address] });
+    await discovery.closed;
+    const probes = [await direct.connect(), await direct.connect()];
+    for (const probe of probes) probe.welcome();
+    vi.advanceTimersByTime(2_000);
+    const duplicate = direct.next().then((attempt) => {
+      attempt.drop();
+      return "duplicate";
+    });
+    const abandoned = outcome === "first cancelled" ? await pendingCaller(app, true) : undefined;
+    const joined = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+    const socket = upgrade(app.port);
+    await joined;
+    await abandoned?.cancel();
+    for (const lane of lanes) lane.drop();
+    await Promise.all(app.closed.slice(0, 2));
+    // Only the socket probe has a waiter. Identify it without relying on connection order.
+    const unused = await Promise.race(probes.map((probe) => probe.closed.then(() => probe)));
+    const kept = probes.find((probe) => probe !== unused);
+    NodeAssert.ok(kept);
+    vi.advanceTimersByTime(1_900);
+    const cancelled = outcome === "last cancelled";
+    const expired = outcome === "probe expired";
+    if (cancelled) socket.cancel();
+    else if (expired) vi.advanceTimersByTime(100);
+    else kept.admit();
+    if (cancelled || expired) await kept.closed;
+    const expected = cancelled || expired ? "lost" : "direct";
+    NodeAssert.equal(await Promise.race([socket.message, duplicate]), expected);
+    NodeAssert.equal(direct.attempts(), 2);
+    NodeAssert.deepEqual(relay.submitted, []);
+    NodeAssert.deepEqual(direct.submitted, expected === "direct" ? ["CONNECT /socket"] : []);
+  },
+);
+
 it("a retry shares the read's original deadline without expiring a later caller", async () => {
   const network = setup();
   const relay = await peer("relay");
