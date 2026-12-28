@@ -911,6 +911,51 @@ it("a second withdrawal during relay recovery cannot start a third selection", a
   NodeAssert.deepEqual(app.addresses.get(), [latest.address]);
 });
 
+it.each(["requests", "sockets"] as const)(
+  "direct-first recovery also tries the added address with %s admitted first",
+  async (first) => {
+    setup();
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const retained = await peer("direct");
+    const added = await peer("direct");
+    const app = await client(relay.address, true, [direct.address]);
+    const original = await app.pair(direct, { direct: [direct.address, retained.address] });
+    const socket = upgrade(app.port);
+    const sockets = [await direct.connect(), await retained.connect()] as const;
+    original.drop();
+    await app.closed[0];
+    const write = localRequest(app.port, "POST", "/once");
+    const requests = [await direct.connect(), await retained.connect()] as const;
+    vi.advanceTimersByTime(250);
+    const pending = [await relay.next(), await relay.next()];
+    const [winner, competing] = first === "requests" ? requests : sockets;
+    const [withdrawn, kept] = first === "requests" ? sockets : requests;
+    withdrawn.welcome();
+    kept.welcome();
+    winner.welcome({ direct: [retained.address, added.address] });
+    winner.admit();
+    await Promise.all([competing.closed, withdrawn.closed]);
+    vi.advanceTimersByTime(250);
+    const next = await added.connect();
+    next.welcome();
+    next.admit();
+    NodeAssert.equal(await write.status, 200);
+    NodeAssert.equal(await socket.message, "direct");
+    await Promise.all([kept.closed, ...pending.map((lane) => lane.closed)]);
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.equal(retained.attempts(), 2);
+    NodeAssert.deepEqual(direct.submitted, [
+      first === "requests" ? "POST /once" : "CONNECT /socket",
+    ]);
+    NodeAssert.deepEqual(added.submitted, [
+      first === "requests" ? "CONNECT /socket" : "POST /once",
+    ]);
+    NodeAssert.deepEqual(retained.submitted, []);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
+
 async function mixedReplacement(first: "requests" | "sockets", delay = 1_000) {
   const retained = await peer("direct");
   const added = await peer("direct");

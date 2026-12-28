@@ -355,9 +355,14 @@ export async function openSealedGateway(
     if (current !== undefined && !current.pending?.stop.signal.aborted) return current;
     const probes = new AbortController();
     const preferred = mode !== "replacement" && serverFirst();
+    const changing =
+      (mode === "both" || mode === "single") &&
+      (preferred || (options.machine.hostname !== "" && addresses.get().length > 0));
+    const changed = changing ? Promise.withResolvers<void>() : undefined;
     const pending: Opening["pending"] =
-      preferred || mode === "replacement" ? { stop: new AbortController(), waiters: 0 } : undefined;
-    const changed = preferred && mode !== "retry" ? Promise.withResolvers<void>() : undefined;
+      preferred || changed || mode === "replacement"
+        ? { stop: new AbortController(), waiters: 0 }
+        : undefined;
     const connection = known(
       lane,
       pending && AbortSignal.any([lifetime.signal, pending.stop.signal]),
@@ -378,6 +383,8 @@ export async function openSealedGateway(
       if (pending && changed) {
         original = selected;
         pending.changed = () => {
+          if (pending.waiters === 0) return;
+          if (!preferred && !original.some((dial) => !dial.signal.aborted)) return;
           if (addresses.get().some(untried)) changed.resolve();
         };
       }
@@ -399,7 +406,8 @@ export async function openSealedGateway(
             connection,
             candidates,
             (better) => improve(lane, opening, better),
-            preferred && {
+            preferred,
+            {
               deadline,
               ...(changed ? { replacement: { changed: changed.promise, select } } : {}),
             },
@@ -440,12 +448,15 @@ export async function openSealedGateway(
   ) => {
     // Callers sharing a dial keep their own deadlines across retries.
     const deadline = Date.now() + OPEN_TIMEOUT_MS;
-    let opening = open(lane, deadline);
-    if (opening.pending) opening.pending.waiters++;
+    const join = (next: Opening) => {
+      if (next.pending && ++next.pending.waiters === 1 && next.fixedRevision !== fixedRevision)
+        next.pending.changed?.();
+      return next;
+    };
+    let opening = join(open(lane, deadline));
     const move = (next: Opening) => {
       if (opening.pending) opening.pending.waiters--;
-      opening = next;
-      if (opening.pending) opening.pending.waiters++;
+      opening = join(next);
     };
     const cancelled = Promise.withResolvers<never>();
     let stopped = false;
