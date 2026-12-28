@@ -355,14 +355,22 @@ export async function openSealedGateway(
     if (current !== undefined && !current.pending?.stop.signal.aborted) return current;
     const probes = new AbortController();
     const preferred = mode !== "replacement" && serverFirst();
+    const changing =
+      (mode === "both" || mode === "single") &&
+      (preferred || (options.machine.hostname !== "" && addresses.get().length > 0));
+    const changed = changing ? Promise.withResolvers<void>() : undefined;
     const pending: Opening["pending"] =
-      preferred || mode === "replacement" ? { stop: new AbortController(), waiters: 0 } : undefined;
-    const changed = preferred && mode !== "retry" ? Promise.withResolvers<void>() : undefined;
+      preferred || changed || mode === "replacement"
+        ? { stop: new AbortController(), waiters: 0 }
+        : undefined;
     const connection = known(
       lane,
       pending && AbortSignal.any([lifetime.signal, pending.stop.signal]),
     );
     let revision = fixedRevision;
+    let original: readonly DirectAddress[] = [];
+    const untried = (address: string) =>
+      !original.some((dial) => dial.address === address && !dial.signal.aborted);
     const candidates = () => {
       // A prewarmed relay with no waiter need not start another connection.
       if (preferred && pending?.waiters === 0) {
@@ -371,15 +379,24 @@ export async function openSealedGateway(
       }
       // A server-first fallback may see a newer list than the one at the start of TLS.
       revision = fixedRevision;
-      if (pending && changed) pending.changed = changed.resolve;
-      return directAddresses(probes.signal);
+      const selected = directAddresses(probes.signal);
+      if (pending && changed) {
+        original = selected;
+        pending.changed = () => {
+          if (pending.waiters === 0) return;
+          if (!preferred && !original.some((dial) => !dial.signal.aborted)) return;
+          if (addresses.get().some(untried)) changed.resolve();
+        };
+      }
+      return selected;
     };
     const fixed = () =>
       directAddresses(probes.signal).filter((candidate) => candidate.fixedRevision !== undefined);
     const select = () => {
-      opening.reselected = true;
+      const added = fixed().filter(({ address }) => untried(address));
+      if (added.length > 0) opening.reselected = true;
       revision = fixedRevision;
-      return fixed();
+      return added;
     };
     // The relay already failed. A new fixed list gives this lane one direct attempt.
     const dial =
@@ -389,7 +406,8 @@ export async function openSealedGateway(
             connection,
             candidates,
             (better) => improve(lane, opening, better),
-            preferred && {
+            preferred,
+            {
               deadline,
               ...(changed ? { replacement: { changed: changed.promise, select } } : {}),
             },
@@ -430,12 +448,15 @@ export async function openSealedGateway(
   ) => {
     // Callers sharing a dial keep their own deadlines across retries.
     const deadline = Date.now() + OPEN_TIMEOUT_MS;
-    let opening = open(lane, deadline);
-    if (opening.pending) opening.pending.waiters++;
+    const join = (next: Opening) => {
+      if (next.pending && ++next.pending.waiters === 1 && next.fixedRevision !== fixedRevision)
+        next.pending.changed?.();
+      return next;
+    };
+    let opening = join(open(lane, deadline));
     const move = (next: Opening) => {
       if (opening.pending) opening.pending.waiters--;
-      opening = next;
-      if (opening.pending) opening.pending.waiters++;
+      opening = join(next);
     };
     const cancelled = Promise.withResolvers<never>();
     let stopped = false;

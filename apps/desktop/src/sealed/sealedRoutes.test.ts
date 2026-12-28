@@ -598,21 +598,25 @@ async function missedDirectPing(flag?: string, retained?: string) {
   return { app, direct, relay, network };
 }
 
-async function recoverBoth(method: string, flag?: string, retained?: string) {
-  const state = await missedDirectPing(flag, retained);
+async function recoverBoth(method: string, options: { flag?: string; setupMs?: number } = {}) {
+  const state = await missedDirectPing(options.flag);
   const { app, relay } = state;
+  state.network.relaySetupMs = options.setupMs ?? 0;
   const requested = NodeEvents.EventEmitter.once(app.listener, "request");
   const upgraded = NodeEvents.EventEmitter.once(app.listener, "upgrade");
   const request = localRequest(app.port, method, "/once");
+  await requested;
   const socket = upgrade(app.port);
-  await Promise.all([requested, upgraded]);
+  await upgraded;
   const pending = [await relay.next(), await relay.next()];
   return { ...state, request, socket, pending };
 }
 
-it("a silent preferred relay leaves time for one direct submission on each live lane", async () => {
-  const { direct, relay, network, request, socket, pending } = await recoverBoth("POST");
-  vi.advanceTimersByTime(11_000);
+it("a silent preferred relay leaves time for one direct submission per lane including setup", async () => {
+  const { direct, relay, network, request, socket, pending } = await recoverBoth("POST", {
+    setupMs: 250,
+  });
+  vi.advanceTimersByTime(11_000 - network.relayDials * network.relaySetupMs);
   const candidates = [await direct.connect(), await direct.connect()];
   for (const candidate of candidates) {
     NodeAssert.equal("here" in candidate.hello, false);
@@ -630,12 +634,51 @@ it("a silent preferred relay leaves time for one direct submission on each live 
   NodeAssert.equal(network.relayDials, 2);
 });
 
+it.each(["hello", "welcome"])(
+  "a preferred relay stalled after %s keeps the direct fallback available",
+  async (stage) => {
+    const { app, direct, relay, request, socket, pending } = await recoverBoth("POST");
+    const opening = app.open();
+    for (const attempt of pending) {
+      const lane = await attempt.accept();
+      NodeAssert.equal("here" in lane.hello, false);
+      if (stage === "welcome") lane.welcome({ direct: [], tickets: ["s".repeat(22)] });
+    }
+    vi.advanceTimersByTime(11_000);
+    for (const lane of [await direct.connect(), await direct.connect()]) {
+      lane.welcome();
+      lane.admit();
+    }
+    await opening;
+    await Promise.all(pending.map((attempt) => attempt.closed));
+    NodeAssert.equal(await request.status, 200);
+    NodeAssert.equal(await socket.message, "direct");
+    NodeAssert.deepEqual(direct.submitted.sort(), ["CONNECT /socket", "POST /once"]);
+    NodeAssert.deepEqual(relay.submitted, []);
+    NodeAssert.deepEqual(app.addresses.get(), [direct.address]);
+    NodeAssert.deepEqual(app.tickets, []);
+  },
+);
+
+it("an authenticated refusal on the preferred relay stops the fallback", async () => {
+  const { app, direct, relay } = await missedDirectPing();
+  const refused = NodeAssert.rejects(app.open(), { failure: "not-approved" });
+  for (const lane of [await relay.connect(), await relay.connect()]) {
+    lane.welcome({ answer: "refused", why: "not_approved" });
+    await lane.closed;
+  }
+  await refused;
+  vi.advanceTimersByTime(15_000);
+  NodeAssert.equal(direct.attempts(), 1);
+  NodeAssert.deepEqual(relay.submitted, []);
+});
+
 it.each([false, true])(
   "the preferred relay wins with direct admission pending=%s",
   async (late) => {
     const { app, direct, relay, request, socket, pending } = await recoverBoth(
       "POST",
-      late ? "1" : undefined,
+      late ? { flag: "1" } : {},
     );
     vi.advanceTimersByTime(late ? 11_000 : 10_900);
     const candidates = late ? [await direct.connect(), await direct.connect()] : [];
@@ -661,25 +704,35 @@ it.each([false, true])(
   },
 );
 
-it("a relay-first read retry reserves direct admission inside the original deadline", async () => {
-  const { network, direct, relay, request, socket, pending } = await recoverBoth("GET");
-  vi.advanceTimersByTime(9_000);
-  for (const attempt of pending) attempt.drop();
-  for (const attempt of [await direct.next(), await direct.next()]) attempt.drop();
-  NodeAssert.equal(await socket.message, "lost");
-  const retry = await relay.next();
-  vi.advanceTimersByTime(2_000);
-  const admitted = await direct.connect();
-  admitted.welcome();
-  vi.advanceTimersByTime(3_900);
-  admitted.admit();
-  NodeAssert.equal(await request.status, 200);
-  await retry.closed;
-  NodeAssert.equal(network.relayDials, 3);
-  NodeAssert.equal(direct.attempts(), 4);
-  NodeAssert.deepEqual(direct.submitted, ["GET /once"]);
-  NodeAssert.deepEqual(relay.submitted, []);
-});
+it.each(["admitted", "expired"])(
+  "a relay-first read retry counts setup against the original deadline when %s",
+  async (outcome) => {
+    const { network, direct, relay, request, socket, pending } = await recoverBoth("GET", {
+      setupMs: 250,
+    });
+    vi.advanceTimersByTime(9_000 - network.relayDials * network.relaySetupMs);
+    for (const attempt of pending) attempt.drop();
+    for (const attempt of [await direct.next(), await direct.next()]) attempt.drop();
+    NodeAssert.equal(await socket.message, "lost");
+    const retry = await relay.next();
+    vi.advanceTimersByTime(2_000 - network.relaySetupMs);
+    const backup = await direct.connect();
+    backup.welcome();
+    if (outcome === "expired") {
+      vi.advanceTimersByTime(4_000);
+      await backup.closed;
+    } else {
+      vi.advanceTimersByTime(3_900);
+      backup.admit();
+    }
+    NodeAssert.equal(await request.status, outcome === "expired" ? 502 : 200);
+    await retry.closed;
+    NodeAssert.equal(network.relayDials, 3);
+    NodeAssert.equal(direct.attempts(), 4);
+    NodeAssert.deepEqual(direct.submitted, outcome === "expired" ? [] : ["GET /once"]);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
 
 it("the last cancelled caller stops pending relays before a backup can open", async () => {
   const { app, direct, relay } = await missedDirectPing();
@@ -858,33 +911,92 @@ it("a second withdrawal during relay recovery cannot start a third selection", a
   NodeAssert.deepEqual(app.addresses.get(), [latest.address]);
 });
 
-it("a mixed replacement cancels the withdrawn backup and keeps the retained dial", async () => {
+it.each(["requests", "sockets"] as const)(
+  "direct-first recovery also tries the added address with %s admitted first",
+  async (first) => {
+    setup();
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const retained = await peer("direct");
+    const added = await peer("direct");
+    const app = await client(relay.address, true, [direct.address]);
+    const original = await app.pair(direct, { direct: [direct.address, retained.address] });
+    const socket = upgrade(app.port);
+    const sockets = [await direct.connect(), await retained.connect()] as const;
+    original.drop();
+    await app.closed[0];
+    const write = localRequest(app.port, "POST", "/once");
+    const requests = [await direct.connect(), await retained.connect()] as const;
+    vi.advanceTimersByTime(250);
+    const pending = [await relay.next(), await relay.next()];
+    const [winner, competing] = first === "requests" ? requests : sockets;
+    const [withdrawn, kept] = first === "requests" ? sockets : requests;
+    withdrawn.welcome();
+    kept.welcome();
+    winner.welcome({ direct: [retained.address, added.address] });
+    winner.admit();
+    await Promise.all([competing.closed, withdrawn.closed]);
+    vi.advanceTimersByTime(250);
+    const next = await added.connect();
+    next.welcome();
+    next.admit();
+    NodeAssert.equal(await write.status, 200);
+    NodeAssert.equal(await socket.message, "direct");
+    await Promise.all([kept.closed, ...pending.map((lane) => lane.closed)]);
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.equal(retained.attempts(), 2);
+    NodeAssert.deepEqual(direct.submitted, [
+      first === "requests" ? "POST /once" : "CONNECT /socket",
+    ]);
+    NodeAssert.deepEqual(added.submitted, [
+      first === "requests" ? "CONNECT /socket" : "POST /once",
+    ]);
+    NodeAssert.deepEqual(retained.submitted, []);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
+
+async function mixedReplacement(first: "requests" | "sockets", delay = 1_000) {
   const retained = await peer("direct");
   const added = await peer("direct");
-  const { app, direct, request, socket, pending } = await recoverBoth(
-    "POST",
-    undefined,
-    retained.address,
-  );
-  const [early, silent] = pending;
-  NodeAssert.ok(early && silent);
-  vi.advanceTimersByTime(10_000);
-  early.drop();
-  const winner = await direct.connect();
-  const competing = await retained.connect();
-  vi.advanceTimersByTime(1_000);
+  const { app, direct, relay } = await missedDirectPing(undefined, retained.address);
+  // Leave just the waiting lane on its silent relay before starting the sibling that updates it.
+  const write = () => localRequest(app.port, "POST", "/once");
+  const request = first === "sockets" ? write() : undefined;
+  const socket = first === "requests" ? upgrade(app.port) : undefined;
+  const pending = [await relay.next(), await relay.next()];
+  vi.advanceTimersByTime(11_000);
   const withdrawn = await direct.connect();
   const kept = await retained.connect();
   const stale = { direct: [direct.address, retained.address], tickets: ["a".repeat(22)] };
   withdrawn.welcome(stale);
   kept.welcome(stale);
+  const idle = await Promise.race(pending.map((lane) => lane.closed.then(() => lane)));
+  const silent = pending.find((lane) => lane !== idle);
+  NodeAssert.ok(silent);
+  const status = (request ?? write()).status;
+  const message = (socket ?? upgrade(app.port)).message;
+  (await relay.next()).drop();
+  const winner = await direct.connect();
+  const competing = await retained.connect();
+  vi.advanceTimersByTime(delay);
   const updated = [retained.address, added.address];
   winner.welcome({ direct: updated, tickets: ["b".repeat(22)] });
   winner.admit();
   await Promise.all([competing.closed, withdrawn.closed]);
+  if (first === "requests") NodeAssert.equal(await status, 200);
+  else NodeAssert.equal(await message, "direct");
+  NodeAssert.deepEqual(direct.submitted, [first === "requests" ? "POST /once" : "CONNECT /socket"]);
+  const cancel = () => (request ?? socket)?.cancel();
+  return { app, direct, relay, retained, kept, added, status, message, silent, updated, cancel };
+}
+
+it("a mixed replacement cancels the withdrawn backup and keeps the retained dial", async () => {
+  const { app, direct, retained, kept, added, status, message, silent, updated } =
+    await mixedReplacement("requests");
   kept.admit();
-  NodeAssert.equal(await request.status, 200);
-  NodeAssert.equal(await socket.message, "direct");
+  NodeAssert.equal(await status, 200);
+  NodeAssert.equal(await message, "direct");
   await silent.closed;
   NodeAssert.deepEqual([...direct.submitted, ...retained.submitted].sort(), [
     "CONNECT /socket",
@@ -895,6 +1007,62 @@ it("a mixed replacement cancels the withdrawn backup and keeps the retained dial
   NodeAssert.equal(retained.attempts(), 2);
   NodeAssert.equal(added.attempts(), 0);
 });
+
+it.each(["requests", "sockets"] as const)(
+  "a silent retained address cannot block a new backup with %s admitted first",
+  async (first) => {
+    const late = first === "sockets";
+    const { app, retained, kept, added, relay, status, message, silent, updated } =
+      await mixedReplacement(first, late ? 3_800 : 1_000);
+    if (!late) vi.advanceTimersByTime(250);
+    const next = await added.connect();
+    next.welcome();
+    vi.advanceTimersByTime(late ? 100 : 2_650);
+    next.admit();
+    NodeAssert.equal(await status, 200);
+    NodeAssert.equal(await message, "direct");
+    await Promise.all([kept.closed, silent.closed]);
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.equal(retained.attempts(), 2);
+    NodeAssert.deepEqual(added.submitted, [
+      first === "requests" ? "CONNECT /socket" : "POST /once",
+    ]);
+    NodeAssert.deepEqual(retained.submitted, []);
+    NodeAssert.deepEqual(relay.submitted, []);
+    NodeAssert.deepEqual(app.addresses.get(), updated);
+    NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
+  },
+);
+
+it.each(["retained", "relay", "cancelled"] as const)(
+  "an added address closes without submitting when the outcome is %s",
+  async (outcome) => {
+    const { app, retained, kept, added, relay, message, silent, updated, cancel } =
+      await mixedReplacement("requests");
+    vi.advanceTimersByTime(250);
+    const next = await added.connect();
+    next.welcome({ direct: [], tickets: ["c".repeat(22)] });
+    vi.advanceTimersByTime(2_650);
+    if (outcome === "retained") kept.admit();
+    else if (outcome === "relay") {
+      const late = await silent.accept();
+      late.welcome();
+      late.admit();
+    } else cancel();
+    await next.closed;
+    if (outcome !== "retained") await kept.closed;
+    if (outcome !== "relay") await silent.closed;
+    const expected = { retained: "direct", relay: "relay", cancelled: "lost" };
+    NodeAssert.equal(await message, expected[outcome]);
+    NodeAssert.deepEqual(added.submitted, []);
+    NodeAssert.deepEqual(retained.submitted, outcome === "retained" ? ["CONNECT /socket"] : []);
+    NodeAssert.deepEqual(relay.submitted, outcome === "relay" ? ["CONNECT /socket"] : []);
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.equal(retained.attempts(), 2);
+    NodeAssert.deepEqual(app.addresses.get(), updated);
+    NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
+  },
+);
 
 it("a delayed fallback counts the address revision it actually dialled", async () => {
   const { app, direct, relay, network } = await missedDirectPing();

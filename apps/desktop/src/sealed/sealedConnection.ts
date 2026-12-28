@@ -80,6 +80,8 @@ export interface SealedConnectionOptions {
   readonly signal?: AbortSignal;
   readonly onRelayHello?: () => RelayHello;
   readonly needsWebSockets?: boolean;
+  /** A preferred relay must be usable before it can cancel a direct fallback. */
+  readonly waitForAdmission?: boolean;
 }
 
 export const generateAppKey = (): string =>
@@ -401,7 +403,7 @@ export const openDirectConnection = (
   current?: () => boolean,
 ): Promise<SealedConnection> => openOnce(options, { direct: address, signal, current });
 
-/** Resolves once the far end has proved that it holds the machine's key. */
+/** Resolves after proof of the machine's key, or after admission when racing a fallback. */
 export async function openSealedConnection(
   options: SealedConnectionOptions,
 ): Promise<SealedConnection> {
@@ -456,21 +458,22 @@ async function openOnce(
     const socket = await openTls(carrier, options.machine);
     check();
     const relayHello = way.direct === undefined ? options.onRelayHello?.() : undefined;
-    check();
+    if (relayHello) check();
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));
     let settle!: (said: MachineAbilities | SealedConnectionError) => void;
     const welcomed = new Promise<MachineAbilities>((resolve, reject) => {
       settle = (said) => (said instanceof SealedConnectionError ? reject(said) : resolve(said));
     });
     const clear = () => clearTimeout(timer);
-    if (way.direct === undefined) welcomed.then(clear, clear);
+    const waitForAdmission = way.direct !== undefined || options.waitForAdmission;
+    if (!waitForAdmission) welcomed.then(clear, clear);
     socket.write(hello(options, exported, relayHello?.request?.here));
     http = openHttp(
       new AfterWelcome(socket, settle),
       carrier,
       way.direct === undefined ? undefined : options.onSilence,
     );
-    if (way.direct !== undefined) {
+    if (waitForAdmission) {
       await Promise.all([welcomed, admitted(http, options.needsWebSockets)]);
       check();
       clearTimeout(timer);
