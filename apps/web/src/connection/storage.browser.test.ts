@@ -16,7 +16,7 @@ import * as Testing from "effect/testing";
 import { createElement } from "react";
 import { vi } from "vite-plus/test";
 
-import { render } from "../../test/render";
+import { render, stubGlobal } from "../../test/render";
 import { randomUUID } from "../lib/utils";
 import { makeThreadProjectionFixture } from "../test-fixtures";
 import { BrowserCatalogNotice } from "./BrowserCatalogNotice";
@@ -31,8 +31,8 @@ function requestResult<A>(request: IDBRequest<A>) {
   });
 }
 
-// Keep the actual IndexedDB upgrade queue, transactions and version checks. Redirect only the
-// catalog name so even a failed test cannot leave another test on a different database version.
+// Isolate the catalog and let older builds request their original version. IndexedDB still
+// controls the upgrade queue, transactions and version checks.
 const isolateCatalog = Effect.gen(function* () {
   const handles = yield* Effect.acquireRelease(
     Effect.sync(() => new DisposableStack()),
@@ -44,12 +44,14 @@ const isolateCatalog = Effect.gen(function* () {
     browserCatalogIssue.setState(null);
     indexedDB.deleteDatabase(name);
   });
+  let nextVersion: number | undefined;
   handles.use(
-    vi
-      .spyOn(indexedDB, "open")
-      .mockImplementation((key, version) =>
-        open(key === "t3code:connection-runtime" ? name : key, version),
-      ),
+    vi.spyOn(indexedDB, "open").mockImplementation((key, version) => {
+      if (key !== "t3code:connection-runtime") return open(key, version);
+      const requested = nextVersion ?? version;
+      nextVersion = undefined;
+      return open(name, requested);
+    }),
   );
   const blocked = Promise.withResolvers<void>();
   handles.defer(
@@ -59,6 +61,9 @@ const isolateCatalog = Effect.gen(function* () {
   );
   return {
     open: (version?: number) => open(name, version),
+    openNextAt: (version: number) => {
+      nextVersion = version;
+    },
     blocked: Effect.promise(() => blocked.promise),
     handles,
   };
@@ -141,7 +146,7 @@ describe("IndexedDB catalog upgrade", () => {
       expect(browserCatalogIssue.getState()).toBeNull();
       const updated = yield* Effect.promise(() => requestResult(open()));
       handles.defer(() => updated.close());
-      expect(updated.version).toBe(6);
+      expect(updated.version).toBe(7);
       const stored = Effect.promise(() =>
         requestResult(updated.transaction("catalog").objectStore("catalog").get("document")),
       );
@@ -161,7 +166,7 @@ describe("IndexedDB catalog upgrade", () => {
       expect(JSON.parse(yield* stored)).toEqual({ ...catalog, pinnedEnvironmentIds: ["server"] });
       expect(yield* revision).not.toBe(initial);
 
-      // A second v6 tab can replace a pairing under the same connection ID.
+      // Another tab can replace a pairing under the same connection ID.
       const read = CredentialStore.ConnectionCredentialStore.use((store) => store.get("one"));
       expect(Option.getOrThrow(yield* read).registrationId).toBe("pairing-one");
       const replacement = new DpopConnectionCredential({
@@ -173,6 +178,49 @@ describe("IndexedDB catalog upgrade", () => {
         store.put("one", replacement),
       ).pipe(Effect.provide(Layer.fresh(ConnectionStorage.layer)));
       expect(yield* read).toEqual(Option.some(replacement));
+    }).pipe(Effect.provide(ConnectionStorage.layer)),
+  );
+
+  it.effect("fences a delayed v6 renewal after another tab replaces the pairing", () =>
+    Effect.gen(function* () {
+      const { openNextAt } = yield* isolateCatalog;
+      const old = yield* CredentialStore.ConnectionCredentialStore;
+      const original = new DpopConnectionCredential({
+        accessToken: "old",
+        expiresAtEpochMs: 100,
+        sealedAppKey: "fixture-key",
+        registrationId: "first",
+      });
+      openNextAt(6);
+      yield* old.put("desk", original);
+      expect(yield* old.get("desk")).toEqual(Option.some(original));
+      // v6 saves a renewal without an expected credential, after the exchange finishes.
+      const renewed = new DpopConnectionCredential({
+        ...original,
+        accessToken: "renewed",
+        expiresAtEpochMs: 300,
+      });
+      const delayed = old.put("desk", renewed);
+      const replacement = new DpopConnectionCredential({
+        ...original,
+        accessToken: "replacement",
+        expiresAtEpochMs: 200,
+        registrationId: "second",
+      });
+      yield* Effect.gen(function* () {
+        const current = yield* CredentialStore.ConnectionCredentialStore;
+        expect(yield* current.get("desk")).toEqual(Option.some(original));
+        yield* current.put("desk", replacement);
+      }).pipe(Effect.provide(Layer.fresh(ConnectionStorage.layer)));
+
+      openNextAt(6);
+      const failure = yield* Effect.flip(delayed);
+      expect(failure._tag).toBe("ConnectionTransientError");
+      expect(browserCatalogIssue.getState()).toBe("outdated");
+      const saved = yield* CredentialStore.ConnectionCredentialStore.use((store) =>
+        store.get("desk"),
+      ).pipe(Effect.provide(Layer.fresh(ConnectionStorage.layer)));
+      expect(saved).toEqual(Option.some(replacement));
     }).pipe(Effect.provide(ConnectionStorage.layer)),
   );
 
@@ -206,14 +254,14 @@ describe("IndexedDB catalog upgrade", () => {
     }),
   );
 
-  it.effect("releases v6 for a newer tab and cannot overwrite its saved connections", () =>
+  it.effect("releases v7 for a newer tab and cannot overwrite its saved connections", () =>
     Effect.gen(function* () {
       const { handles, open } = yield* isolateCatalog;
       const targets = yield* Persistence.ConnectionTargetStore;
       const registration = yield* Persistence.ConnectionRegistrationStore;
       expect(yield* targets.list).toEqual([]);
 
-      const next = open(7);
+      const next = open(8);
       next.onupgradeneeded = () =>
         next.transaction!.objectStore("catalog").put("newer format", "document");
       const newer = yield* Effect.promise(() => requestResult(next));
@@ -312,6 +360,30 @@ it.effect("keeps a new pairing when an older tab tries to pin the environment", 
 );
 
 describe("IndexedDB query cache", () => {
+  it.effect.each([5, 6])("reopens a desktop v%i cache in place", (version) =>
+    Effect.gen(function* () {
+      const { handles, open, openNextAt } = yield* isolateCatalog;
+      const id = EnvironmentId.make("desk");
+      openNextAt(version);
+      yield* Effect.gen(function* () {
+        const store = (yield* EnvironmentQueryStore)!;
+        yield* store.save(id, "pr", "offline");
+      }).pipe(Effect.provide(ConnectionStorage.layer));
+
+      handles.use(stubGlobal("desktopBridge", {}));
+      yield* Effect.gen(function* () {
+        const store = (yield* EnvironmentQueryStore)!;
+        expect(yield* store.load(id, "pr")).toEqual(Option.some("offline"));
+        yield* store.save(id, "pr", "updated");
+        expect(yield* store.load(id, "pr")).toEqual(Option.some("updated"));
+      }).pipe(Effect.provide(Layer.fresh(ConnectionStorage.layer)));
+      const reopened = yield* Effect.promise(() => requestResult(open()));
+      handles.defer(() => reopened.close());
+      expect(reopened.version).toBe(version);
+      expect(browserCatalogIssue.getState()).toBeNull();
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("round trips per environment and clears with the environment", () =>
     Effect.gen(function* () {
       const store = (yield* EnvironmentQueryStore)!;
