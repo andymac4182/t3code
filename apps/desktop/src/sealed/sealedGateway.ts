@@ -9,13 +9,15 @@ import type * as NodeStream from "node:stream";
 
 import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import type { KnownAddresses } from "./sealedAddresses.ts";
-import { networkHere } from "./networkAddresses.ts";
+import { watchNetwork, type Network } from "./networkAddresses.ts";
 import {
   openSealedConnection,
+  SealedConnectionError,
   type MachineAbilities,
+  type SealedConnection,
   type SealedConnectionOptions,
 } from "./sealedConnection.ts";
-import { openBestWay, openDirectWay, watchNetwork, type Way } from "./sealedWays.ts";
+import { openBestWay, openDirectWay, type DirectAddress, type Way } from "./sealedWays.ts";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -45,6 +47,8 @@ const STILL_THERE_MS = 3_000;
  * After one that died without a word the server's way comes first for so long.
  */
 const SERVER_FIRST_MS = 5 * 60_000;
+/** The machine may close an unused listener after 30 seconds. Count from the hello. */
+const OFFER_MS = 30_000;
 
 type Request = (
   session: NodeHttp2.ClientHttp2Session,
@@ -82,9 +86,15 @@ const responseHeaders = (incoming: NodeHttp2.IncomingHttpHeaders) =>
   );
 
 export async function openSealedGateway(
-  options: SealedConnectionOptions & { readonly addresses: KnownAddresses },
+  options: Pick<SealedConnectionOptions, "machine" | "appKey" | "invite" | "tickets"> & {
+    readonly addresses: KnownAddresses;
+  },
 ): Promise<SealedGateway> {
   const { addresses } = options;
+  const onRequest = process.env.T3CODE_SEALED_DIRECT_ON_REQUEST === "1";
+  const lifetime = new AbortController();
+  let sent = 0;
+  let learned = 0;
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
   const lanes = new Map<Lane, Promise<Way>>();
@@ -95,52 +105,114 @@ export async function openSealedGateway(
   /** Connections whose machine said that it unpacks bodies. */
   const unpacking = new WeakSet<NodeHttp2.ClientHttp2Session>();
   /** What the machine opened for this app, and the network it is on then. */
-  let passing: { readonly at: readonly string[]; readonly network: string } | undefined;
+  let passing:
+    | {
+        readonly at: readonly string[];
+        readonly network: Network;
+        readonly pending: AbortController;
+        expiresAt: number;
+      }
+    | undefined;
+  let expiry: NodeJS.Timeout | undefined;
   let closed = false;
   let serverFirstUntil = 0;
   const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
 
-  const known = () => {
+  const requestDirect = () => ({
+    network: watch.read(),
+    order: ++sent,
+    expiresAt: Date.now() + OFFER_MS,
+  });
+
+  const known = (signal = lifetime.signal) => {
     const { invite: _spent, ...others } = options;
     const onSilence = () => (serverFirstUntil = Date.now() + SERVER_FIRST_MS);
-    const rest = { ...others, onSilence };
+    const rest = { ...others, onSilence, signal, ...(onRequest ? { requestDirect } : {}) };
     return invite === undefined ? rest : { ...rest, invite };
   };
 
-  /**
-   * Where to look for the machine now. What it opened for this app is asked for on that network
-   * alone: elsewhere somebody else has the address, and would learn of it.
-   */
-  const directAddresses = () =>
-    passing?.network === networkHere() ? [...addresses.get(), ...passing.at] : addresses.get();
+  const forgetOffer = () => {
+    clearTimeout(expiry);
+    const previous = passing;
+    passing = undefined;
+    previous?.pending.abort();
+  };
+
+  const directAddresses = (): readonly DirectAddress[] => {
+    if (closed) return [];
+    const fixed = addresses.get();
+    const offer = passing;
+    if (!offer) return fixed;
+    const current = () =>
+      !closed &&
+      passing === offer &&
+      Date.now() < offer.expiresAt &&
+      watch.read() === offer.network;
+    if (!current()) {
+      forgetOffer();
+      return fixed;
+    }
+    const signal = AbortSignal.any([offer.pending.signal, offer.network.signal]);
+    return [
+      ...fixed,
+      ...offer.at
+        .filter((at) => !fixed.includes(at))
+        .map((address) => ({
+          address,
+          signal,
+          current,
+        })),
+    ];
+  };
 
   /** Whether the machine named a way that this app did not know. */
-  const learn = (said: MachineAbilities, network: string, direct: boolean): boolean => {
+  const learn = (said: MachineAbilities, { asked }: SealedConnection, direct: boolean): boolean => {
+    if (closed) return false;
+    if (asked) {
+      if (asked.order < learned || asked.expiresAt <= Date.now() || watch.read() !== asked.network)
+        return false;
+      learned = asked.order;
+    }
     options.tickets?.put(said.tickets);
     if (said.passing) {
-      const known = passing?.network === network && passing.at.join() === said.direct.join();
-      passing = { at: said.direct, network };
-      addresses.put([]);
-      return !known;
+      if (!asked || !said.direct) return false;
+      const same = passing?.network === asked.network && passing.at.join() === said.direct.join();
+      if (!same) forgetOffer();
+      if (said.direct.length === 0) return false;
+      passing ??= {
+        at: said.direct,
+        network: asked.network,
+        pending: new AbortController(),
+        expiresAt: asked.expiresAt,
+      };
+      passing.expiresAt = asked.expiresAt;
+      clearTimeout(expiry);
+      expiry = setTimeout(forgetOffer, asked.expiresAt - Date.now());
+      return !same;
     }
-    // Over a connection of its own it has no reason to say this again.
-    if (!direct) passing = undefined;
-    return addresses.put(said.direct) && !direct;
+    if (!direct) forgetOffer();
+    return said.direct !== undefined && addresses.put(said.direct) && !direct;
   };
 
   /** Let `way` serve what `lane` asks for from now on, for as long as it is open. */
   const use = (lane: Lane, opening: Promise<Way>) => {
     lanes.set(lane, opening);
-    const network = networkHere();
     const forget = () => {
       if (lanes.get(lane) === opening) lanes.delete(lane);
     };
-    opening.then(({ connection: { http, welcomed }, direct }) => {
+    opening.then(({ connection, direct, current }) => {
+      const { http, welcomed } = connection;
+      if (closed || http.destroyed || http.closed || current?.() === false) {
+        forget();
+        http.destroy();
+        return;
+      }
       welcomed.then(
         (said) => {
+          if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
           invite = undefined;
           if (said.unpacks) unpacking.add(http);
-          if (learn(said, network, direct)) void lookForDirect();
+          if (learn(said, connection, direct)) void lookForDirect();
         },
         () => undefined,
       );
@@ -150,7 +222,6 @@ export async function openSealedGateway(
         forget();
       });
       http.once("goaway", forget);
-      if (closed) http.destroy();
     }, forget);
     return opening;
   };
@@ -170,12 +241,19 @@ export async function openSealedGateway(
    * What is under way on the old connection ends there, and nothing is cut off for this. So a
    * window's socket moves when it next opens, which it does after every change of network.
    */
-  const improve = (lane: Lane, better: Way) => {
-    const current = lanes.get(lane);
-    if (closed || current === undefined) return better.connection.http.destroy();
+  const improve = (lane: Lane, current: Promise<Way>, better: Way) => {
     current.then(
       (old) => {
-        if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
+        const next = better.connection.http;
+        if (
+          closed ||
+          lanes.get(lane) !== current ||
+          old.direct ||
+          next.closed ||
+          next.destroyed ||
+          better.current?.() === false
+        )
+          return next.destroy();
         void use(lane, Promise.resolve(better));
         // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
         const { http } = old.connection;
@@ -187,11 +265,17 @@ export async function openSealedGateway(
   };
 
   const open = (lane: Lane): Promise<Way> => {
+    if (closed) return Promise.reject(new SealedConnectionError("unreachable"));
     const current = lanes.get(lane);
     if (current !== undefined) return current;
     const opening = use(
       lane,
-      openBestWay(known(), directAddresses(), (better) => improve(lane, better), serverFirst()),
+      openBestWay(
+        known(),
+        directAddresses,
+        (better) => improve(lane, opening, better),
+        serverFirst(),
+      ),
     );
     // A window that comes back wants both, and two at once cost no more time than one.
     if (invite === undefined)
@@ -212,36 +296,61 @@ export async function openSealedGateway(
   const lookForDirect = () =>
     Promise.all(
       LANES.map(async (lane) => {
-        const way = await lanes.get(lane)?.catch(() => undefined);
-        if (way === undefined || way.direct || invite !== undefined || serverFirst()) return;
+        const opening = lanes.get(lane);
+        if (!opening) return;
+        const way = await opening.catch(() => undefined);
+        if (
+          closed ||
+          lanes.get(lane) !== opening ||
+          !way ||
+          way.direct ||
+          invite !== undefined ||
+          serverFirst()
+        )
+          return;
         const better = await openDirectWay(known(), directAddresses()).catch(() => undefined);
-        if (better !== undefined) improve(lane, better);
+        if (better !== undefined) improve(lane, opening, better);
       }),
     );
 
   /** Ask over a connection of its own, because one that is open has asked on another network. */
-  const askForDirect = async () => {
-    const byServer = await lanes.get("requests")?.catch(() => undefined);
-    if (byServer === undefined || byServer.direct || invite !== undefined || closed) return;
-    const network = networkHere();
-    const { http, welcomed } = await openSealedConnection(known());
+  const askForDirect = async (network: Network) => {
+    const opening = lanes.get("requests");
+    const byServer = await opening?.catch(() => undefined);
+    if (
+      !byServer ||
+      byServer.direct ||
+      invite !== undefined ||
+      closed ||
+      network.signal.aborted ||
+      lanes.get("requests") !== opening
+    )
+      return;
+    const discovery = await openSealedConnection(known(network.signal));
     try {
-      if (learn(await welcomed, network, false)) await lookForDirect();
+      const said = await discovery.welcomed;
+      if (
+        !network.signal.aborted &&
+        lanes.get("requests") === opening &&
+        learn(said, discovery, false)
+      )
+        void lookForDirect();
     } finally {
-      http.destroy();
+      discovery.http.destroy();
     }
   };
 
-  const stopWatching = watchNetwork(() => {
+  const watch = watchNetwork((network) => {
     // Another network, or the same after a while, has others on it.
     serverFirstUntil = 0;
+    if (passing?.network !== network) forgetOffer();
     for (const http of sessions.keys()) {
       if (http.destroyed) continue;
       const late = setTimeout(() => http.destroy(), STILL_THERE_MS);
       http.ping(() => clearTimeout(late));
     }
     if (directAddresses().length > 0) void lookForDirect();
-    else askForDirect().catch(() => undefined);
+    else if (onRequest) askForDirect(network).catch(() => undefined);
   });
 
   const server = NodeHttp.createServer({ requestTimeout: 0 });
@@ -259,7 +368,7 @@ export async function openSealedGateway(
     let again = asked.method === "GET" || asked.method === "HEAD";
     const failed = () => {
       if (response.headersSent || response.destroyed) response.destroy();
-      else if (again) {
+      else if (again && !closed) {
         again = false;
         session("requests").then(send).catch(failed);
       } else response.writeHead(502, { "cache-control": "no-store" }).end();
@@ -343,8 +452,12 @@ export async function openSealedGateway(
       ).connection.welcomed;
     },
     close: () => {
+      if (closed) return;
       closed = true;
-      stopWatching();
+      lifetime.abort();
+      watch.stop();
+      forgetOffer();
+      lanes.clear();
       server.close();
       server.closeAllConnections();
       for (const http of sessions.keys()) http.destroy();

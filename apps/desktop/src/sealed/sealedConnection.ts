@@ -12,7 +12,7 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
 import { readDirectAddresses } from "@t3tools/shared/remote";
-import { addressesHere } from "./networkAddresses.ts";
+import type { Network } from "./networkAddresses.ts";
 import { readTickets, ticketOfLink, type SealedTickets } from "./sealedTickets.ts";
 
 const PATH = "/agentuplink/sealed/0";
@@ -61,6 +61,13 @@ export interface SealedInvite {
   readonly name: string;
 }
 
+/** Local context for a relay hello. Only the addresses go on the wire. */
+interface DirectRequest {
+  readonly network: Network;
+  readonly order: number;
+  readonly expiresAt: number;
+}
+
 export interface SealedConnectionOptions {
   readonly machine: SealedMachine;
   /** This app's own key at the machine: P-256, PKCS #8 DER as base64url. */
@@ -70,6 +77,8 @@ export interface SealedConnectionOptions {
   readonly tickets?: SealedTickets;
   /** A direct connection that was open answered no more, without a word. */
   readonly onSilence?: () => void;
+  readonly signal?: AbortSignal;
+  readonly requestDirect?: () => DirectRequest;
 }
 
 export const generateAppKey = (): string =>
@@ -146,7 +155,7 @@ function readAnswer(answer: Buffer): MachineAbilities | SealedFailure {
     return {
       unpacks: "zstd" in said && said.zstd === true,
       tickets: readTickets("tickets" in said ? said.tickets : undefined),
-      direct: readDirectAddresses("direct" in said ? said.direct : undefined) ?? [],
+      direct: readDirectAddresses("direct" in said ? said.direct : undefined) ?? undefined,
       passing: "passing" in said && said.passing === true,
     };
   }
@@ -274,8 +283,8 @@ export interface MachineAbilities {
   readonly unpacks: boolean;
   /** For the next time that the server between has no place left. */
   readonly tickets: readonly string[];
-  /** Where it takes connections itself now. */
-  readonly direct: readonly string[];
+  /** An older machine may say nothing about its addresses. */
+  readonly direct: readonly string[] | undefined;
   /** It opened these because this app asked, and closes them again. They are not to be kept. */
   readonly passing: boolean;
 }
@@ -284,6 +293,7 @@ export interface SealedConnection {
   readonly http: NodeHttp2.ClientHttp2Session;
   /** Settles with the machine's answer. Requests may be sent before. */
   readonly welcomed: Promise<MachineAbilities>;
+  readonly asked?: DirectRequest;
 }
 
 /**
@@ -308,7 +318,13 @@ class Carrier extends NodeStream.Duplex {
       this.#messages.write(chunk, done);
       return;
     }
-    const webSocket = this.#open(chunk);
+    let webSocket: NodeWS.WebSocket;
+    try {
+      webSocket = this.#open(chunk);
+    } catch (error) {
+      done(new SealedConnectionError("unreachable", error));
+      return;
+    }
     const messages = NodeWS.createWebSocketStream(webSocket);
     this.#webSocket = webSocket;
     this.#messages = messages;
@@ -381,7 +397,8 @@ export const openDirectConnection = (
   options: SealedConnectionOptions,
   address: string,
   signal: AbortSignal,
-): Promise<SealedConnection> => openOnce(options, { direct: address, signal });
+  current?: () => boolean,
+): Promise<SealedConnection> => openOnce(options, { direct: address, signal, current });
 
 /** Resolves once the far end has proved that it holds the machine's key. */
 export async function openSealedConnection(
@@ -390,7 +407,7 @@ export async function openSealedConnection(
   try {
     return await openOnce(options);
   } catch (error) {
-    if (!(error instanceof NoPlaceLeftError)) throw error;
+    if (!(error instanceof NoPlaceLeftError) || options.signal?.aborted) throw error;
     // Only now: it tells the server that some app comes which the machine knows.
     const ticket =
       options.invite === undefined ? options.tickets?.take() : ticketOfLink(options.invite.secret);
@@ -407,44 +424,88 @@ class NoPlaceLeftError extends SealedConnectionError {
 
 async function openOnce(
   options: SealedConnectionOptions,
-  way: { readonly ticket?: string; readonly direct?: string; readonly signal?: AbortSignal } = {},
+  way: {
+    readonly ticket?: string;
+    readonly direct?: string;
+    readonly signal?: AbortSignal;
+    readonly current?: (() => boolean) | undefined;
+  } = {},
 ): Promise<SealedConnection> {
-  const carrier = new Carrier((first) => openWebSocket(options, first, way.ticket, way.direct));
+  const check = () => {
+    if (options.signal?.aborted || way.signal?.aborted || way.current?.() === false)
+      throw new SealedConnectionError("unreachable");
+  };
+  check();
+  const carrier = new Carrier((first) => {
+    check();
+    return openWebSocket(options, first, way.ticket, way.direct);
+  });
   // Whoever reads the stream hears of an error too; without a listener here one would end the app.
   carrier.on("error", () => undefined);
-  const timer = setTimeout(() => carrier.destroy(), OPEN_TIMEOUT_MS);
-  const giveUp = () => carrier.destroy();
+  let http: NodeHttp2.ClientHttp2Session | undefined;
+  const giveUp = () => {
+    http?.destroy();
+    carrier.destroy();
+  };
+  const timer = setTimeout(giveUp, OPEN_TIMEOUT_MS);
+  options.signal?.addEventListener("abort", giveUp, { once: true });
+  carrier.once("close", () => options.signal?.removeEventListener("abort", giveUp));
   way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
     const socket = await openTls(carrier, options.machine);
+    const asked = way.direct === undefined ? options.requestDirect?.() : undefined;
+    check();
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));
     let settle!: (said: MachineAbilities | SealedConnectionError) => void;
     const welcomed = new Promise<MachineAbilities>((resolve, reject) => {
       settle = (said) => (said instanceof SealedConnectionError ? reject(said) : resolve(said));
-    }).finally(() => clearTimeout(timer));
+    });
+    if (way.direct === undefined)
+      welcomed.then(
+        () => clearTimeout(timer),
+        () => clearTimeout(timer),
+      );
     welcomed.catch(() => undefined);
-    // By the server the app also asks for a direct way. Only the machine can read what its
-    // computer is called on this network, and compares that with its own addresses.
-    const here = way.direct === undefined ? addressesHere() : undefined;
-    socket.write(hello(options, exported, here));
-    return {
-      http: openHttp(
-        new AfterWelcome(socket, settle),
-        carrier,
-        way.direct === undefined ? undefined : options.onSilence,
-      ),
-      welcomed,
-    };
+    socket.write(hello(options, exported, asked?.network.here));
+    http = openHttp(
+      new AfterWelcome(socket, settle),
+      carrier,
+      way.direct === undefined ? undefined : options.onSilence,
+    );
+    if (way.direct !== undefined) {
+      await admitted(http);
+      check();
+      clearTimeout(timer);
+    }
+    return { http, welcomed, ...(asked === undefined ? {} : { asked }) };
   } catch (error) {
     clearTimeout(timer);
-    carrier.destroy();
-    if (carrier.noPlaceLeft) throw new NoPlaceLeftError(error);
+    giveUp();
+    if (carrier.noPlaceLeft && !options.signal?.aborted) throw new NoPlaceLeftError(error);
     throw error instanceof SealedConnectionError
       ? error
       : new SealedConnectionError("unreachable", error);
   } finally {
     way.signal?.removeEventListener("abort", giveUp);
   }
+}
+
+/** Welcome precedes the machine's capacity check. Only an admitted peer speaks HTTP/2. */
+function admitted(http: NodeHttp2.ClientHttp2Session) {
+  return new Promise<void>((resolve, reject) => {
+    const fail = () => reject(new SealedConnectionError("unreachable"));
+    http.once("close", fail);
+    http.once("goaway", fail);
+    http.once("remoteSettings", (settings) => {
+      if (http.closed || http.destroyed || settings.maxConcurrentStreams === 0) return fail();
+      http.ping((error) => {
+        if (error || http.closed || http.destroyed) return fail();
+        http.off("close", fail);
+        http.off("goaway", fail);
+        resolve();
+      });
+    });
+  });
 }
 
 export function openHttp(
