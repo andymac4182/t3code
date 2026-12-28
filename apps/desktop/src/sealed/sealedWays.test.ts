@@ -132,7 +132,10 @@ const options = (key: TestKey, invite?: string) => ({
   ...(invite === undefined ? {} : { invite: { secret: invite, name: "Test" } }),
 });
 
-const savedMachines = Effect.fnUntraced(function* (learned?: string[]) {
+const savedMachines = Effect.fnUntraced(function* (
+  learned?: string[],
+  listen: typeof openSealedGateway = openSealedGateway,
+) {
   const fs = yield* FileSystem.FileSystem;
   const environment = {
     path: yield* Path.Path,
@@ -144,7 +147,7 @@ const savedMachines = Effect.fnUntraced(function* (learned?: string[]) {
       readKeptAddresses,
     ).set(`/${MACHINE.digest}`, learned);
   }
-  const services = yield* Layer.build(SealedMachines.layer).pipe(
+  const services = yield* Layer.build(SealedMachines.layerWith(listen)).pipe(
     Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
     Effect.provideService(HostProcess.Hostname, "Test"),
   );
@@ -254,7 +257,20 @@ it.live("keeps legacy HTTP fallback when the WebSocket repeats the learned addre
   Effect.gen(function* () {
     const old = yield* Effect.promise(() => peer("direct"));
     const home = yield* Effect.promise(() => machine(MACHINE));
-    const machines = yield* savedMachines([old.address]);
+    const processed = Promise.withResolvers<boolean>();
+    const machines = yield* savedMachines([old.address], (options) =>
+      openSealedGateway({
+        ...options,
+        addresses: {
+          ...options.addresses,
+          put: (next) => {
+            const changed = options.addresses.put(next);
+            processed.resolve(changed);
+            return changed;
+          },
+        },
+      }),
+    );
     const opening = yield* machines
       .open({
         machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
@@ -265,7 +281,9 @@ it.live("keeps legacy HTTP fallback when the WebSocket repeats the learned addre
       const requests = await old.next();
       const sockets = await old.connect();
       sockets.welcome({ direct: [old.address] });
-      await NodeEvents.EventEmitter.once(sockets.admit(), "localSettings");
+      sockets.admit();
+      // The server can receive a SETTINGS acknowledgement before the app handles the welcome.
+      expect(await processed.promise).toBe(false);
       requests.drop();
     });
     const result = yield* Fiber.join(opening);
