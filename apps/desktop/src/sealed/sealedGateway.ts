@@ -95,6 +95,7 @@ export async function openSealedGateway(
   let sent = 0;
   let learned = 0;
   let askedOn: Network | undefined;
+  let fixedDials = new AbortController();
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
   const lanes = new Map<Lane, Promise<Way>>();
@@ -120,12 +121,13 @@ export async function openSealedGateway(
 
   const known = (lane: Lane, signal = lifetime.signal) => {
     const onSilence = () => (serverFirstUntil = Date.now() + SERVER_FIRST_MS);
-    const requestDirect = () => {
+    const onRelayHello = () => {
       const network = watch.read();
+      const hello = { network, order: ++sent };
       // Reading can itself cancel a discovery that set out on another network.
-      if (signal.aborted || network.here.length === 0) return;
+      if (!onRequest || signal.aborted || network.here.length === 0) return hello;
       askedOn = network;
-      return { network, order: ++sent, expiresAt: Date.now() + OFFER_MS };
+      return { ...hello, request: { here: network.here, expiresAt: Date.now() + OFFER_MS } };
     };
     return {
       machine: options.machine,
@@ -135,7 +137,7 @@ export async function openSealedGateway(
       onSilence,
       signal,
       needsWebSockets: lane === "sockets",
-      ...(onRequest ? { requestDirect } : {}),
+      onRelayHello,
     };
   };
 
@@ -149,8 +151,15 @@ export async function openSealedGateway(
   const directAddresses = (): readonly DirectAddress[] => {
     if (closed) return [];
     const fixed = addresses.get();
+    const revision = fixedDials.signal;
+    const configured = fixed.map((address) => ({
+      address,
+      temporary: false,
+      signal: revision,
+      current: () => !revision.aborted && addresses.get().includes(address),
+    }));
     const offer = passing;
-    if (!offer) return fixed;
+    if (!offer) return configured;
     const current = () =>
       !closed &&
       passing === offer &&
@@ -158,15 +167,16 @@ export async function openSealedGateway(
       watch.read() === offer.network;
     if (!current()) {
       forgetOffer();
-      return fixed;
+      return configured;
     }
     const signal = AbortSignal.any([offer.pending.signal, offer.network.signal]);
     return [
-      ...fixed,
+      ...configured,
       ...offer.at
         .filter((at) => !fixed.includes(at))
         .map((address) => ({
           address,
+          temporary: true,
           signal,
           current,
         })),
@@ -176,39 +186,51 @@ export async function openSealedGateway(
   /** Whether the machine named a way that this app did not know. */
   const learn = (
     said: MachineAbilities,
-    { connection: { asked }, direct, offerCurrent }: Way,
+    { connection: { relayHello }, direct, candidate }: Way,
   ): boolean => {
-    if (closed || offerCurrent?.() === false) return false;
-    if (asked) {
-      if (asked.order < learned || asked.expiresAt <= Date.now() || watch.read() !== asked.network)
+    if (closed || candidate?.current() === false) return false;
+    if (relayHello) {
+      const { order, network, request } = relayHello;
+      if (
+        order < learned ||
+        watch.read() !== network ||
+        (request && request.expiresAt <= Date.now())
+      )
         return false;
-      learned = asked.order;
+      learned = order;
     }
     options.tickets?.put(said.tickets);
     // A temporary listener can repeat its own address even without the relay's passing flag.
-    if (offerCurrent) return false;
+    if (candidate?.temporary) return false;
     if (said.passing) {
-      if (!asked || !said.direct) return false;
+      if (!relayHello?.request || !said.direct) return false;
+      const {
+        network,
+        request: { expiresAt },
+      } = relayHello;
       const same =
-        passing?.network === asked.network &&
+        passing?.network === network &&
         passing.expiresAt > Date.now() &&
         passing.at.join() === said.direct.join();
       if (!same) forgetOffer();
       if (said.direct.length === 0) return false;
       passing ??= {
         at: said.direct,
-        network: asked.network,
+        network,
         pending: new AbortController(),
-        expiresAt: asked.expiresAt,
+        expiresAt,
       };
-      passing.expiresAt = asked.expiresAt;
+      passing.expiresAt = expiresAt;
       clearTimeout(expiry);
-      expiry = setTimeout(forgetOffer, asked.expiresAt - Date.now());
+      expiry = setTimeout(forgetOffer, expiresAt - Date.now());
       return !same;
     }
     if (!direct) forgetOffer();
     if (!said.direct || (options.machine.hostname === "" && said.direct.length === 0)) return false;
-    return addresses.put(said.direct) && !direct;
+    if (!addresses.put(said.direct)) return false;
+    fixedDials.abort();
+    fixedDials = new AbortController();
+    return !direct;
   };
 
   const forget = (lane: Lane, opening: Promise<Way>) => {
@@ -218,7 +240,7 @@ export async function openSealedGateway(
   /** Check and install together so a stale candidate never retires a live lane. */
   const use = (lane: Lane, opening: Promise<Way>, way: Way) => {
     const { http, welcomed } = way.connection;
-    if (closed || http.destroyed || http.closed || way.offerCurrent?.() === false) {
+    if (closed || http.destroyed || http.closed || way.candidate?.current() === false) {
       http.destroy();
       return false;
     }
@@ -360,8 +382,9 @@ export async function openSealedGateway(
     }
     // A hello between polls can already have started the direct connections on this visit.
     if (passing?.network === network) return;
-    if (addresses.get().length > 0) void lookForDirect();
-    else if (onRequest && network.here.length > 0) askForDirect(network).catch(() => undefined);
+    const attempts = addresses.get().length > 0 ? lookForDirect() : Promise.resolve();
+    if (onRequest && network.here.length > 0)
+      attempts.then(() => askForDirect(network)).catch(() => undefined);
   };
 
   const server = NodeHttp.createServer({ requestTimeout: 0 });

@@ -61,11 +61,11 @@ export interface SealedInvite {
   readonly name: string;
 }
 
-/** Local context for a relay hello. Only the addresses go on the wire. */
-interface DirectRequest {
+/** The network and order are local even for a hello that discloses no addresses. */
+interface RelayHello {
   readonly network: Network;
   readonly order: number;
-  readonly expiresAt: number;
+  readonly request?: { readonly here: readonly string[]; readonly expiresAt: number };
 }
 
 export interface SealedConnectionOptions {
@@ -78,7 +78,7 @@ export interface SealedConnectionOptions {
   /** A direct connection that was open answered no more, without a word. */
   readonly onSilence?: () => void;
   readonly signal?: AbortSignal;
-  readonly requestDirect?: () => DirectRequest | undefined;
+  readonly onRelayHello?: () => RelayHello;
   readonly needsWebSockets?: boolean;
 }
 
@@ -294,7 +294,7 @@ export interface SealedConnection {
   readonly http: NodeHttp2.ClientHttp2Session;
   /** Settles with the machine's answer. Requests may be sent before. */
   readonly welcomed: Promise<MachineAbilities>;
-  readonly asked?: DirectRequest;
+  readonly relayHello?: RelayHello;
 }
 
 /**
@@ -454,7 +454,7 @@ async function openOnce(
   way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
     const socket = await openTls(carrier, options.machine);
-    const asked = way.direct === undefined ? options.requestDirect?.() : undefined;
+    const relayHello = way.direct === undefined ? options.onRelayHello?.() : undefined;
     check();
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));
     let settle!: (said: MachineAbilities | SealedConnectionError) => void;
@@ -463,7 +463,7 @@ async function openOnce(
     });
     const clear = () => clearTimeout(timer);
     if (way.direct === undefined) welcomed.then(clear, clear);
-    socket.write(hello(options, exported, asked?.network.here));
+    socket.write(hello(options, exported, relayHello?.request?.here));
     http = openHttp(
       new AfterWelcome(socket, settle),
       carrier,
@@ -474,7 +474,7 @@ async function openOnce(
       check();
       clearTimeout(timer);
     }
-    return { http, welcomed, ...(asked === undefined ? {} : { asked }) };
+    return { http, welcomed, ...(relayHello === undefined ? {} : { relayHello }) };
   } catch (error) {
     clearTimeout(timer);
     giveUp();
