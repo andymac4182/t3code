@@ -234,11 +234,12 @@ export const readSettingsObject = Effect.fn(function* (settingsPath: string) {
         .readFileString(settingsPath)
         .pipe(Effect.mapError((cause) => new ThemeSettingsUnreadableError({ settingsPath, cause })))
     : undefined;
-  const settings: typeof SparseSettings.Type = raw?.trim()
-    ? yield* decodeSettingsJson(raw).pipe(
-        Effect.mapError((cause) => new ThemeSettingsMalformedError({ settingsPath, cause })),
-      )
-    : {};
+  const settings: typeof SparseSettings.Type =
+    raw !== undefined
+      ? yield* decodeSettingsJson(raw).pipe(
+          Effect.mapError((cause) => new ThemeSettingsMalformedError({ settingsPath, cause })),
+        )
+      : {};
   return { raw, settings };
 });
 

@@ -150,6 +150,26 @@ describe("t3 theme", () => {
     }),
   );
 
+  it.effect("creates missing settings but leaves a truncated file untouched", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-write-" });
+      const settingsPath = settingsPathFor(baseDir);
+      const update = updateSettingsFile(settingsPath, (settings) => ({
+        ...settings,
+        environmentName: "Alpha",
+      }));
+      yield* update;
+      assert.deepEqual(readSettings(baseDir), { environmentName: "Alpha" });
+      for (const raw of ["", " \t\r\n"]) {
+        yield* fs.writeFileString(settingsPath, raw);
+        const failed = yield* Effect.isFailure(update);
+        assert.equal(yield* fs.readFileString(settingsPath), raw);
+        assert.isTrue(failed);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("keeps an update that lands while the new settings are being written", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -1,4 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- CLI integration exercises the Node HTTP boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- CLI integration exercises Node HTTP and Windows directory junctions.
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -91,14 +92,27 @@ it.effect("asks for no cloudflared download when a relay connector is configured
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, TestConsole.layer))(
   "t3 connect encryption",
   (it) => {
-    const setup = Effect.gen(function* () {
+    const setup = Effect.fnUntraced(function* (
+      location: "canonical" | "linked" | "default" = "default",
+    ) {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-connect-settings-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-connect-settings-" });
+      const baseDir = location === "canonical" ? yield* fs.realPath(root) : root;
       const directory = path.join(baseDir, "userdata");
       const settingsPath = path.join(directory, "settings.json");
       const policyPath = path.join(baseDir, "policy.json");
-      yield* fs.makeDirectory(directory);
+      if (location === "linked") {
+        const storage = path.join(root, "storage");
+        yield* fs.makeDirectory(storage);
+        NodeFS.symlinkSync(
+          storage,
+          directory,
+          (yield* HostProcess.Platform) === "win32" ? "junction" : "dir",
+        );
+      } else {
+        yield* fs.makeDirectory(directory);
+      }
       const run = (...args: ReadonlyArray<string>) =>
         runCliWith(["connect", "encryption", ...args, "--base-dir", baseDir], {
           version: "0.0.0",
@@ -122,7 +136,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
 
     it.effect("opts into listen ask only with encryption enabled and can turn it off", () =>
       Effect.gen(function* () {
-        const { fs, settingsPath, run } = yield* setup;
+        const { fs, settingsPath, run } = yield* setup();
         const saved = fs
           .readFileString(settingsPath)
           .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))));
@@ -145,54 +159,59 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
       }),
     );
 
-    it.effect("rechecks the file under the lock and after concurrent changes", () =>
-      Effect.gen(function* () {
-        const { fs, directory, settingsPath, run } = yield* setup;
-        for (const [replacement, listener] of [
-          ["", "127.0.0.1:7443"],
-          ['{"sealedConnections":"only","usageHistoryRetentionDays":0}', "127.0.0.1:7443"],
-          ['{"sealedConnections":"off"}', "ask"],
-        ] as const) {
-          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
-          let changed = false;
-          const replace = Effect.suspend(() => {
-            if (changed) return Effect.void;
-            changed = true;
-            return fs.writeFileString(settingsPath, replacement);
-          });
-          const racingFs = FileSystem.FileSystem.of({
-            ...fs,
-            realPath: (path) =>
-              fs
-                .realPath(path)
-                .pipe(
-                  Effect.tap(() =>
-                    path === directory && replacement === "" ? replace : Effect.void,
+    it.effect.each(["canonical", "linked"] as const)(
+      "rechecks the file under the lock and after concurrent changes (%s)",
+      (location) =>
+        Effect.gen(function* () {
+          const { fs, directory, settingsPath, run } = yield* setup(location);
+          const canonicalDirectory = yield* fs.realPath(directory);
+          for (const [replacement, listener] of [
+            ["", "127.0.0.1:7443"],
+            ['{"sealedConnections":"only","usageHistoryRetentionDays":0}', "127.0.0.1:7443"],
+            ['{"sealedConnections":"off"}', "ask"],
+          ] as const) {
+            yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+            let changed = false;
+            const replace = Effect.suspend(() => {
+              if (changed) return Effect.void;
+              changed = true;
+              return fs.writeFileString(settingsPath, replacement);
+            });
+            const racingFs = FileSystem.FileSystem.of({
+              ...fs,
+              realPath: (path) =>
+                fs
+                  .realPath(path)
+                  .pipe(
+                    Effect.tap((resolved) =>
+                      resolved === canonicalDirectory && replacement === "" ? replace : Effect.void,
+                    ),
                   ),
-                ),
-            makeTempDirectory: (options) =>
-              fs
-                .makeTempDirectory(options)
-                .pipe(
-                  Effect.tap(() =>
-                    options?.directory === directory && replacement !== "" ? replace : Effect.void,
+              makeTempDirectory: (options) =>
+                fs
+                  .makeTempDirectory(options)
+                  .pipe(
+                    Effect.tap(() =>
+                      options?.directory === canonicalDirectory && replacement !== ""
+                        ? replace
+                        : Effect.void,
+                    ),
                   ),
-                ),
-          });
-          const failed = yield* run("listen", listener).pipe(
-            Effect.provideService(FileSystem.FileSystem, racingFs),
-            Effect.isFailure,
-          );
-          assert.isTrue(changed);
-          assert.isTrue(failed);
-          assert.equal(yield* fs.readFileString(settingsPath), replacement);
-        }
-      }),
+            });
+            const failed = yield* run("listen", listener).pipe(
+              Effect.provideService(FileSystem.FileSystem, racingFs),
+              Effect.isFailure,
+            );
+            assert.isTrue(changed);
+            assert.isTrue(failed);
+            assert.equal(yield* fs.readFileString(settingsPath), replacement);
+          }
+        }),
     );
 
     it.effect("leaves the stored choice untouched for matching and conflicting locks", () =>
       Effect.gen(function* () {
-        const { fs, settingsPath, policyPath, run } = yield* setup;
+        const { fs, settingsPath, policyPath, run } = yield* setup();
         const raw = '{ "sealedConnections": "on" }\n';
         yield* fs.writeFileString(settingsPath, raw);
         yield* fs.writeFileString(
