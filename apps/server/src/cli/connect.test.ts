@@ -23,6 +23,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestConsole from "effect/testing/TestConsole";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { runCliWith } from "../binCli.ts";
@@ -31,12 +32,15 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
+import { tryLockSettingsTarget } from "../settingsFileLock.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
 import { acquireRelayClientForLink } from "./connect.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
+
+const decodeSettings = Schema.decodeEffect(Schema.fromJsonString(ServerSettings));
 
 const managedExecutable = {
   status: "available",
@@ -145,9 +149,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
     it.effect("opts into listen ask only with encryption enabled and can turn it off", () =>
       Effect.gen(function* () {
         const { fs, settingsPath, run } = yield* setup();
-        const saved = fs
-          .readFileString(settingsPath)
-          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))));
+        const saved = fs.readFileString(settingsPath).pipe(Effect.flatMap(decodeSettings));
         assert.isTrue(yield* Effect.isFailure(run("listen", "ask")));
         assert.isFalse(yield* fs.exists(settingsPath));
         yield* run("set", "only");
@@ -237,7 +239,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
           const canonical = yield* fs.realPath(directory);
           const target = path.join(canonical, "settings.json");
           const serverPath = linkFile ? path.join(baseDir, "linked-settings.json") : target;
-          const lockPath = path.join(canonical, ".settings.json.lock");
+          const probe = Effect.scoped(tryLockSettingsTarget(target)).pipe(
+            Effect.provideService(Path.Path, path),
+          );
           const config = yield* ServerConfig.ServerConfig.pipe(
             Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
           );
@@ -264,8 +268,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
               fs.realPath(file).pipe(
                 Effect.tap((resolved) =>
                   Effect.gen(function* () {
-                    if (resolved === canonical && (yield* Deferred.isDone(paused))) {
-                      yield* Deferred.succeed(competing, yield* fs.exists(lockPath));
+                    if (
+                      resolved === canonical &&
+                      (yield* Deferred.isDone(paused)) &&
+                      !(yield* Deferred.isDone(competing))
+                    ) {
+                      const result = yield* Effect.result(probe);
+                      yield* Deferred.succeed(
+                        competing,
+                        result._tag === "Failure" && result.failure.reason === "busy",
+                      );
                     }
                   }),
                 ),
@@ -296,10 +308,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
             const held = yield* Deferred.await(competing);
             yield* Deferred.succeed(resume, undefined);
             yield* Fiber.join(firstWrite);
+            yield* TestClock.adjust("1 second");
             yield* Fiber.join(secondWrite);
-            const saved = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))(
-              yield* fs.readFileString(settingsPath),
-            );
+            const saved = yield* decodeSettings(yield* fs.readFileString(settingsPath));
             assert.equal(saved.sealedConnections, "only");
             if (operation !== "migration") assert.isTrue(saved.defaultAutoPull);
             if (operation !== "update") {
@@ -309,7 +320,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
               );
             }
             assert.isTrue(held);
-            assert.isFalse(yield* fs.exists(lockPath));
+            yield* probe;
             if (linkFile) assert.equal(yield* fs.readLink(serverPath), target);
           }).pipe(Effect.provide(server), Effect.provideService(FileSystem.FileSystem, racingFs));
         }),

@@ -10,11 +10,16 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestConsole from "effect/testing/TestConsole";
-import { check } from "proper-lockfile";
 
 import { runCliWith } from "../binCli.ts";
+import { tryLockSettingsTarget } from "../settingsFileLock.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 import { updateSettingsFile } from "./theme.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -56,6 +61,85 @@ const writeSettings = (baseDir: string, settings: Record<string, unknown>) => {
   NodeFS.mkdirSync(NodePath.dirname(settingsPathFor(baseDir)), { recursive: true });
   NodeFS.writeFileSync(settingsPathFor(baseDir), `${JSON.stringify(settings, null, 2)}\n`);
 };
+
+const pausedWriter = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-owner-" });
+  writeSettings(baseDir, { existing: true });
+  const settingsPath = settingsPathFor(baseDir);
+  const child = yield* spawner.spawn(
+    ChildProcess.make(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import * as NodeServices from "@effect/platform-node/NodeServices";
+        import * as Effect from "effect/Effect";
+        import * as FileSystem from "effect/FileSystem";
+        import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+        const { acquireSettingsFileLock } = await import(process.argv[1]);
+        await Effect.runPromise(Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const lock = yield* acquireSettingsFileLock(process.argv[2]);
+          const raw = yield* fs.readFileString(lock.targetPath);
+          yield* writeFileStringAtomically({
+            filePath: lock.targetPath,
+            contents: JSON.stringify({ ...JSON.parse(raw), defaultTheme: "ocean" }),
+            beforeRename: lock.assertUnchanged(raw).pipe(Effect.andThen(Effect.promise(() =>
+              new Promise(resolve => {
+                process.stdin.once("data", resolve);
+                process.stdout.write("staged");
+              })
+            )))
+          });
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+      `,
+        new URL("../settingsFileLock.ts", import.meta.url).href,
+        settingsPath,
+      ],
+      { stdin: "pipe", stderr: "inherit", killSignal: "SIGKILL" },
+    ),
+  );
+  assert.equal(Option.getOrThrow(yield* Stream.runHead(Stream.decodeText(child.stdout))), "staged");
+  return { baseDir, settingsPath, child };
+});
+
+it.live("keeps a suspended writer's lock through the final rename", () =>
+  Effect.gen(function* () {
+    const { baseDir, settingsPath, child } = yield* pausedWriter;
+    if (!windowsHost) process.kill(child.pid, "SIGSTOP");
+    NodeFS.utimesSync(
+      NodePath.join(NodePath.dirname(settingsPath), ".settings.json.lock.sqlite"),
+      1,
+      1,
+    );
+    const competing = yield* updateSettingsFile(settingsPath, (settings) => ({
+      ...settings,
+      environmentName: "Alpha",
+    })).pipe(Effect.result);
+    if (!windowsHost) process.kill(child.pid, "SIGCONT");
+    yield* Stream.run(Stream.encodeText(Stream.make("resume")), child.stdin);
+    assert.equal(yield* child.exitCode, 0);
+    assert.equal(competing._tag, "Failure");
+    if (competing._tag === "Failure")
+      assert.equal(competing.failure._tag, "ThemeSettingsBusyError");
+    assert.deepEqual(readSettings(baseDir), { existing: true, defaultTheme: "ocean" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("can save immediately after the settings lock owner dies", () =>
+  Effect.gen(function* () {
+    const { baseDir, settingsPath, child } = yield* pausedWriter;
+    yield* child.kill({ killSignal: "SIGKILL" });
+    yield* updateSettingsFile(settingsPath, (settings) => ({
+      ...settings,
+      environmentName: "Alpha",
+    }));
+    assert.deepEqual(readSettings(baseDir), { existing: true, environmentName: "Alpha" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 describe("t3 theme", () => {
   it.effect("preserves settings it does not recognise", () =>
@@ -207,7 +291,9 @@ describe("t3 theme", () => {
       const baseDir = makeBaseDir();
       writeSettings(baseDir, { existing: true });
       const settingsPath = settingsPathFor(baseDir);
-      const lockfilePath = NodePath.join(baseDir, "userdata", ".settings.json.lock");
+      const probe = Effect.scoped(tryLockSettingsTarget(settingsPath)).pipe(
+        Effect.provideService(Path.Path, yield* Path.Path),
+      );
       const linkedDir = NodePath.join(baseDir, "linked");
       NodeFS.symlinkSync(
         NodePath.dirname(settingsPath),
@@ -218,8 +304,12 @@ describe("t3 theme", () => {
       const observedFs = FileSystem.FileSystem.of({
         ...fs,
         rename: (from, to) =>
-          Effect.promise(() => check(settingsPath, { realpath: false, lockfilePath })).pipe(
-            Effect.tap((held) => Effect.sync(() => heldAtRename.push(held))),
+          Effect.result(probe).pipe(
+            Effect.tap((result) =>
+              Effect.sync(() =>
+                heldAtRename.push(result._tag === "Failure" && result.failure.reason === "busy"),
+              ),
+            ),
             Effect.andThen(fs.rename(from, to)),
           ),
       });
@@ -228,7 +318,7 @@ describe("t3 theme", () => {
         yield* updateSettingsFile(path, (settings) => settings).pipe(
           Effect.provideService(FileSystem.FileSystem, observedFs),
         );
-        assert.isFalse(NodeFS.existsSync(lockfilePath));
+        yield* probe;
       }
       assert.deepEqual(heldAtRename, [true, true]);
     }).pipe(Effect.provide(NodeServices.layer)),
