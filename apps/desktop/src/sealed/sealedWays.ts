@@ -94,6 +94,7 @@ async function preferRelay(
 ): Promise<Way> {
   const relay = new AbortController();
   const direct = new AbortController();
+  let added: AbortController | undefined;
   const withSignal = ({ signal }: AbortController) => ({
     ...options,
     signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
@@ -104,43 +105,61 @@ async function preferRelay(
     Math.max(0, deadline - Date.now() - DIRECT_TIMEOUT_MS),
   );
   const preferred = openSealedConnection({ ...withSignal(relay), waitForAdmission: true }).then(
-    (connection) => ({ connection, direct: false }),
+    (connection) => ({ way: { connection, direct: false }, owner: relay }),
     (error: unknown) => {
       if (
         error instanceof SealedConnectionError &&
         (error.failure === "not-approved" || error.failure === "link-invalid")
-      )
+      ) {
         direct.abort();
+        added?.abort();
+      }
       fallback.resolve();
       throw error;
     },
   );
+  const stopped = () => options.signal?.aborted || direct.signal.aborted || Date.now() >= deadline;
   const alternate = fallback.promise.then(async () => {
-    const using = withSignal(direct);
-    const stopped = () => using.signal.aborted || Date.now() >= deadline;
     if (stopped()) throw new SealedConnectionError("unreachable");
-    try {
-      return await dial(using);
-    } catch (error) {
-      if (!replacement || stopped()) throw error;
-      // Only an exhausted list can yield to its replacement. Keep the original relay in flight.
-      const winner = await Promise.race([preferred, replacement.changed]);
-      if (winner) return winner;
-      if (stopped()) throw error;
-      return openDirectWay(using, replacement.select());
-    }
+    return { way: await dial(withSignal(direct)), owner: direct };
   });
+  let winner: AbortController | undefined;
   try {
-    const way = await Promise.any([preferred, alternate]);
-    if (way.direct) relay.abort();
-    else direct.abort();
-    return way;
+    const first = Promise.any([preferred, alternate]);
+    let result = replacement ? await Promise.race([first, replacement.changed]) : await first;
+    if (!result && replacement && !stopped()) {
+      // Give a retained dial a short head start, never the entire remaining budget.
+      if (deadline - Date.now() > 2 * HEAD_START_MS) {
+        const grace = Promise.withResolvers<void>();
+        const delay = setTimeout(grace.resolve, HEAD_START_MS);
+        try {
+          result = await Promise.race([first, alternate.catch(() => undefined), grace.promise]);
+        } finally {
+          clearTimeout(delay);
+        }
+      }
+      if (!result && !stopped()) {
+        const owner = new AbortController();
+        added = owner;
+        const more = openDirectWay(withSignal(owner), replacement.select()).then((way) => ({
+          way,
+          owner,
+        }));
+        result = await Promise.any([preferred, alternate, more]);
+      }
+    }
+    result ??= await first;
+    winner = result.owner;
+    return result.way;
   } catch (error) {
     // The server's error identifies the named machine even if every direct address failed.
     throw error instanceof AggregateError ? error.errors[0] : error;
   } finally {
     clearTimeout(timer);
     fallback.resolve();
+    for (const attempt of [relay, direct, added]) {
+      if (attempt !== winner) attempt?.abort();
+    }
   }
 }
 

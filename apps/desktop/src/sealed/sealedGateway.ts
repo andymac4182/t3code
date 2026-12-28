@@ -363,6 +363,9 @@ export async function openSealedGateway(
       pending && AbortSignal.any([lifetime.signal, pending.stop.signal]),
     );
     let revision = fixedRevision;
+    let original: readonly DirectAddress[] = [];
+    const untried = (address: string) =>
+      !original.some((dial) => dial.address === address && !dial.signal.aborted);
     const candidates = () => {
       // A prewarmed relay with no waiter need not start another connection.
       if (preferred && pending?.waiters === 0) {
@@ -371,15 +374,22 @@ export async function openSealedGateway(
       }
       // A server-first fallback may see a newer list than the one at the start of TLS.
       revision = fixedRevision;
-      if (pending && changed) pending.changed = changed.resolve;
-      return directAddresses(probes.signal);
+      const selected = directAddresses(probes.signal);
+      if (pending && changed) {
+        original = selected;
+        pending.changed = () => {
+          if (addresses.get().some(untried)) changed.resolve();
+        };
+      }
+      return selected;
     };
     const fixed = () =>
       directAddresses(probes.signal).filter((candidate) => candidate.fixedRevision !== undefined);
     const select = () => {
-      opening.reselected = true;
+      const added = fixed().filter(({ address }) => untried(address));
+      if (added.length > 0) opening.reselected = true;
       revision = fixedRevision;
-      return fixed();
+      return added;
     };
     // The relay already failed. A new fixed list gives this lane one direct attempt.
     const dial =
