@@ -43,6 +43,8 @@ const LANES: readonly Lane[] = ["sockets", "requests"];
 
 interface Opening {
   readonly way: Promise<Way>;
+  /** Only an uninstalled dial may be abandoned when the last waiter leaves. */
+  pending?: { readonly stop: AbortController; waiters: number };
   /** A later caller can join this dial after a sibling has changed the address list. */
   readonly fixedRevision: number;
   /** Discovery and competing dials stop when the lane changes, even if streams still drain. */
@@ -348,8 +350,19 @@ export async function openSealedGateway(
     const current = lanes.get(lane);
     if (current !== undefined) return current;
     const probes = new AbortController();
+    const preferred = mode !== "replacement" && serverFirst();
+    const pending = preferred ? { stop: new AbortController(), waiters: 0 } : undefined;
+    const connection = known(
+      lane,
+      pending && AbortSignal.any([lifetime.signal, pending.stop.signal]),
+    );
     let revision = fixedRevision;
     const candidates = () => {
+      // A prewarmed relay with no waiter need not start another connection.
+      if (pending?.waiters === 0) {
+        pending.stop.abort();
+        return [];
+      }
       // A server-first fallback may see a newer list than the one at the start of TLS.
       revision = fixedRevision;
       return directAddresses(probes.signal);
@@ -358,14 +371,14 @@ export async function openSealedGateway(
     const dial =
       mode === "replacement"
         ? openDirectWay(
-            known(lane),
+            connection,
             candidates().filter((candidate) => candidate.fixedRevision !== undefined),
           )
         : openBestWay(
-            known(lane),
+            connection,
             candidates,
             (better) => improve(lane, opening, better),
-            serverFirst(),
+            preferred,
             deadline,
           );
     const opening: Opening = {
@@ -373,8 +386,14 @@ export async function openSealedGateway(
         return revision;
       },
       probes,
+      ...(pending ? { pending } : {}),
       way: dial.then((way) => {
+        if (pending?.stop.signal.aborted || lanes.get(lane) !== opening) {
+          way.connection.http.destroy();
+          throw new SealedConnectionError("unreachable");
+        }
         if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
+        delete opening.pending;
         return way;
       }),
     };
@@ -391,6 +410,7 @@ export async function openSealedGateway(
     lane: Lane,
     caller?: {
       readonly submit: (http: NodeHttp2.ClientHttp2Session) => void;
+      readonly source: NodeHttp.ServerResponse | NodeNet.Socket;
       readonly cancelled: () => boolean;
       readonly read?: boolean;
     },
@@ -398,14 +418,22 @@ export async function openSealedGateway(
     // Callers sharing a dial keep their own deadlines across retries.
     const deadline = Date.now() + OPEN_TIMEOUT_MS;
     let opening = open(lane, deadline);
-    const timeout = Promise.withResolvers<never>();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      timeout.reject(new SealedConnectionError("unreachable"));
-    }, deadline - Date.now());
-    const expired = () => closed || timedOut || Date.now() >= deadline;
-    const wait = <T>(pending: Promise<T>) => Promise.race([pending, timeout.promise]);
+    if (opening.pending) opening.pending.waiters++;
+    const move = (next: Opening) => {
+      if (opening.pending) opening.pending.waiters--;
+      opening = next;
+      if (opening.pending) opening.pending.waiters++;
+    };
+    const cancelled = Promise.withResolvers<never>();
+    let stopped = false;
+    const stop = () => {
+      stopped = true;
+      cancelled.reject(new SealedConnectionError("unreachable"));
+    };
+    caller?.source.once("close", stop);
+    const timer = setTimeout(stop, deadline - Date.now());
+    const expired = () => closed || stopped || Date.now() >= deadline;
+    const wait = <T>(pending: Promise<T>) => Promise.race([pending, cancelled.promise]);
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         let way: Way;
@@ -417,7 +445,7 @@ export async function openSealedGateway(
           if (expired()) throw new SealedConnectionError("unreachable");
           const current = lanes.get(lane);
           if (current && current !== opening) {
-            opening = current;
+            move(current);
             continue;
           }
           if (!current || !session || session.retired || http.closed || http.destroyed) {
@@ -441,7 +469,7 @@ export async function openSealedGateway(
           // A sibling can replace the only fixed address while this dial awaits admission.
           const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
           if (!changed && !caller?.read) throw error;
-          opening = open(lane, deadline, changed ? "replacement" : "single");
+          move(open(lane, deadline, changed ? "replacement" : "single"));
           continue;
         }
         if (!caller.cancelled()) caller.submit(way.connection.http);
@@ -450,6 +478,15 @@ export async function openSealedGateway(
       throw new SealedConnectionError("unreachable");
     } finally {
       clearTimeout(timer);
+      caller?.source.off("close", stop);
+      if (opening.pending) opening.pending.waiters--;
+      if (expired() || caller?.cancelled()) {
+        for (const [name, active] of lanes) {
+          if (active.pending?.waiters !== 0) continue;
+          forget(name, active);
+          active.pending.stop.abort();
+        }
+      }
     }
   };
 
@@ -592,6 +629,7 @@ export async function openSealedGateway(
       } else if (hasBody) asked.pipe(stream);
     };
     follow("requests", {
+      source: response,
       submit: send,
       cancelled,
       read: asked.method === "GET" || asked.method === "HEAD",
@@ -612,6 +650,7 @@ export async function openSealedGateway(
       return;
     }
     follow("sockets", {
+      source: socket,
       cancelled: () => socket.destroyed || socket.readableEnded,
       submit: (http) => carryWebSocket(request, http, address(), asked, key, socket, head),
     }).catch(() => {

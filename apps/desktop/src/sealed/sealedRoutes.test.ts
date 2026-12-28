@@ -681,6 +681,70 @@ it("a relay-first read retry reserves direct admission inside the original deadl
   NodeAssert.deepEqual(relay.submitted, []);
 });
 
+it("the last cancelled caller stops pending relays before a backup can open", async () => {
+  const { app, direct, relay } = await missedDirectPing();
+  const abandoned = await pendingCaller(app, false);
+  const relays = [await relay.next(), await relay.next()];
+  await abandoned.cancel();
+  vi.advanceTimersByTime(11_000);
+  const result = await Promise.race([
+    Promise.all(relays.map((lane) => lane.closed)).then(() => "closed"),
+    direct.next().then(() => "dialled"),
+  ]);
+  NodeAssert.equal(result, "closed");
+  NodeAssert.equal(direct.attempts(), 1);
+  NodeAssert.deepEqual(relay.submitted, []);
+});
+
+it.each([false, true])(
+  "the preferred relay backup keeps a live caller when another cancels, socket=%s",
+  async (socket) => {
+    const { app, direct, relay } = await missedDirectPing();
+    const abandoned = await pendingCaller(app, socket);
+    const relays = [await relay.next(), await relay.next()];
+    const joined = NodeEvents.EventEmitter.once(app.listener, socket ? "upgrade" : "request");
+    const live = socket
+      ? upgrade(app.port, "/live").message
+      : localRequest(app.port, "POST", "/live").status;
+    await joined;
+    vi.advanceTimersByTime(11_000);
+    const backup = await direct.connect();
+    backup.welcome();
+    await abandoned.cancel();
+    backup.admit();
+    NodeAssert.equal(await live, socket ? "direct" : 200);
+    await Promise.all(relays.map((lane) => lane.closed));
+    NodeAssert.equal(direct.attempts(), 2);
+    NodeAssert.deepEqual(direct.submitted, [socket ? "CONNECT /live" : "POST /live"]);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
+
+it.each(["local cancellation", "gateway closure"])(
+  "%s stops both sides of a relay-first race during direct admission",
+  async (reason) => {
+    const { app, direct, relay, request, socket, pending, network } = await recoverBoth("DELETE");
+    vi.advanceTimersByTime(11_000);
+    const backups = [await direct.connect(), await direct.connect()];
+    for (const candidate of backups) candidate.welcome({ direct: [], tickets: ["s".repeat(22)] });
+    if (reason === "gateway closure") app.close();
+    else {
+      request.cancel();
+      socket.cancel();
+    }
+    NodeAssert.equal(await request.status, undefined);
+    NodeAssert.equal(await socket.message, "lost");
+    await Promise.all([...pending, ...backups].map((attempt) => attempt.closed));
+    vi.advanceTimersByTime(60_000);
+    NodeAssert.deepEqual(app.addresses.get(), [direct.address]);
+    NodeAssert.deepEqual(app.tickets, []);
+    NodeAssert.deepEqual(direct.submitted, []);
+    NodeAssert.deepEqual(relay.submitted, []);
+    NodeAssert.equal(network.relayDials, 2);
+    NodeAssert.equal(direct.attempts(), 3);
+  },
+);
+
 it("a delayed fallback counts the address revision it actually dialled", async () => {
   const { app, direct, relay, network } = await missedDirectPing();
   const replacement = await peer("direct");
