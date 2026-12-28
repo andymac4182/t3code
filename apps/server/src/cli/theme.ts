@@ -229,16 +229,16 @@ export const readSettingsObject = Effect.fn(function* (settingsPath: string) {
   const exists = yield* fs
     .exists(settingsPath)
     .pipe(Effect.mapError((cause) => new ThemeSettingsUnreadableError({ settingsPath, cause })));
-  if (!exists) return { raw: "", settings: {} };
-
-  const raw = yield* fs
-    .readFileString(settingsPath)
-    .pipe(Effect.mapError((cause) => new ThemeSettingsUnreadableError({ settingsPath, cause })));
-  if (raw.trim().length === 0) return { raw, settings: {} };
-
-  const settings = yield* decodeSettingsJson(raw).pipe(
-    Effect.mapError((cause) => new ThemeSettingsMalformedError({ settingsPath, cause })),
-  );
+  const raw = exists
+    ? yield* fs
+        .readFileString(settingsPath)
+        .pipe(Effect.mapError((cause) => new ThemeSettingsUnreadableError({ settingsPath, cause })))
+    : undefined;
+  const settings: typeof SparseSettings.Type = raw?.trim()
+    ? yield* decodeSettingsJson(raw).pipe(
+        Effect.mapError((cause) => new ThemeSettingsMalformedError({ settingsPath, cause })),
+      )
+    : {};
   return { raw, settings };
 });
 
@@ -256,9 +256,10 @@ const isLockedError = (cause: unknown) =>
  * The lock serializes separate CLI processes, whose read-check-rename would otherwise each
  * write back the keys they read and silently drop the other process's update.
  */
-export const updateSettingsFile = Effect.fn(function* (
+export const updateSettingsFile = Effect.fn(function* <E extends { readonly _tag: string } = never>(
   settingsPath: string,
   update: (settings: Readonly<Record<string, unknown>>) => Record<string, unknown>,
+  validate?: (raw: string | undefined) => Effect.Effect<void, E>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -277,6 +278,7 @@ export const updateSettingsFile = Effect.fn(function* (
 
   const attemptUpdate = Effect.gen(function* () {
     const { raw, settings } = yield* readSettingsObject(settingsPath);
+    if (validate) yield* validate(raw);
     const contents = yield* encodeSettingsJson(update(settings));
     yield* writeFileStringAtomically({
       filePath: lockTargetPath,
@@ -284,7 +286,10 @@ export const updateSettingsFile = Effect.fn(function* (
       // The server does not take the lock, and a process suspended past its lease loses it, so
       // the file can still change until the rename.
       beforeRename: fs.readFileString(lockTargetPath).pipe(
-        Effect.orElseSucceed(() => ""),
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(undefined),
+        ),
         Effect.flatMap((current) =>
           current === raw
             ? Effect.void

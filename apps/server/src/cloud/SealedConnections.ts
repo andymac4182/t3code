@@ -3,6 +3,7 @@ import * as NodeNet from "node:net";
 import type {
   SealedConnectionsMode,
   ServerSettings as Settings,
+  ServerSettingsError,
 } from "@t3tools/contracts/settings";
 import type { SealedDevice, SealedLinkUnavailableReason } from "@t3tools/contracts/auth";
 import { AuthStandardClientScopes, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
@@ -29,9 +30,8 @@ import * as RelayConnector from "./RelayConnector.ts";
 
 /** What the user chose, for the connector to be started with. */
 export class SealedConnectionsChoice extends Context.Reference<{
-  readonly current: Effect.Effect<RelayConnector.SealedChoice>;
-  /** Also emits when another setting changed. */
-  readonly changes: Stream.Stream<RelayConnector.SealedChoice>;
+  readonly current: Effect.Effect<RelayConnector.SealedChoice, ServerSettingsError>;
+  readonly changes: Stream.Stream<void>;
 }>("t3/cloud/SealedConnections/SealedConnectionsChoice", {
   defaultValue: () => ({
     current: Effect.succeed(RelayConnector.UNSEALED),
@@ -39,7 +39,9 @@ export class SealedConnectionsChoice extends Context.Reference<{
   }),
 }) {}
 
-const choiceIn = (settings: Settings): RelayConnector.SealedChoice => ({
+const choiceIn = (
+  settings: Pick<Settings, "sealedConnections" | "sealedConnectionsListen">,
+): RelayConnector.SealedChoice => ({
   mode: settings.sealedConnections,
   listen: isListenAddress(settings.sealedConnectionsListen)
     ? settings.sealedConnectionsListen
@@ -53,21 +55,15 @@ export const isListenAddress = (value: string): boolean => {
 };
 
 export const chosenMode = (serverSettings: ServerSettings.ServerSettingsService["Service"]) =>
-  serverSettings.getSettings.pipe(
-    Effect.map((settings) => settings.sealedConnections),
-    Effect.orElseSucceed(() => "off" as const),
-  );
+  Effect.map(serverSettings.getConnectionSettings, (settings) => settings.sealedConnections);
 
 export const layerChoice = Layer.effect(
   SealedConnectionsChoice,
   Effect.gen(function* () {
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     return {
-      current: serverSettings.getSettings.pipe(
-        Effect.map(choiceIn),
-        Effect.orElseSucceed(() => RelayConnector.UNSEALED),
-      ),
-      changes: serverSettings.streamChanges.pipe(Stream.map(choiceIn)),
+      current: Effect.map(serverSettings.getConnectionSettings, choiceIn),
+      changes: yield* serverSettings.subscribeConnectionChanges,
     };
   }),
 );

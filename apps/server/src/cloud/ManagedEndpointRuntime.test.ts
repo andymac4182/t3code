@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { ServerSettingsError } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -30,10 +31,14 @@ import * as RelayClient from "@t3tools/shared/relayClient";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import { makeManagedTunnelRecovery } from "./managedTunnelStartup.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as RelayClientLedger from "./RelayClientLedger.ts";
+import type { SealedChoice } from "./RelayConnector.ts";
+import * as SealedConnections from "./SealedConnections.ts";
 
 const layerRelayClientAvailable = Layer.unwrap(
   Effect.gen(function* () {
@@ -133,6 +138,7 @@ function makeHandle(input: {
   readonly pid: number;
   readonly onKill: () => void;
   readonly exitCode?: Effect.Effect<ChildProcessSpawner.ExitCode>;
+  readonly isRunning?: Effect.Effect<boolean>;
   readonly output?: Stream.Stream<Uint8Array>;
 }) {
   const exitCode = input.exitCode ?? Effect.never;
@@ -140,7 +146,7 @@ function makeHandle(input: {
     pid: ChildProcessSpawner.ProcessId(input.pid),
     exitCode,
     exitStatus: Effect.map(exitCode, (code) => ({ _tag: "Exited", code })),
-    isRunning: Effect.succeed(true),
+    isRunning: input.isRunning ?? Effect.succeed(true),
     kill: () =>
       Effect.sync(() => {
         input.onKill();
@@ -381,6 +387,7 @@ describe("CloudManagedEndpointRuntime", () => {
         const handle = makeHandle({
           pid: 800 + index,
           exitCode: Deferred.await(exit),
+          isRunning: Effect.map(Deferred.isDone(exit), (done) => !done),
           output: Stream.fromQueue(output),
           onKill: () => {
             killed.push(800 + index);
@@ -1496,6 +1503,168 @@ describe("CloudManagedEndpointRuntime", () => {
         expect(fixture.killed).toEqual([800]);
         expect(fixture.spawned[1]?.options.env?.RELAY_CONNECTOR_TOKEN).toBe("new-token");
       }),
+    );
+
+    const makeSealedRuntime = Effect.fnUntraced(function* (
+      initial: SealedChoice | null,
+      failSpawn?: number,
+    ) {
+      const fixture = yield* makeTransportSpawner(failSpawn === undefined ? {} : { failSpawn });
+      const changes = yield* Queue.unbounded<Deferred.Deferred<void>>();
+      const error = new ServerSettingsError({
+        operation: "read-file",
+        settingsPath: "settings.json",
+      });
+      let choice = initial;
+      const runtime = yield* buildRelayRuntime(fixture.spawner).pipe(
+        Effect.provideService(SealedConnections.SealedConnectionsChoice, {
+          current: Effect.suspend(() =>
+            choice === null ? Effect.fail(error) : Effect.succeed(choice),
+          ),
+          changes: Stream.fromQueue(changes).pipe(
+            Stream.flatMap((done) =>
+              Stream.make(undefined).pipe(Stream.ensuring(Deferred.succeed(done, undefined))),
+            ),
+          ),
+        }),
+      );
+      const change = Effect.fnUntraced(function* (next: SealedChoice | null) {
+        const done = yield* Deferred.make<void>();
+        choice = next;
+        yield* Queue.offer(changes, done);
+        yield* Deferred.await(done);
+      });
+      return { fixture, runtime, change, apply: runtime.applyConfig(relayConfig) };
+    });
+
+    const required = { mode: "only", listen: "127.0.0.1:7443" } as const;
+
+    it.effect("requests recovery if a changed listener fails to spawn", () =>
+      Effect.gen(function* () {
+        const { fixture, runtime, change, apply } = yield* makeSealedRuntime(required, 1);
+        yield* apply;
+        const listen = "127.0.0.1:7444";
+        yield* change({ ...required, listen });
+        expect(fixture.spawned).toHaveLength(2);
+        expect(yield* runtime.inspectConnector).toBeNull();
+        expect(Option.getOrNull(yield* Stream.runHead(runtime.recoveryRequests))).toMatchObject({
+          config: relayConfig,
+          tunnelRejected: false,
+        });
+        expect(yield* apply).toMatchObject({ status: "running", pid: 802 });
+        expect(fixture.spawned[2]?.options.env?.RELAY_CONNECTOR_DIRECT).toBe(listen);
+      }),
+    );
+
+    it.effect("keeps crash backoff through an unrelated settings event", () =>
+      Effect.gen(function* () {
+        const { fixture, runtime, change, apply } = yield* makeSealedRuntime(required);
+        yield* apply;
+        yield* Queue.take(fixture.started);
+        yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(1));
+        expect(yield* Queue.take(fixture.started)).toBe(1);
+        yield* Deferred.succeed(fixture.exits[1]!, ChildProcessSpawner.ExitCode(1));
+        yield* TestClock.adjust(500);
+        yield* change(required);
+        expect(fixture.spawned).toHaveLength(2);
+        expect(yield* runtime.inspectConnector).toBeNull();
+        yield* TestClock.adjust(500);
+        expect(yield* Queue.take(fixture.started)).toBe(2);
+        expect(fixture.spawned[2]?.options.env?.RELAY_CONNECTOR_SEALED).toBe("only");
+      }),
+    );
+
+    it.effect("waits for readable settings before starting or replacing a sealed connector", () =>
+      Effect.gen(function* () {
+        const { fixture, runtime, change, apply } = yield* makeSealedRuntime(null);
+        const failed = yield* apply;
+        expect(failed).toMatchObject({
+          status: "failed",
+          reason: expect.stringContaining("settings"),
+        });
+        expect(ManagedEndpointRuntime.isRetryableManagedEndpointRuntimeStatus(failed)).toBe(true);
+        expect(fixture.spawned).toEqual([]);
+
+        yield* change(required);
+        expect(yield* Queue.take(fixture.started)).toBe(0);
+        expect(fixture.spawned[0]?.options.env).toMatchObject({
+          RELAY_CONNECTOR_SEALED: "only",
+          RELAY_CONNECTOR_DIRECT: required.listen,
+        });
+        yield* change(null);
+        expect(yield* apply).toMatchObject({ status: "failed" });
+        expect(fixture.killed).toEqual([]);
+        yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(1));
+        yield* Stream.runHead(runtime.recoveryRequests);
+        expect(yield* apply).toMatchObject({ status: "failed" });
+        expect(yield* runtime.inspectConnector).toBeNull();
+        expect(fixture.spawned).toHaveLength(1);
+
+        yield* change(required);
+        expect(yield* Queue.take(fixture.started)).toBe(1);
+        expect(fixture.spawned[1]?.options.env?.RELAY_CONNECTOR_SEALED).toBe("only");
+        yield* change({ mode: "off", listen: null });
+        expect(yield* Queue.take(fixture.started)).toBe(2);
+        expect(fixture.spawned[2]?.options.env?.RELAY_CONNECTOR_SEALED).toBeUndefined();
+        expect(yield* apply).toMatchObject({ status: "running", pid: 802 });
+      }),
+    );
+
+    it.effect(
+      "stops an on connector when the watched file disappears and restarts after repair",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
+          const settingsLayer = ServerSettings.layer.pipe(
+            Layer.provide(emptySecretStoreLayer),
+            Layer.provide(ManagedPolicy.layerTest()),
+            Layer.provide(SqlitePersistence.layerMemory),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-relay-settings-" }),
+            ),
+          );
+          const notify = Effect.fnUntraced(function* (_tag: "Remove" | "Create") {
+            yield* Queue.offer(events, { _tag, path: "settings.json" }).pipe(
+              Effect.delay(1),
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            yield* TestClock.adjust("1 second");
+          });
+          yield* Effect.gen(function* () {
+            const { settingsPath } = yield* ServerConfig.ServerConfig;
+            const settings = yield* ServerSettings.ServerSettingsService;
+            yield* fs.writeFileString(settingsPath, '{"sealedConnections":"on"}');
+            yield* settings.start;
+            const fixture = yield* makeTransportSpawner();
+            const runtime = yield* buildRelayRuntime(fixture.spawner);
+            yield* runtime.applyConfig(relayConfig);
+            expect(yield* Queue.take(fixture.started)).toBe(0);
+            expect(fixture.spawned[0]?.options.env?.RELAY_CONNECTOR_SEALED).toBe("on");
+
+            yield* fs.remove(settingsPath);
+            yield* notify("Remove");
+            yield* Stream.runHead(runtime.readinessChanged);
+            expect(fixture.killed).toEqual([800]);
+            expect(yield* runtime.inspectConnector).toBeNull();
+            yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+            yield* notify("Create");
+            expect(yield* Queue.take(fixture.started)).toBe(1);
+            expect(fixture.spawned[1]?.options.env?.RELAY_CONNECTOR_SEALED).toBe("only");
+          }).pipe(
+            Effect.provide(SealedConnections.layerChoice.pipe(Layer.provideMerge(settingsLayer))),
+            Effect.provideService(
+              FileSystem.FileSystem,
+              FileSystem.FileSystem.of({
+                ...fs,
+                watch: (_directory, options) => {
+                  options?.onReady?.();
+                  return Stream.fromQueue(events);
+                },
+              }),
+            ),
+          );
+        }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
 
     it.effect("restarts a connector that misses three heartbeats in a row", () =>

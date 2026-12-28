@@ -3,7 +3,7 @@ import {
   AuthRelayWriteScope,
   type SealedLinkUnavailableReason,
 } from "@t3tools/contracts/auth";
-import { SealedConnectionsMode } from "@t3tools/contracts/settings";
+import { SealedConnectionsMode, ServerSettingsError } from "@t3tools/contracts/settings";
 import {
   type EnvironmentConnectReachability,
   EnvironmentHttpApi,
@@ -32,7 +32,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
-import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
@@ -80,8 +79,9 @@ import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as RunningServer from "./runningServer.ts";
 import { resolveHostCliHint } from "./invocation.ts";
 import * as CliService from "./service.ts";
-import { readSettingsObject, updateSettingsFile } from "./theme.ts";
+import { updateSettingsFile } from "./theme.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { printJson } from "./thread.ts";
 
 const jsonFlag = Flag.Boolean("json").pipe(
@@ -931,11 +931,36 @@ const describeUnavailableLink = (reason: SealedLinkUnavailableReason): string =>
   }
 };
 
-const isSealedConnectionsMode = Schema.is(SealedConnectionsMode);
-const readSealedConnectionsMode = Effect.gen(function* () {
+const saveEncryptionSetting = Effect.fn("cloud.cli.saveEncryptionSetting")(function* (
+  ...[key, value]:
+    | ["sealedConnections", SealedConnectionsMode]
+    | ["sealedConnectionsListen", string]
+) {
   const { settingsPath } = yield* ServerConfig.ServerConfig;
-  const { settings } = yield* readSettingsObject(settingsPath);
-  return isSealedConnectionsMode(settings.sealedConnections) ? settings.sealedConnections : "off";
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  const file = yield* ServerSettings.openSettingsFileForEdit;
+  const current = yield* file.read;
+  if (policy.settings.lockedPaths.includes(key)) {
+    if (current[key] === value) return;
+    return yield* new ServerSettingsError({
+      settingsPath,
+      operation: "write-managed-setting",
+      managedSetting: key,
+      managedBy: policy.summary?.organization,
+    });
+  }
+  yield* updateSettingsFile(
+    settingsPath,
+    (settings) => ({ ...settings, [key]: value }),
+    file.validate,
+  );
+  if ((yield* file.read)[key] !== value) {
+    return yield* new CliError.UserError({
+      cause: settingsPath,
+      userMessage:
+        "The encrypted connection setting did not take effect. Check the server settings and managed policy.",
+    });
+  }
 });
 
 const encryptionSetCommand = Command.make("set", {
@@ -951,12 +976,7 @@ const encryptionSetCommand = Command.make("set", {
     runCloudCommand(
       flags,
       Effect.gen(function* () {
-        const { settingsPath } = yield* ServerConfig.ServerConfig;
-        // A running server watches this file and restarts its connector.
-        yield* updateSettingsFile(settingsPath, (settings) => ({
-          ...settings,
-          sealedConnections: flags.mode,
-        }));
+        yield* saveEncryptionSetting("sealedConnections", flags.mode);
         yield* Console.log(`Encrypted connections: ${flags.mode}.`);
       }),
     ),
@@ -985,11 +1005,7 @@ const encryptionListenCommand = Command.make("listen", {
             userMessage: `${flags.address} is not an address and a port, such as 0.0.0.0:7443.`,
           });
         }
-        const { settingsPath } = yield* ServerConfig.ServerConfig;
-        yield* updateSettingsFile(settingsPath, (settings) => ({
-          ...settings,
-          sealedConnectionsListen: listen,
-        }));
+        yield* saveEncryptionSetting("sealedConnectionsListen", listen);
         yield* Console.log(
           listen === ""
             ? "Encrypted connections come through T3 Connect only."
@@ -1006,9 +1022,8 @@ const encryptionLinkCommand = Command.make("link", projectLocationFlags).pipe(
     runCloudCommand(
       flags,
       Effect.gen(function* () {
-        const made = yield* SealedConnections.createLink({
-          mode: yield* readSealedConnectionsMode,
-        });
+        const settings = yield* ServerSettings.readVerifiedServerSettingsFromDisk;
+        const made = yield* SealedConnections.createLink({ mode: settings.sealedConnections });
         if (made.type === "unavailable") {
           return yield* new CliError.UserError({
             cause: made.reason,

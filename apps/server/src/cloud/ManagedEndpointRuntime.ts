@@ -1191,6 +1191,7 @@ export const make = Effect.gen(function* () {
 
   const launchRelayConnector = Effect.fnUntraced(function* (
     config: RelayManagedEndpointRuntimeConfig,
+    sealed: RelayConnector.SealedChoice,
   ): Effect.fn.Return<ConnectorLaunch | ConnectorLaunchFailure> {
     const executablePath = yield* RelayConnector.resolveExecutable(env);
     if (executablePath === null) {
@@ -1207,7 +1208,6 @@ export const make = Effect.gen(function* () {
     if (Result.isFailure(prepared)) {
       return { failure: "spawn-failed", reason: String(prepared.failure) };
     }
-    const sealed = yield* sealedConnections.current;
     return {
       command: RelayConnector.command({
         sealed: { ...sealed, port },
@@ -1291,7 +1291,33 @@ export const make = Effect.gen(function* () {
 
     const nextConfigKey = runtimeConfigKey(config);
     const active = yield* Ref.get(activeRef);
-    if (active?.configKey === nextConfigKey) {
+    const choice =
+      providerKind === "t3_relay"
+        ? yield* Effect.result(sealedConnections.current)
+        : Result.succeed(RelayConnector.UNSEALED);
+    if (Result.isFailure(choice)) {
+      // Keep a running sealed-only connector for this tunnel, but don't certify a new start.
+      if (
+        active?.configKey !== nextConfigKey ||
+        active.providerKind !== "t3_relay" ||
+        active.sealed.mode !== "only"
+      ) {
+        yield* stopActive;
+      }
+      return {
+        status: "failed",
+        providerKind,
+        failure: "spawn-failed",
+        reason: "Could not read encrypted connection settings.",
+        ...tunnelIdentity(config),
+      } satisfies CloudManagedEndpointRuntimeStatus;
+    }
+    const sealed = choice.success;
+    if (
+      active?.configKey === nextConfigKey &&
+      (active.providerKind !== "t3_relay" ||
+        (active.sealed.mode === sealed.mode && active.sealed.listen === sealed.listen))
+    ) {
       const isRunning = yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false));
       const restored =
         !isRunning && active.providerKind === "cloudflare_tunnel"
@@ -1311,7 +1337,7 @@ export const make = Effect.gen(function* () {
     yield* stopActive;
 
     const launch = yield* providerKind === "t3_relay"
-      ? launchRelayConnector(config)
+      ? launchRelayConnector(config, sealed)
       : launchCloudflared(config, superseded);
     if ("failure" in launch) {
       return {
@@ -1431,16 +1457,26 @@ export const make = Effect.gen(function* () {
     );
   }, reconcileSemaphore.withPermits(1));
 
-  // The connector reads the setting when it starts. Its supervisor starts the next one.
+  // A repaired file can unblock a start even when there is no running connector to restart.
   yield* sealedConnections.changes.pipe(
-    Stream.runForEach((choice) =>
+    Stream.runForEach(() =>
       Effect.gen(function* () {
+        const config = yield* Ref.get(desiredConfigRef);
+        if (shutdownSignalReceived || config?.providerKind !== "t3_relay") return;
+        // The supervisor owns an exited child until its crash backoff expires.
         const active = yield* Ref.get(activeRef);
-        if (active?.providerKind !== "t3_relay") return;
-        if (active.sealed.mode === choice.mode && active.sealed.listen === choice.listen) return;
-        yield* active.child
-          .kill({ forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER })
-          .pipe(Effect.ignore);
+        if (active && !(yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false))))
+          return;
+        const status = yield* reconcileConfig(config);
+        if (status.status === "failed") {
+          if (!(yield* Ref.get(activeRef))) {
+            yield* Queue.offer(readinessChanges, undefined);
+            yield* offerRecovery(config);
+          }
+          yield* Effect.logWarning("Failed to apply relay connector settings", {
+            failure: status.failure,
+          });
+        }
       }).pipe(reconcileSemaphore.withPermits(1)),
     ),
     Effect.forkIn(runtimeScope),
