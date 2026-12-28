@@ -696,3 +696,85 @@ it.each(["GET", "HEAD", "DELETE"])(
     NodeAssert.deepEqual(relay.submitted, [method + " /lost"]);
   },
 );
+
+it.each(["completion", "cancellation"])(
+  "a submitted mutation stays on a retired relay until %s without blocking open",
+  async (ending) => {
+    setup();
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const app = await client(relay.address, true, [direct.address]);
+    const opening = app.open();
+    const candidate = await direct.connect();
+    candidate.welcome({ tickets: ["d".repeat(22)] });
+    vi.advanceTimersByTime(250);
+    const stalled = await relay.connect();
+    const request = NodeEvents.EventEmitter.once(app.listener, "request");
+    const mutation = localRequest(app.port, "DELETE", "/pending");
+    await request;
+    candidate.admit();
+    await opening;
+    NodeAssert.equal(await app.ask(), "direct/read");
+
+    // The replacement must be usable while the relay still owes its welcome and a response.
+    const submitted = Promise.withResolvers<NodeHttp2.ServerHttp2Stream>();
+    stalled.welcome({ tickets: ["r".repeat(22)], direct: [] });
+    stalled.admit(undefined, submitted.resolve);
+    const stream = await submitted.promise;
+    if (ending === "completion") {
+      stream.respond({ ":status": 204 });
+      stream.end();
+      NodeAssert.equal(await mutation.status, 204);
+    } else {
+      mutation.cancel();
+      NodeAssert.equal(await mutation.status, undefined);
+    }
+    await stalled.closed;
+    NodeAssert.deepEqual(relay.submitted, ["DELETE /pending"]);
+    NodeAssert.deepEqual(direct.submitted, ["GET /read"]);
+    NodeAssert.deepEqual(app.addresses.get(), [direct.address]);
+    NodeAssert.deepEqual(app.tickets, ["d".repeat(22)]);
+  },
+);
+
+it("cancelling one upgrade during SETTINGS does not submit it or cancel a live upgrade", async () => {
+  setup();
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  await app.pair(relay);
+  const upgraded = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+  const abandoned = upgrade(app.port, "/abandoned");
+  const [, connection] = await upgraded;
+  const sockets = await relay.connect();
+  sockets.welcome();
+  const ended = NodeEvents.EventEmitter.once(connection, "end");
+  const accepted = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+  const active = upgrade(app.port);
+  await accepted;
+  abandoned.cancel();
+  await ended;
+  sockets.admit();
+  NodeAssert.equal(await active.message, "relay");
+  NodeAssert.deepEqual(relay.submitted, ["CONNECT /socket"]);
+});
+
+it("close stops callers waiting for a shared redial and WebSocket SETTINGS", async () => {
+  setup("1");
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  const original = await app.pair(relay);
+  const socket = upgrade(app.port);
+  const sockets = await relay.connect();
+  sockets.welcome();
+  original.drop();
+  await app.closed[0];
+  const mutation = localRequest(app.port, "DELETE", "/pending");
+  const pending = await relay.next();
+  app.close();
+  NodeAssert.equal(await mutation.status, undefined);
+  NodeAssert.equal(await socket.message, "lost");
+  await Promise.all([sockets.closed, pending.closed, ...app.closed]);
+  vi.advanceTimersByTime(60_000);
+  NodeAssert.deepEqual(relay.submitted, []);
+  NodeAssert.equal(relay.attempts(), 3);
+});
