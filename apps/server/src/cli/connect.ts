@@ -939,7 +939,18 @@ const saveEncryptionSetting = Effect.fn("cloud.cli.saveEncryptionSetting")(funct
   const { settingsPath } = yield* ServerConfig.ServerConfig;
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const file = yield* ServerSettings.openSettingsFileForEdit;
-  const current = yield* file.read;
+  const checkMode = (settings: { readonly sealedConnections: SealedConnectionsMode }) =>
+    key === "sealedConnectionsListen" && value === "ask" && settings.sealedConnections === "off"
+      ? Effect.fail(
+          new CliError.UserError({
+            cause: value,
+            userMessage:
+              "Turn on encrypted connections before using `ask`. Run `t3 connect encryption set on` or `t3 connect encryption set only`.",
+          }),
+        )
+      : Effect.void;
+  const read = file.read.pipe(Effect.tap(checkMode));
+  const current = yield* read;
   if (policy.settings.lockedPaths.includes(key)) {
     if (current[key] === value) return;
     return yield* new ServerSettingsError({
@@ -952,9 +963,9 @@ const saveEncryptionSetting = Effect.fn("cloud.cli.saveEncryptionSetting")(funct
   yield* updateSettingsFile(
     settingsPath,
     (settings) => ({ ...settings, [key]: value }),
-    file.validate,
+    (raw) => file.verify(raw).pipe(Effect.flatMap(checkMode)),
   );
-  if ((yield* file.read)[key] !== value) {
+  if ((yield* read)[key] !== value) {
     return yield* new CliError.UserError({
       cause: settingsPath,
       userMessage:
@@ -987,7 +998,7 @@ const encryptionListenCommand = Command.make("listen", {
   ...projectLocationFlags,
   address: Argument.String("address").pipe(
     Argument.withDescription(
-      "`off`, or an address and a port of this machine, such as `0.0.0.0:7443` for all it has. For a computer that travels, take its Tailscale address or `off`.",
+      "`off`, `ask` for direct connections on request with encryption enabled, or a local IP address and port such as `0.0.0.0:7443`. For a computer that travels, use its Tailscale address or `off`.",
     ),
   ),
 }).pipe(
@@ -999,16 +1010,22 @@ const encryptionListenCommand = Command.make("listen", {
       flags,
       Effect.gen(function* () {
         const listen = flags.address === "off" ? "" : flags.address;
-        if (listen !== "" && !SealedConnections.isListenAddress(listen)) {
+        if (listen !== "" && !SealedConnections.isDirectListener(listen)) {
           return yield* new CliError.UserError({
             cause: flags.address,
-            userMessage: `${flags.address} is not an address and a port, such as 0.0.0.0:7443.`,
+            userMessage:
+              "Choose `off`, `ask`, or a local IP address and port such as 0.0.0.0:7443.",
           });
         }
         yield* saveEncryptionSetting("sealedConnectionsListen", listen);
+        if (listen === "ask") {
+          return yield* Console.log(
+            "Saved `ask` for direct encrypted connections. This requires a compatible relay connector. Run `t3 connect encryption listen off` to turn it off.",
+          );
+        }
         yield* Console.log(
           listen === ""
-            ? "Encrypted connections come through T3 Connect only."
+            ? "Direct encrypted connections are off."
             : `Encrypted connections also come to ${listen}, once they are on.\n\nOn a café's or a hotel's Wi-Fi, strangers there can try to connect too. They can't get in or read anything, but they can keep this machine busy. For a computer that travels, take its Tailscale address, or turn this off with \`t3 connect encryption listen off\`.`,
         );
       }),

@@ -3,6 +3,7 @@ import * as NodeHttp from "node:http";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -16,6 +17,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as TestConsole from "effect/testing/TestConsole";
 
 import { runCliWith } from "../binCli.ts";
@@ -118,13 +120,39 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
       return { fs, directory, settingsPath, policyPath, run };
     });
 
-    it.effect("rejects a truncated file under the lock and a corrupt file on retry", () =>
+    it.effect("opts into listen ask only with encryption enabled and can turn it off", () =>
+      Effect.gen(function* () {
+        const { fs, settingsPath, run } = yield* setup;
+        const saved = fs
+          .readFileString(settingsPath)
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))));
+        assert.isTrue(yield* Effect.isFailure(run("listen", "ask")));
+        assert.isFalse(yield* fs.exists(settingsPath));
+        yield* run("set", "only");
+        assert.equal((yield* saved).sealedConnectionsListen, "");
+        yield* run("listen", "ask");
+        assert.equal((yield* saved).sealedConnectionsListen, "ask");
+        assert.isTrue(yield* Effect.isFailure(run("listen", "ask:7443")));
+        assert.equal((yield* saved).sealedConnectionsListen, "ask");
+        yield* run("listen", "off");
+        assert.equal((yield* saved).sealedConnectionsListen, "");
+        assert.equal((yield* saved).sealedConnections, "only");
+        yield* run("set", "on");
+        yield* run("listen", "127.0.0.1:7443");
+        assert.equal((yield* saved).sealedConnectionsListen, "127.0.0.1:7443");
+        yield* run("set", "off");
+        assert.equal((yield* saved).sealedConnections, "off");
+      }),
+    );
+
+    it.effect("rechecks the file under the lock and after concurrent changes", () =>
       Effect.gen(function* () {
         const { fs, directory, settingsPath, run } = yield* setup;
-        for (const replacement of [
-          "",
-          '{"sealedConnections":"only","usageHistoryRetentionDays":0}',
-        ]) {
+        for (const [replacement, listener] of [
+          ["", "127.0.0.1:7443"],
+          ['{"sealedConnections":"only","usageHistoryRetentionDays":0}', "127.0.0.1:7443"],
+          ['{"sealedConnections":"off"}', "ask"],
+        ] as const) {
           yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
           let changed = false;
           const replace = Effect.suspend(() => {
@@ -151,7 +179,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
                   ),
                 ),
           });
-          const failed = yield* run("listen", "127.0.0.1:7443").pipe(
+          const failed = yield* run("listen", listener).pipe(
             Effect.provideService(FileSystem.FileSystem, racingFs),
             Effect.isFailure,
           );

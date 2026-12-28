@@ -43,13 +43,15 @@ const choiceIn = (
   settings: Pick<Settings, "sealedConnections" | "sealedConnectionsListen">,
 ): RelayConnector.SealedChoice => ({
   mode: settings.sealedConnections,
-  listen: isListenAddress(settings.sealedConnectionsListen)
-    ? settings.sealedConnectionsListen
-    : null,
+  listen:
+    settings.sealedConnections !== "off" && isDirectListener(settings.sealedConnectionsListen)
+      ? settings.sealedConnectionsListen
+      : null,
 });
 
-/** An address of this machine, which has no name, and a port. */
-export const isListenAddress = (value: string): boolean => {
+/** The connector can take requests on demand or listen on a fixed local IP and port. */
+export const isDirectListener = (value: string): boolean => {
+  if (value === "ask") return true;
   const host = value.slice(0, value.lastIndexOf(":"));
   return isDirectAddress(value) && NodeNet.isIP(host.replace(/^\[(.+)\]$/, "$1")) !== 0;
 };

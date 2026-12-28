@@ -653,7 +653,7 @@ const makeSettingsFileReader = Effect.gen(function* () {
 export const openSettingsFileForEdit = makeSettingsFileReader.pipe(
   Effect.map(({ verify }) => ({
     read: verify(),
-    validate: (raw: string | undefined) => verify({ raw }).pipe(Effect.asVoid),
+    verify: (raw: string | undefined) => verify({ raw }),
   })),
 );
 
