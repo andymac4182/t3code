@@ -17,6 +17,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestConsole from "effect/testing/TestConsole";
+import { lockSync } from "proper-lockfile";
 
 import { runCliWith } from "../binCli.ts";
 import { tryLockSettingsTarget } from "../settingsFileLock.ts";
@@ -62,12 +63,14 @@ const writeSettings = (baseDir: string, settings: Record<string, unknown>) => {
   NodeFS.writeFileSync(settingsPathFor(baseDir), `${JSON.stringify(settings, null, 2)}\n`);
 };
 
-const pausedWriter = Effect.gen(function* () {
+const pausedWriter = Effect.fnUntraced(function* (owner: "current" | "legacy" = "current") {
   const fs = yield* FileSystem.FileSystem;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-owner-" });
   writeSettings(baseDir, { existing: true });
   const settingsPath = settingsPathFor(baseDir);
+  const targetPath = yield* fs.realPath(settingsPath);
+  const lockfilePath = NodePath.join(NodePath.dirname(targetPath), ".settings.json.lock");
   const child = yield* spawner.spawn(
     ChildProcess.make(
       process.execPath,
@@ -79,15 +82,28 @@ const pausedWriter = Effect.gen(function* () {
         import * as Effect from "effect/Effect";
         import * as FileSystem from "effect/FileSystem";
         import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+        import { lock as legacyLock } from "proper-lockfile";
         const { acquireSettingsFileLock } = await import(process.argv[1]);
         await Effect.runPromise(Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
-          const lock = yield* acquireSettingsFileLock(process.argv[2]);
-          const raw = yield* fs.readFileString(lock.targetPath);
+          const [, , targetPath, lockfilePath, owner] = process.argv;
+          const lock = owner === "legacy" ? undefined : yield* acquireSettingsFileLock(targetPath);
+          if (!lock) {
+            yield* Effect.acquireRelease(
+              Effect.promise(() => legacyLock(targetPath, {
+                realpath: false, lockfilePath, stale: 30_000, onCompromised: () => {}
+              })),
+              release => Effect.promise(() => release())
+            );
+          }
+          const raw = yield* fs.readFileString(targetPath);
+          const check = lock ? lock.assertUnchanged(raw) : fs.readFileString(targetPath).pipe(
+            Effect.flatMap(current => current === raw ? Effect.void : Effect.die("settings changed"))
+          );
           yield* writeFileStringAtomically({
-            filePath: lock.targetPath,
+            filePath: targetPath,
             contents: JSON.stringify({ ...JSON.parse(raw), defaultTheme: "ocean" }),
-            beforeRename: lock.assertUnchanged(raw).pipe(Effect.andThen(Effect.promise(() =>
+            beforeRename: check.pipe(Effect.andThen(Effect.promise(() =>
               new Promise(resolve => {
                 process.stdin.once("data", resolve);
                 process.stdout.write("staged");
@@ -97,10 +113,13 @@ const pausedWriter = Effect.gen(function* () {
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
       `,
         new URL("../settingsFileLock.ts", import.meta.url).href,
-        settingsPath,
+        targetPath,
+        lockfilePath,
+        owner,
       ],
       {
         cwd: NodePath.resolve(import.meta.dirname, "../.."),
+        detached: false,
         stdin: "pipe",
         stderr: "inherit",
         killSignal: "SIGKILL",
@@ -108,41 +127,47 @@ const pausedWriter = Effect.gen(function* () {
     ),
   );
   assert.equal(Option.getOrThrow(yield* Stream.runHead(Stream.decodeText(child.stdout))), "staged");
-  return { baseDir, settingsPath, child };
+  return { baseDir, settingsPath, targetPath, lockfilePath, child };
 });
 
-it.live("keeps a suspended writer's lock through the final rename", () =>
-  Effect.gen(function* () {
-    const { baseDir, settingsPath, child } = yield* pausedWriter;
-    if (!windowsHost) process.kill(child.pid, "SIGSTOP");
-    NodeFS.utimesSync(
-      NodePath.join(NodePath.dirname(settingsPath), ".settings.json.lock.sqlite"),
-      1,
-      1,
-    );
-    const competing = yield* updateSettingsFile(settingsPath, (settings) => ({
-      ...settings,
-      environmentName: "Alpha",
-    })).pipe(Effect.result);
-    if (!windowsHost) process.kill(child.pid, "SIGCONT");
-    yield* Stream.run(Stream.encodeText(Stream.make("resume")), child.stdin);
-    assert.equal(yield* child.exitCode, 0);
-    assert.equal(competing._tag, "Failure");
-    if (competing._tag === "Failure")
-      assert.equal(competing.failure._tag, "ThemeSettingsBusyError");
-    assert.deepEqual(readSettings(baseDir), { existing: true, defaultTheme: "ocean" });
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+it.live.each(["current", "legacy"] as const)(
+  "keeps a suspended writer's lock through the final rename (%s)",
+  (owner) =>
+    Effect.gen(function* () {
+      const { baseDir, settingsPath, targetPath, lockfilePath, child } = yield* pausedWriter(owner);
+      const tryLegacy = () =>
+        lockSync(targetPath, { realpath: false, lockfilePath, stale: 30_000 })();
+      if (!windowsHost) process.kill(child.pid, "SIGSTOP");
+      NodeFS.utimesSync(lockfilePath, 1, 1);
+      if (owner === "current") {
+        NodeFS.utimesSync(lockfilePath + ".sqlite", 1, 1);
+        assert.throws(tryLegacy);
+      }
+      const competing = yield* updateSettingsFile(settingsPath, (settings) => ({
+        ...settings,
+        environmentName: "Alpha",
+      })).pipe(Effect.result);
+      if (!windowsHost) process.kill(child.pid, "SIGCONT");
+      yield* Stream.run(Stream.encodeText(Stream.make("resume")), child.stdin);
+      assert.equal(yield* child.exitCode, 0);
+      assert.deepEqual(readSettings(baseDir), { existing: true, defaultTheme: "ocean" });
+      assert.equal(competing._tag, "Failure");
+      if (competing._tag === "Failure")
+        assert.equal(competing.failure._tag, "ThemeSettingsBusyError");
+      tryLegacy();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live("can save immediately after the settings lock owner dies", () =>
   Effect.gen(function* () {
-    const { baseDir, settingsPath, child } = yield* pausedWriter;
+    const { baseDir, settingsPath, lockfilePath, child } = yield* pausedWriter();
     yield* child.kill({ killSignal: "SIGKILL" });
     yield* updateSettingsFile(settingsPath, (settings) => ({
       ...settings,
       environmentName: "Alpha",
     }));
     assert.deepEqual(readSettings(baseDir), { existing: true, environmentName: "Alpha" });
+    assert.isFalse(NodeFS.existsSync(lockfilePath));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -5,6 +5,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
@@ -44,7 +45,8 @@ export const tryLockSettingsTarget = Effect.fn("SettingsFile.tryLockTarget")(fun
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const directory = path.dirname(targetPath);
-  const lockPath = path.join(directory, `.${path.basename(targetPath)}.lock.sqlite`);
+  const legacyPath = path.join(directory, `.${path.basename(targetPath)}.lock`);
+  const lockPath = `${legacyPath}.sqlite`;
   const changed = () => new SettingsFileLockError({ settingsPath: targetPath, reason: "changed" });
   const lockError = (cause: unknown) =>
     new SettingsFileLockError({
@@ -95,8 +97,12 @@ export const tryLockSettingsTarget = Effect.fn("SettingsFile.tryLockTarget")(fun
     ),
   );
   yield* assertHeld;
-  return assertHeld;
+  return { assertHeld, legacyPath };
 });
+
+// Older CLIs use mkdir here and may reclaim old directories with rmdir. A regular file
+// survives that operation even if this process is suspended past their lease.
+const legacyMarker = "t3-settings-sqlite\n";
 
 /** Lock the directory entry replaced by rename, including when the file does not exist yet. */
 export const acquireSettingsFileLock = Effect.fn("SettingsFile.acquireLock")(function* (
@@ -114,13 +120,57 @@ export const acquireSettingsFileLock = Effect.fn("SettingsFile.acquireLock")(fun
     return path.join(yield* fs.realPath(directory), path.basename(target));
   });
   const targetPath = yield* resolveTarget(true);
-  const assertHeld = yield* tryLockSettingsTarget(targetPath).pipe(
-    Effect.retry({
-      times: SETTINGS_LOCK_RETRIES,
-      schedule: retryDelay,
-      while: (error) => error.reason === "busy",
-    }),
+  const retryBusy = {
+    times: SETTINGS_LOCK_RETRIES,
+    schedule: retryDelay,
+    while: (error: SettingsFileLockError | PlatformError.PlatformError) => error.reason === "busy",
+  };
+  const { assertHeld, legacyPath } = yield* tryLockSettingsTarget(targetPath).pipe(
+    Effect.retry(retryBusy),
   );
+  const busy = () => new SettingsFileLockError({ settingsPath, reason: "busy" });
+  const markerInfo = fs.lstat(legacyPath);
+  const claim = Effect.gen(function* () {
+    const info = yield* markerInfo.pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () =>
+          fs.writeFileString(legacyPath, legacyMarker, { flag: "wx", mode: 0o600 }).pipe(
+            Effect.catchIf(
+              (error) => error.reason._tag === "AlreadyExists",
+              () => Effect.fail(busy()),
+            ),
+            Effect.andThen(markerInfo),
+          ),
+      ),
+    );
+    // Only the SQLite owner may reuse a marker left by a crashed writer. An old
+    // directory could still belong to a suspended writer, regardless of its age.
+    if (
+      info.type !== "File" ||
+      info.size !== BigInt(legacyMarker.length) ||
+      (yield* fs.readFileString(legacyPath)) !== legacyMarker
+    ) {
+      return yield* busy();
+    }
+    return info;
+  });
+  const verify = Effect.fnUntraced(function* (marker: FileSystem.File.Info) {
+    const current = yield* markerInfo.pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    if (!current || !sameEntry(marker, current)) {
+      return yield* new SettingsFileLockError({ settingsPath, reason: "changed" });
+    }
+    yield* assertHeld;
+  });
+  const marker = yield* Effect.acquireRelease(claim, (held) =>
+    verify(held).pipe(Effect.andThen(fs.remove(legacyPath)), Effect.ignore({ log: true })),
+  ).pipe(Effect.retry(retryBusy));
+  yield* verify(marker);
 
   // Editors can ignore the lock, and the link can change while a write is staged.
   const assertUnchanged = Effect.fnUntraced(function* (expected: string | undefined) {
@@ -136,7 +186,7 @@ export const acquireSettingsFileLock = Effect.fn("SettingsFile.acquireLock")(fun
     if (current !== expected) {
       return yield* new SettingsFileLockError({ settingsPath, reason: "changed" });
     }
-    yield* assertHeld;
+    yield* verify(marker);
   });
   return { targetPath, assertUnchanged };
 });
