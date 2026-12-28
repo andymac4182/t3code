@@ -26,9 +26,10 @@ export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_CONNECTION_CATALOG_CHANNEL,
   payload: Schema.Void,
   result: Schema.NullOr(Schema.String),
-  handler: Effect.fn("desktop.ipc.connectionCatalog.get")(function* () {
+  handler: Effect.fn("desktop.ipc.connectionCatalog.get")(function* (_, event) {
+    const document = ConnectionDocument.forEvent(event);
     const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
-    const catalog = Option.getOrNull(yield* store.get);
+    const catalog = Option.getOrNull(yield* ConnectionDocument.read(store, document));
     if (catalog !== null) yield* reconcileMachines(catalog, true);
     return catalog;
   }),
@@ -46,6 +47,7 @@ export const setConnectionCatalog = DesktopIpc.makeIpcMethod({
     const catalog = typeof input === "string" ? input : input.catalog;
     const document = ConnectionDocument.forEvent(event);
     const save = ConnectionDocument.save(
+      store,
       document,
       store
         .set(catalog)

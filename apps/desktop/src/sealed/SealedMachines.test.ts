@@ -19,6 +19,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -407,6 +408,97 @@ it.effect.each([true, false])(
         accepted(success ? 41002 : 41001, appKey),
       );
       expect(listen).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rejects a catalog save from a renderer that read before a replacement", () =>
+  Effect.gen(function* () {
+    const { machines } = yield* setup;
+    const old = renderer();
+    const next = renderer();
+    const original = encodeCatalog(catalog(saved.appKey));
+    const replacement = encodeCatalog(catalog("new"));
+    let stored = original;
+    const ipc = Layer.merge(
+      Layer.succeed(SealedMachines.SealedMachines, machines),
+      Layer.succeed(DesktopConnectionCatalogStore, {
+        get: Effect.sync(() => Option.some(stored)),
+        set: (raw) =>
+          Effect.sync(() => {
+            stored = raw;
+            return true;
+          }),
+      }),
+    );
+    for (const { event } of [old, next]) {
+      expect(yield* getConnectionCatalog.handler(undefined, event).pipe(Effect.provide(ipc))).toBe(
+        original,
+      );
+    }
+    expect(
+      yield* setConnectionCatalog.handler(replacement, next.event).pipe(Effect.provide(ipc)),
+    ).toBe(true);
+    expect(yield* setConnectionCatalog.handler(original, old.event).pipe(Effect.provide(ipc))).toBe(
+      false,
+    );
+    expect(stored).toBe(replacement);
+    expect((yield* machines.open(saved)).type).toBe("failed");
+    expect((yield* machines.open({ machine, appKey: "new" })).type).toBe("open");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["disable", "relink"])(
+  "orders a dispatched save before a reloaded renderer can %s the route",
+  (change) =>
+    Effect.gen(function* () {
+      const { machines } = yield* setup;
+      const window = renderer();
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const original = encodeCatalog(catalog(saved.appKey));
+      const first = encodeCatalog({
+        ...catalog(saved.appKey),
+        pinnedEnvironmentIds: [EnvironmentId.make("desk")],
+      });
+      const last = encodeCatalog(
+        change === "disable" ? catalog(saved.appKey, machine, false) : catalog("new"),
+      );
+      const writes: string[] = [];
+      let stored = original;
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          get: Effect.sync(() => Option.some(stored)),
+          set: (raw) =>
+            Effect.gen(function* () {
+              if (raw === first) {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(finish);
+              }
+              writes.push(raw);
+              stored = raw;
+              return true;
+            }),
+        }),
+      );
+      const load = getConnectionCatalog.handler(undefined, window.event).pipe(Effect.provide(ipc));
+      const write = (raw: string) =>
+        setConnectionCatalog.handler(raw, window.event).pipe(Effect.provide(ipc));
+      expect(yield* load).toBe(original);
+      const saving = yield* write(first).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      window.emit("did-navigate");
+      const after = yield* Effect.gen(function* () {
+        const seen = yield* load;
+        expect(yield* write(last)).toBe(true);
+        return seen;
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(finish, undefined);
+      expect(yield* Fiber.join(saving)).toBe(true);
+      expect(yield* Fiber.join(after)).toBe(first);
+      expect(writes).toEqual([first, last]);
+      expect(stored).toBe(last);
+      expect((yield* machines.open(saved)).type).toBe("failed");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
