@@ -1,20 +1,29 @@
 // oxlint-disable effecttsgo/node-builtin-import -- isolated Node loopback peers, with the network and timers controlled by node:test.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import * as NodeHttps from "node:https";
 import * as NodeModule from "node:module";
 import type * as NodeNet from "node:net";
-import type * as NodeOS from "node:os";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import * as NodeTest from "node:test";
 import * as NodeTls from "node:tls";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
 
+import * as DesktopConfig from "../app/DesktopConfig.ts";
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
+import * as SealedMachines from "./SealedMachines.ts";
 import { openBestWay } from "./sealedWays.ts";
 import { MACHINE } from "./testKeys.ts";
 
@@ -199,18 +208,6 @@ async function client(
     sessions.mock.restore();
     NodeModule.syncBuiltinESMExports();
   });
-  const ask = () =>
-    new Promise<string>((resolve, reject) => {
-      NodeHttp.get(
-        { host: "127.0.0.1", port: gateway.port, path: "/read", agent: false },
-        (response) => {
-          let body = "";
-          response.setEncoding("utf8");
-          response.on("data", (part) => (body += part));
-          response.on("end", () => resolve(body));
-        },
-      ).on("error", reject);
-    });
   const pair = async (relay: Awaited<ReturnType<typeof peer>>, fields: object = {}) => {
     const opening = gateway.open();
     const lane = await relay.connect();
@@ -219,7 +216,41 @@ async function client(
     await opening;
     return lane;
   };
-  return { ...gateway, tickets, addresses, ask, closed, pair };
+  return { ...gateway, tickets, addresses, ask: () => read(gateway.port), closed, pair };
+}
+
+function read(port: number) {
+  return new Promise<string>((resolve, reject) => {
+    NodeHttp.get({ host: "127.0.0.1", port, path: "/read", agent: false }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (part) => (body += part));
+      response.on("end", () => resolve(body));
+    }).on("error", reject);
+  });
+}
+
+function desktop(home: string) {
+  const environment = DesktopEnvironment.layer({
+    dirname: home,
+    homeDirectory: home,
+    platform: "darwin",
+    processArch: "arm64",
+    appVersion: "1.2.3",
+    appPath: home,
+    isPackaged: true,
+    resourcesPath: home,
+    runningUnderArm64Translation: false,
+  }).pipe(
+    Layer.provide(DesktopConfig.layerTest({ T3CODE_HOME: home })),
+    Layer.provide(NodeServices.layer),
+  );
+  return ManagedRuntime.make(
+    SealedMachines.layer.pipe(
+      Layer.provide(environment),
+      Layer.provide(Layer.succeed(HostProcess.Hostname, "test")),
+    ),
+  );
 }
 
 for (const pairing of [false, true]) {
@@ -229,17 +260,31 @@ for (const pairing of [false, true]) {
       async (t) => {
         const network = setup(t, opted ? "1" : undefined);
         const relay = await peer(t, "relay");
-        const app = await client(t, relay.address, pairing);
-        const opening = app.open();
+        using state = NodeFS.mkdtempDisposableSync(
+          NodePath.join(NodeOS.tmpdir(), "sealed-routes-"),
+        );
+        await using runtime = desktop(state.path);
+        const app = await runtime.runPromise(SealedMachines.SealedMachines);
+        const machine = { hostname: relay.address, key: MACHINE.digest };
+        const opening = runtime.runPromise(
+          app.open({
+            machine,
+            ...(pairing ? { inviteSecret: invite.secret } : { appKey: generateAppKey() }),
+          }),
+        );
+        const closed = [];
         for (let i = 0; i < (pairing ? 1 : 2); i++) {
           const lane = await relay.connect();
+          closed.push(lane.closed);
           NodeAssert.equal("invite" in lane.hello, pairing);
+          if (pairing) NodeAssert.equal(lane.hello.name, "test");
           NodeAssert.equal("here" in lane.hello, opted);
           if (opted) NodeAssert.deepEqual(lane.hello.here, [A]);
-          lane.welcome();
-          lane.admit();
+          lane.welcome({ tickets: ["a".repeat(22)] });
+          await NodeEvents.EventEmitter.once(lane.admit(), "localSettings");
         }
-        await opening;
+        const result = await opening;
+        NodeAssert.equal(result.type, "open");
         network.addresses = [B];
         t.mock.timers.tick(2_000);
         if (opted) {
@@ -249,8 +294,10 @@ for (const pairing of [false, true]) {
           discovery.welcome();
           await discovery.closed;
         }
-        NodeAssert.equal(await app.ask(), "relay/read");
+        NodeAssert.equal(await read(Number(new URL(result.httpBaseUrl).port)), "relay/read");
         NodeAssert.equal(relay.attempts(), (pairing ? 1 : 2) + Number(opted));
+        await runtime.runPromise(app.close(machine));
+        await Promise.all(closed);
       },
     );
   }
