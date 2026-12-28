@@ -264,43 +264,58 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     ),
   );
 
-  it.effect("does not let a slow cached read undo a newer sealed choice", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const read = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      const delayedFs = FileSystem.FileSystem.of({
-        ...fs,
-        readFileString: (path, encoding) =>
-          fs
-            .readFileString(path, encoding)
-            .pipe(
-              Effect.tap((raw) =>
-                raw === '{"sealedConnections":"off"}'
-                  ? Deferred.succeed(read, undefined).pipe(Effect.andThen(Deferred.await(release)))
-                  : Effect.void,
+  it.effect.each(["cached", "verified"])(
+    "rechecks a slow %s read after a newer settings read",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const read = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const delayedFs = FileSystem.FileSystem.of({
+          ...fs,
+          readFileString: (path, encoding) =>
+            fs
+              .readFileString(path, encoding)
+              .pipe(
+                Effect.tap((raw) =>
+                  raw === '{"sealedConnections":"off"}'
+                    ? Deferred.succeed(read, undefined).pipe(
+                        Effect.andThen(Deferred.await(release)),
+                      )
+                    : Effect.void,
+                ),
               ),
-            ),
-      });
-      yield* Effect.gen(function* () {
-        const { settingsPath } = yield* ServerConfig.ServerConfig;
-        const settings = yield* ServerSettingsModule.ServerSettingsService;
-        yield* fs.writeFileString(settingsPath, '{"sealedConnections":"off"}');
-        const cached = yield* Effect.forkChild(settings.getSettings);
-        yield* Deferred.await(read);
-        yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
-        assert.equal((yield* settings.getConnectionSettings).sealedConnections, "only");
-        yield* Deferred.succeed(release, undefined);
-        assert.equal((yield* Fiber.join(cached)).sealedConnections, "only");
-        yield* fs.remove(settingsPath);
-        assert.equal((yield* Effect.flip(settings.getConnectionSettings)).operation, "read-file");
-        assert.isTrue(yield* Effect.isFailure(settings.updateSettings({ defaultAutoPull: true })));
-        assert.isFalse(yield* fs.exists(settingsPath));
-      }).pipe(
-        Effect.provide(layerServerSettings()),
-        Effect.provideService(FileSystem.FileSystem, delayedFs),
-      );
-    }),
+        });
+        yield* Effect.gen(function* () {
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const settings = yield* ServerSettingsModule.ServerSettingsService;
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"off"}');
+          if (kind === "verified") {
+            const verified = yield* Effect.forkChild(Effect.result(settings.getConnectionSettings));
+            yield* Deferred.await(read);
+            yield* fs.writeFileString(settingsPath, '{"sealedConnections":');
+            yield* settings.getSettings;
+            yield* Deferred.succeed(release, undefined);
+            assert.equal((yield* Fiber.join(verified))._tag, "Failure");
+            return;
+          }
+          const cached = yield* Effect.forkChild(settings.getSettings);
+          yield* Deferred.await(read);
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          assert.equal((yield* settings.getConnectionSettings).sealedConnections, "only");
+          yield* Deferred.succeed(release, undefined);
+          assert.equal((yield* Fiber.join(cached)).sealedConnections, "only");
+          yield* fs.remove(settingsPath);
+          assert.equal((yield* Effect.flip(settings.getConnectionSettings)).operation, "read-file");
+          assert.isTrue(
+            yield* Effect.isFailure(settings.updateSettings({ defaultAutoPull: true })),
+          );
+          assert.isFalse(yield* fs.exists(settingsPath));
+        }).pipe(
+          Effect.provide(layerServerSettings()),
+          Effect.provideService(FileSystem.FileSystem, delayedFs),
+        );
+      }),
   );
 
   it.effect("distinguishes first run and a saved opt-out from lost sealed settings", () =>

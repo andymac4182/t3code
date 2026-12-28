@@ -605,7 +605,7 @@ const makeSettingsFileReader = Effect.gen(function* () {
   const readRaw = fs.readFileString(settingsPath).pipe(
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",
-      () => Effect.succeed(undefined),
+      () => Effect.undefined,
     ),
     Effect.mapError(
       (cause) => new ServerSettingsError({ settingsPath, operation: "read-file", cause }),
@@ -615,24 +615,29 @@ const makeSettingsFileReader = Effect.gen(function* () {
   const read = Effect.fn("ServerSettings.readFile")(function* (snapshot?: {
     readonly raw: string | undefined;
   }) {
-    const order = ++nextRead;
-    const raw =
-      snapshot === undefined
-        ? yield* readRaw.pipe(
-            Effect.tapError(() => Effect.sync(() => rememberSealed(undefined, order))),
-          )
-        : snapshot.raw;
-    if (raw === undefined) {
-      // A sparse file can omit a saved Off choice. Losing the file cannot opt out.
-      if (allowMissing) return undefined;
-      return yield* new ServerSettingsError({ settingsPath, operation: "read-file" });
+    // Retry an overtaken read once. A previous mode cannot certify a newer, unreadable file.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const order = ++nextRead;
+      const raw =
+        snapshot === undefined
+          ? yield* readRaw.pipe(
+              Effect.tapError(() => Effect.sync(() => rememberSealed(undefined, order))),
+            )
+          : snapshot.raw;
+      if (order < lastRead) continue;
+      if (raw === undefined) {
+        // A sparse file can omit a saved Off choice. Losing the file cannot opt out.
+        lastRead = order;
+        if (allowMissing) return undefined;
+        break;
+      }
+      const file = decodeSettingsFile(raw, managed);
+      rememberSealed(file.failure === undefined ? file.settings : undefined, order);
+      return file.failure === undefined
+        ? file
+        : { ...file, settings: { ...file.settings, ...lastSealed } };
     }
-    const file = decodeSettingsFile(raw, managed);
-    rememberSealed(file.failure === undefined ? file.settings : undefined, order);
-    if (file.failure !== undefined || order < lastRead) {
-      return { ...file, settings: { ...file.settings, ...lastSealed } };
-    }
-    return file;
+    return yield* new ServerSettingsError({ settingsPath, operation: "read-file" });
   });
 
   const verify = Effect.fnUntraced(function* (snapshot?: { readonly raw: string | undefined }) {
