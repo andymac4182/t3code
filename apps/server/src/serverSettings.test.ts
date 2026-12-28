@@ -576,6 +576,47 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("reports a conflict if an external edit lands while a save is staged", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const replacement = '{"sealedConnections":"only"}';
+      let target: string | undefined;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        makeTempDirectory: (options) =>
+          fs.makeTempDirectory(options).pipe(
+            Effect.tap(() => {
+              if (target === undefined || options?.directory !== path.dirname(target))
+                return Effect.void;
+              const file = target;
+              target = undefined;
+              return fs.writeFileString(file, replacement);
+            }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fs.writeFileString(settingsPath, '{"sealedConnections":"on"}');
+        target = settingsPath;
+        const error = yield* Effect.flip(service.updateSettings({ defaultAutoPull: true }));
+        assert.equal(error.operation, "write-file");
+        assert.include(error.message, "Try again");
+        assert.equal(yield* fs.readFileString(settingsPath), replacement);
+        assert.equal((yield* service.getSettings).sealedConnections, "only");
+
+        yield* service.updateSettings({ defaultAutoPull: true });
+        const saved = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
+        assert.equal(saved.sealedConnections, "only");
+        assert.isTrue(saved.defaultAutoPull);
+      }).pipe(
+        Effect.provide(layerServerSettings()),
+        Effect.provideService(FileSystem.FileSystem, racingFs),
+      );
+    }),
+  );
+
   it.effect("refuses to save over a settings file it cannot parse", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
