@@ -382,15 +382,14 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
               if (storage.beforeCredentialPut !== undefined) {
                 yield* storage.beforeCredentialPut(connectionId, credential);
               }
-              if (
-                expected !== undefined &&
-                !ConnectionCredentialStore.canRenew(
+              if (expected !== undefined) {
+                const conflict = ConnectionCredentialStore.renewalConflict(
                   expected,
                   credentials.get(connectionId),
                   profiles.get(connectionId),
-                )
-              ) {
-                return yield* credentialMissingError(connectionId);
+                );
+                if (conflict === "missing") return yield* credentialMissingError(connectionId);
+                if (conflict !== undefined) return conflict;
               }
               credentials.set(connectionId, credential);
             },

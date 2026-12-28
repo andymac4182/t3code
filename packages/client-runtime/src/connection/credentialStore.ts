@@ -18,13 +18,30 @@ interface Renewal {
 export const matchesMachine = (profile: ConnectionProfile | undefined, key: string) =>
   profile?._tag === "BearerConnectionProfile" && profile.sealed?.key === key;
 
-export const canRenew = (
+/** An overlapping renewal can use the other writer's token, but a retired registration cannot. */
+export function renewalConflict(
   expected: Renewal,
   credential: ConnectionCredential | undefined,
   profile: ConnectionProfile | undefined,
-) =>
-  Equal.equals(expected.credential, credential) &&
-  (expected.sealedMachineKey === undefined || matchesMachine(profile, expected.sealedMachineKey));
+): "missing" | DpopConnectionCredential | undefined {
+  if (
+    expected.sealedMachineKey !== undefined &&
+    !matchesMachine(profile, expected.sealedMachineKey)
+  ) {
+    return "missing";
+  }
+  const original = expected.credential;
+  if (Equal.equals(original, credential)) return undefined;
+  if (
+    credential?._tag === "DpopConnectionCredential" &&
+    credential.sealedAppKey === original.sealedAppKey &&
+    credential.accessToken !== original.accessToken &&
+    credential.expiresAtEpochMs >= original.expiresAtEpochMs
+  ) {
+    return credential;
+  }
+  return "missing";
+}
 
 export class ConnectionCredentialStore extends Context.Service<
   ConnectionCredentialStore,
@@ -33,12 +50,12 @@ export class ConnectionCredentialStore extends Context.Service<
       connectionId: string,
       sealedMachineKey?: string,
     ) => Effect.Effect<Option.Option<ConnectionCredential>, ConnectionAttemptError>;
-    /** Check a renewal against the current registration inside the same write as the update. */
+    /** Check a renewal in the same write and return the winning credential if another renewal won. */
     readonly put: (
       connectionId: string,
       credential: ConnectionCredential,
       expected?: Renewal,
-    ) => Effect.Effect<void, ConnectionAttemptError>;
+    ) => Effect.Effect<void | DpopConnectionCredential, ConnectionAttemptError>;
     readonly remove: (connectionId: string) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/connection/credentialStore/ConnectionCredentialStore") {}

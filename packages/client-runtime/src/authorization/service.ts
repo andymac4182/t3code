@@ -677,11 +677,11 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           accessToken: access.access_token,
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
         });
-        yield* credentials.put(connection.connectionId, renewed, {
+        const winner = yield* credentials.put(connection.connectionId, renewed, {
           credential: current,
           sealedMachineKey: connection.sealedMachineKey,
         });
-        return renewed;
+        return winner ?? renewed;
       }),
     );
   });
