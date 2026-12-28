@@ -290,6 +290,62 @@ describe("t3 theme", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each(["directory", "lock file"] as const)(
+    "does not commit under a replacement settings %s with identical contents",
+    (entry) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-swap-" });
+        writeSettings(baseDir, { existing: true });
+        const settingsPath = settingsPathFor(baseDir);
+        const directory = yield* fs.realPath(NodePath.dirname(settingsPath));
+        const database = NodePath.join(directory, ".settings.json.lock.sqlite");
+        const original = NodePath.join(baseDir, "original");
+        const saveSecond = yield* Effect.cached(
+          updateSettingsFile(settingsPath, (settings) => ({
+            ...settings,
+            environmentName: "Alpha",
+          })).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, yield* Path.Path),
+          ),
+        );
+        let replaced = false;
+        const racingFs = FileSystem.FileSystem.of({
+          ...fs,
+          makeTempDirectory: (options) =>
+            Effect.gen(function* () {
+              if (!replaced) {
+                if (entry === "directory") {
+                  yield* fs.rename(directory, original);
+                  yield* fs.makeDirectory(directory);
+                  yield* fs.copyFile(NodePath.join(original, "settings.json"), settingsPath);
+                } else {
+                  yield* fs.rename(database, original);
+                  yield* fs.writeFileString(database, "");
+                }
+                replaced = true;
+              }
+              return yield* fs.makeTempDirectory(options);
+            }),
+          // If the stale writer passes its final check, let the other writer commit first.
+          rename: (from, to) => saveSecond.pipe(Effect.orDie, Effect.andThen(fs.rename(from, to))),
+        });
+        const first = yield* updateSettingsFile(settingsPath, (settings) => ({
+          ...settings,
+          defaultTheme: "ocean",
+        })).pipe(Effect.provideService(FileSystem.FileSystem, racingFs), Effect.result);
+        yield* saveSecond;
+        assert.deepEqual(readSettings(baseDir), { existing: true, environmentName: "Alpha" });
+        assert.equal(first._tag, "Failure");
+        // Windows may already prevent moving the open database or its containing directory.
+        if (!windowsHost || replaced) {
+          assert.isTrue(replaced);
+          if (first._tag === "Failure") assert.equal(first.failure._tag, "ThemeSettingsBusyError");
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("holds one lock through the rename for every path to the same settings file", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -297,7 +353,9 @@ describe("t3 theme", () => {
       writeSettings(baseDir, { existing: true });
       const settingsPath = settingsPathFor(baseDir);
       const probe = Effect.scoped(tryLockSettingsTarget(settingsPath)).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, yield* Path.Path),
+        Effect.asVoid,
       );
       const linkedDir = NodePath.join(baseDir, "linked");
       NodeFS.symlinkSync(

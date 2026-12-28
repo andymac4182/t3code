@@ -449,7 +449,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
           const target = path.join(canonical, "settings.json");
           const serverPath = linkFile ? path.join(baseDir, "linked-settings.json") : target;
           const probe = Effect.scoped(tryLockSettingsTarget(target)).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
             Effect.provideService(Path.Path, path),
+            Effect.asVoid,
           );
           const config = yield* ServerConfig.ServerConfig.pipe(
             Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),

@@ -30,13 +30,44 @@ export class SettingsFileLockError extends Schema.TaggedError<SettingsFileLockEr
   }
 }
 
+const sameEntry = (before: FileSystem.File.Info, after: FileSystem.File.Info) =>
+  before.type === after.type &&
+  before.dev === after.dev &&
+  before.ino.valueOrUndefined !== undefined &&
+  before.ino.valueOrUndefined === after.ino.valueOrUndefined;
+
 // A time lease can expire between the last comparison and rename. Keep this empty database
 // in place so the OS holds the same lock through suspension and releases it on process exit.
 export const tryLockSettingsTarget = Effect.fn("SettingsFile.tryLockTarget")(function* (
   targetPath: string,
 ) {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const lockPath = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.lock.sqlite`);
+  const directory = path.dirname(targetPath);
+  const lockPath = path.join(directory, `.${path.basename(targetPath)}.lock.sqlite`);
+  const changed = () => new SettingsFileLockError({ settingsPath: targetPath, reason: "changed" });
+  const lockError = (cause: unknown) =>
+    new SettingsFileLockError({
+      settingsPath: targetPath,
+      reason:
+        cause instanceof Error && "errcode" in cause && cause.errcode === 5 ? "busy" : "failed",
+      cause,
+    });
+  const directoryInfo = fs.lstat(directory);
+  const lockInfo = fs.lstat(lockPath);
+  const parent = yield* directoryInfo;
+  const file = yield* lockInfo.pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      // Closing a separate non-SQLite descriptor can drop another writer's process locks.
+      () =>
+        Effect.try({
+          try: () => new NodeSqlite.DatabaseSync(lockPath).close(),
+          catch: lockError,
+        }).pipe(Effect.andThen(lockInfo)),
+    ),
+  );
+  if (parent.type !== "Directory" || file.type !== "File") return yield* changed();
   yield* Effect.acquireDisposable(
     Effect.try({
       try: () => {
@@ -49,15 +80,22 @@ export const tryLockSettingsTarget = Effect.fn("SettingsFile.tryLockTarget")(fun
           throw cause;
         }
       },
-      catch: (cause) =>
-        new SettingsFileLockError({
-          settingsPath: targetPath,
-          reason:
-            cause instanceof Error && "errcode" in cause && cause.errcode === 5 ? "busy" : "failed",
-          cause,
-        }),
+      catch: lockError,
     }),
   );
+  // The same path and settings bytes can now belong to an independent writer's tree.
+  const assertHeld = Effect.gen(function* () {
+    if (!sameEntry(parent, yield* directoryInfo) || !sameEntry(file, yield* lockInfo)) {
+      return yield* changed();
+    }
+  }).pipe(
+    Effect.catchIf(
+      (error) => error._tag === "PlatformError" && error.reason._tag === "NotFound",
+      () => Effect.fail(changed()),
+    ),
+  );
+  yield* assertHeld;
+  return assertHeld;
 });
 
 /** Lock the directory entry replaced by rename, including when the file does not exist yet. */
@@ -76,7 +114,7 @@ export const acquireSettingsFileLock = Effect.fn("SettingsFile.acquireLock")(fun
     return path.join(yield* fs.realPath(directory), path.basename(target));
   });
   const targetPath = yield* resolveTarget(true);
-  yield* tryLockSettingsTarget(targetPath).pipe(
+  const assertHeld = yield* tryLockSettingsTarget(targetPath).pipe(
     Effect.retry({
       times: SETTINGS_LOCK_RETRIES,
       schedule: retryDelay,
@@ -98,6 +136,7 @@ export const acquireSettingsFileLock = Effect.fn("SettingsFile.acquireLock")(fun
     if (current !== expected) {
       return yield* new SettingsFileLockError({ settingsPath, reason: "changed" });
     }
+    yield* assertHeld;
   });
   return { targetPath, assertUnchanged };
 });
