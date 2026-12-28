@@ -99,7 +99,12 @@ const pausedWriter = Effect.gen(function* () {
         new URL("../settingsFileLock.ts", import.meta.url).href,
         settingsPath,
       ],
-      { stdin: "pipe", stderr: "inherit", killSignal: "SIGKILL" },
+      {
+        cwd: NodePath.resolve(import.meta.dirname, "../.."),
+        stdin: "pipe",
+        stderr: "inherit",
+        killSignal: "SIGKILL",
+      },
     ),
   );
   assert.equal(Option.getOrThrow(yield* Stream.runHead(Stream.decodeText(child.stdout))), "staged");
