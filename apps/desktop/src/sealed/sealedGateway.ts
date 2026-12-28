@@ -41,10 +41,21 @@ const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 type Lane = "sockets" | "requests";
 const LANES: readonly Lane[] = ["sockets", "requests"];
 
+interface Pending {
+  readonly stop: AbortController;
+  readonly waiters: Set<{ readonly deadline: number; readonly cancelled?: () => boolean }>;
+  changed?: () => void;
+  replacement?: {
+    readonly start: () => void;
+    readonly cancel: () => void;
+    readonly result: Promise<Opening | undefined>;
+  };
+}
+
 interface Opening {
   readonly way: Promise<Way>;
-  /** Only an uninstalled dial may be abandoned when the last waiter leaves. */
-  pending?: { readonly stop: AbortController; waiters: number; changed?: () => void };
+  /** Until admission or the first submission, the last waiter can still stop the lane. */
+  pending?: Pending;
   reselected?: boolean;
   /** A later caller can join this dial after a sibling has changed the address list. */
   readonly fixedRevision: number;
@@ -61,6 +72,8 @@ interface Session {
 }
 /** For a connection to answer after this computer changed networks. */
 const STILL_THERE_MS = 3_000;
+/** Match the head start of an existing direct dial while it still has a chance. */
+const RETAINED_HEAD_START_MS = 250;
 /**
  * Somebody on the network can let a direct connection open and then swallow it, again and again.
  * After one that died without a word the server's way comes first for so long.
@@ -68,6 +81,20 @@ const STILL_THERE_MS = 3_000;
 const SERVER_FIRST_MS = 5 * 60_000;
 /** The machine may close an unused listener after 30 seconds. Count from the hello. */
 const OFFER_MS = 30_000;
+
+const timeLeft = (pending: Pending) => {
+  const now = Date.now();
+  let earliest = Infinity;
+  for (const { deadline, cancelled } of pending.waiters) {
+    if (deadline > now && !cancelled?.()) earliest = Math.min(earliest, deadline);
+  }
+  return earliest === Infinity ? 0 : earliest - now;
+};
+
+const canUpgrade = (http: NodeHttp2.ClientHttp2Session, opening: Opening) => {
+  const { enableConnectProtocol, maxConcurrentStreams } = http.remoteSettings;
+  return enableConnectProtocol && (!opening.pending || maxConcurrentStreams !== 0);
+};
 
 type Request = (
   session: NodeHttp2.ClientHttp2Session,
@@ -274,8 +301,23 @@ export async function openSealedGateway(
   };
 
   const forget = (lane: Lane, opening: Opening) => {
+    opening.pending?.replacement?.cancel();
     opening.probes.abort();
     if (lanes.get(lane) === opening) lanes.delete(lane);
+  };
+
+  const admitted = (opening: Opening) => {
+    opening.pending?.replacement?.cancel();
+    opening.pending?.waiters.clear();
+    delete opening.pending;
+  };
+
+  const unavailable = (lane: Lane, opening: Opening, error?: unknown) => {
+    const replacement = opening.pending?.replacement;
+    if (!replacement || (error instanceof SealedConnectionError && error.failure !== "unreachable"))
+      return forget(lane, opening);
+    replacement.start();
+    void replacement.result.then(() => forget(lane, opening));
   };
 
   /** Check and install together so a stale candidate never retires a live lane. */
@@ -293,21 +335,31 @@ export async function openSealedGateway(
       unpacks: false,
     };
     sessions.set(http, session);
-    const wake = () => session.ready.resolve();
+    const wake = () => {
+      if (lane === "requests" || canUpgrade(http, opening)) admitted(opening);
+      session.ready.resolve();
+    };
     if (lane === "sockets") {
-      if (http.remoteSettings.enableConnectProtocol) wake();
+      if (canUpgrade(http, opening)) wake();
       else http.once("remoteSettings", wake);
     }
-    welcomed.then((said) => {
-      if (lane === "requests") wake();
-      if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
-      invite = undefined;
-      session.unpacks = said.unpacks;
-      if (learn(said, way)) void lookForDirect();
-    }, wake);
+    welcomed.then(
+      (said) => {
+        if (lane === "requests") wake();
+        if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
+        invite = undefined;
+        session.unpacks = said.unpacks;
+        if (learn(said, way)) void lookForDirect();
+      },
+      (error: unknown) => {
+        session.retired = true;
+        unavailable(lane, opening, error);
+        session.ready.resolve();
+      },
+    );
     const lost = () => {
-      forget(lane, opening);
-      wake();
+      unavailable(lane, opening);
+      session.ready.resolve();
     };
     http.once("close", () => {
       sessions.delete(http);
@@ -330,6 +382,15 @@ export async function openSealedGateway(
     return stream;
   };
 
+  const installDirect = (lane: Lane, better: Way) => {
+    const next = {
+      way: Promise.resolve(better),
+      fixedRevision,
+      probes: new AbortController(),
+    };
+    return use(lane, next, better) ? next : undefined;
+  };
+
   /**
    * What is under way on the old connection ends there, and nothing is cut off for this. So a
    * window's socket moves when it next opens, which it does after every change of network.
@@ -338,12 +399,8 @@ export async function openSealedGateway(
     current.way.then(
       (old) => {
         if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
-        const replacement = {
-          way: Promise.resolve(better),
-          fixedRevision,
-          probes: new AbortController(),
-        };
-        if (!use(lane, replacement, better)) return;
+        if (!installDirect(lane, better)) return;
+        admitted(current);
         current.probes.abort();
         // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
         const { http } = old.connection;
@@ -355,6 +412,51 @@ export async function openSealedGateway(
       },
       () => better.connection.http.destroy(),
     );
+  };
+
+  /** A direct-first relay can be installed before it can carry the waiting upgrade. */
+  const compete = (
+    lane: Lane,
+    opening: Opening,
+    pending: Pending,
+    select: () => readonly DirectAddress[],
+    delay: number,
+  ) => {
+    const start = Promise.withResolvers<void>();
+    const timer = delay > 0 ? setTimeout(start.resolve, delay) : undefined;
+    if (!timer) start.resolve();
+    const stop = new AbortController();
+    const cancel = () => {
+      clearTimeout(timer);
+      stop.abort();
+      start.resolve();
+    };
+    const live = () =>
+      !stop.signal.aborted && lanes.get(lane) === opening && timeLeft(pending) > 0;
+    const result = start.promise.then(async () => {
+      clearTimeout(timer);
+      if (!live()) return;
+      const added = select();
+      if (added.length === 0) {
+        delete pending.replacement;
+        return;
+      }
+      const better = await openDirectWay(
+        known(lane),
+        added.map((dial) => ({ ...dial, signal: AbortSignal.any([dial.signal, stop.signal]) })),
+      ).catch(() => undefined);
+      if (!better) return;
+      if (!live()) {
+        better.connection.http.destroy();
+        return;
+      }
+      const next = installDirect(lane, better);
+      if (!next) return;
+      forget(lane, opening);
+      pending.stop.abort();
+      return next;
+    });
+    return { start: start.resolve, cancel, result };
   };
 
   const open = (
@@ -369,12 +471,12 @@ export async function openSealedGateway(
     const probes = new AbortController();
     const preferred = mode !== "replacement" && serverFirst();
     const changing =
-      (mode === "both" || mode === "single") &&
+      mode !== "replacement" &&
       (preferred || (options.machine.hostname !== "" && addresses.get().length > 0));
-    const changed = changing ? Promise.withResolvers<void>() : undefined;
-    const pending: Opening["pending"] =
-      preferred || changed || mode === "replacement"
-        ? { stop: new AbortController(), waiters: 0 }
+    const changed = preferred ? Promise.withResolvers<void>() : undefined;
+    const pending: Pending | undefined =
+      changing || mode === "replacement"
+        ? { stop: new AbortController(), waiters: new Set() }
         : undefined;
     const connection = known(
       lane,
@@ -386,19 +488,17 @@ export async function openSealedGateway(
       !original.some((dial) => dial.address === address && !dial.signal.aborted);
     const candidates = () => {
       // A prewarmed relay with no waiter need not start another connection.
-      if (preferred && pending?.waiters === 0) {
+      if (preferred && pending && timeLeft(pending) === 0) {
         pending.stop.abort();
         return [];
       }
       // A server-first fallback may see a newer list than the one at the start of TLS.
       revision = fixedRevision;
       const selected = directAddresses(probes.signal);
+      original = selected;
       if (pending && changed) {
-        original = selected;
         pending.changed = () => {
-          if (pending.waiters === 0) return;
-          if (!preferred && !original.some((dial) => !dial.signal.aborted)) return;
-          if (addresses.get().some(untried)) changed.resolve();
+          if (timeLeft(pending) > 0 && addresses.get().some(untried)) changed.resolve();
         };
       }
       return selected;
@@ -441,12 +541,23 @@ export async function openSealedGateway(
           throw new SealedConnectionError("unreachable");
         }
         if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
-        delete opening.pending;
+        if (way.direct || preferred) admitted(opening);
         return way;
       }),
     };
+    if (pending && changing && !preferred) {
+      pending.changed = () => {
+        if (pending.replacement || !addresses.get().some(untried)) return;
+        const remaining = timeLeft(pending);
+        if (!remaining) return;
+        const retained = original.some((dial) => !dial.signal.aborted);
+        const delay =
+          retained && remaining > 2 * RETAINED_HEAD_START_MS ? RETAINED_HEAD_START_MS : 0;
+        pending.replacement = compete(lane, opening, pending, select, delay);
+      };
+    }
     lanes.set(lane, opening);
-    opening.way.catch(() => forget(lane, opening));
+    opening.way.catch((error: unknown) => unavailable(lane, opening, error));
     // A window that comes back wants both, and two at once cost no more time than one.
     if (mode === "both" && invite === undefined)
       open(lane === "sockets" ? "requests" : "sockets", deadline, "single");
@@ -465,14 +576,15 @@ export async function openSealedGateway(
   ) => {
     // Callers sharing a dial keep their own deadlines across retries.
     const deadline = Date.now() + OPEN_TIMEOUT_MS;
+    const waiter = caller ? { deadline, cancelled: caller.cancelled } : { deadline };
     const join = (next: Opening) => {
-      if (next.pending && ++next.pending.waiters === 1 && next.fixedRevision !== fixedRevision)
-        next.pending.changed?.();
+      next.pending?.waiters.add(waiter);
+      if (next.pending && next.fixedRevision !== fixedRevision) next.pending.changed?.();
       return next;
     };
     let opening = join(open(lane, deadline));
     const move = (next: Opening) => {
-      if (opening.pending) opening.pending.waiters--;
+      opening.pending?.waiters.delete(waiter);
       opening = join(next);
     };
     const cancelled = Promise.withResolvers<never>();
@@ -482,11 +594,13 @@ export async function openSealedGateway(
       cancelled.reject(new SealedConnectionError("unreachable"));
     };
     caller?.source.once("close", stop);
-    const timer = setTimeout(stop, deadline - Date.now());
+    const timer = setTimeout(stop, Math.max(0, deadline - Date.now()));
     const expired = () => closed || stopped || Date.now() >= deadline;
     const wait = <T>(pending: Promise<T>) => Promise.race([pending, cancelled.promise]);
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // The single retry can itself hand off to an admitted replacement.
+      for (let step = 0; step < 3; step++) {
+        if (expired() || caller?.cancelled()) throw new SealedConnectionError("unreachable");
         let way: Way;
         try {
           way = await wait(opening.way);
@@ -500,24 +614,34 @@ export async function openSealedGateway(
             continue;
           }
           if (!current || !session || session.retired || http.closed || http.destroyed) {
-            forget(lane, opening);
+            unavailable(lane, opening);
             // Preserve an authenticated refusal if the machine closed immediately afterwards.
             if (!caller) await wait(welcomed);
             throw new SealedConnectionError("unreachable");
           }
           if (!caller) return welcomed;
-          if (lane === "sockets" && !http.remoteSettings.enableConnectProtocol)
+          if (lane === "sockets" && !canUpgrade(http, opening)) {
+            if (opening.pending) {
+              unavailable(lane, opening);
+              http.destroy();
+            }
             throw new SealedConnectionError("unreachable");
+          }
         } catch (error) {
           if (
             expired() ||
-            attempt !== 0 ||
-            opening.reselected ||
             !(error instanceof SealedConnectionError) ||
             error.failure !== "unreachable" ||
             caller?.cancelled()
           )
             throw error;
+          if (opening.pending?.replacement) {
+            const next = await wait(opening.pending.replacement.result);
+            if (!next) throw error;
+            move(next);
+            continue;
+          }
+          if (step !== 0 || opening.reselected) throw error;
           // A sibling can replace the only fixed address while this dial awaits admission.
           const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
           // A saved direct machine can admit HTTP but stall the WebSocket prewarm.
@@ -531,17 +655,20 @@ export async function openSealedGateway(
           }
           continue;
         }
-        if (!caller.cancelled()) caller.submit(way.connection.http);
+        if (!caller.cancelled()) {
+          admitted(opening);
+          caller.submit(way.connection.http);
+        }
         return;
       }
       throw new SealedConnectionError("unreachable");
     } finally {
       clearTimeout(timer);
       caller?.source.off("close", stop);
-      if (opening.pending) opening.pending.waiters--;
+      opening.pending?.waiters.delete(waiter);
       if (expired() || caller?.cancelled()) {
         for (const [name, active] of lanes) {
-          if (active.pending?.waiters !== 0) continue;
+          if (active.pending?.waiters.size !== 0) continue;
           forget(name, active);
           active.pending.stop.abort();
         }
@@ -558,6 +685,7 @@ export async function openSealedGateway(
         if (
           closed ||
           lanes.get(lane) !== opening ||
+          opening.pending?.replacement ||
           !way ||
           way.direct ||
           invite !== undefined ||
@@ -736,6 +864,7 @@ export async function openSealedGateway(
       lifetime.abort();
       watch.stop();
       forgetOffer();
+      for (const opening of lanes.values()) opening.pending?.replacement?.cancel();
       lanes.clear();
       server.close();
       server.closeAllConnections();

@@ -511,16 +511,19 @@ async function pendingCaller(app: Awaited<ReturnType<typeof client>>, socket: bo
 }
 
 it.each([
-  { first: "requests", retained: true, named: false },
-  { first: "sockets", retained: true, named: false },
-  { first: "requests", retained: false, named: false },
-  { first: "sockets", retained: false, named: false },
-  { first: "requests", retained: false, named: true },
-  { first: "sockets", retained: false, named: true },
+  { first: "requests", retained: true, fallback: "none" },
+  { first: "sockets", retained: true, fallback: "none" },
+  { first: "requests", retained: false, fallback: "none" },
+  { first: "sockets", retained: false, fallback: "none" },
+  { first: "requests", retained: false, fallback: "dropped" },
+  { first: "sockets", retained: false, fallback: "dropped" },
+  { first: "requests", retained: false, fallback: "silent" },
+  { first: "sockets", retained: false, fallback: "silent" },
 ])(
-  "updates fixed routes with $first admitted first, retained=$retained and named=$named",
-  async ({ first, retained, named }) => {
+  "updates fixed routes with $first admitted first, retained=$retained and fallback=$fallback",
+  async ({ first, retained, fallback }) => {
     const network = setup();
+    const named = fallback !== "none";
     const relay = named ? await peer("relay") : undefined;
     const direct = await peer("direct");
     const added = await peer("direct");
@@ -560,14 +563,17 @@ it.each([
       waiting.admit();
     } else {
       await waiting.closed;
-      if (relay) (await relay.next()).drop();
+      const pending = await relay?.next();
+      if (fallback === "dropped") pending?.drop();
       const next = await Promise.race([added.connect(), httpFirst ? socket.message : opening]);
       NodeAssert.ok(typeof next === "object", `pending caller finished early: ${next}`);
       NodeAssert.equal("invite" in next.hello, false);
+      NodeAssert.equal("here" in next.hello, false);
       next.welcome();
-      vi.advanceTimersByTime(250);
+      vi.advanceTimersByTime(fallback === "silent" ? 3_900 : 250);
       await abandoned?.cancel();
       next.admit();
+      await pending?.closed;
     }
     NodeAssert.equal(await opening, "opened");
     NodeAssert.equal(await reopening, "opened");
@@ -598,8 +604,11 @@ async function missedDirectPing(flag?: string, retained?: string) {
   return { app, direct, relay, network };
 }
 
-async function recoverBoth(method: string, options: { flag?: string; setupMs?: number } = {}) {
-  const state = await missedDirectPing(options.flag);
+async function recoverBoth(
+  method: string,
+  options: { flag?: string; setupMs?: number; retained?: string } = {},
+) {
+  const state = await missedDirectPing(options.flag, options.retained);
   const { app, relay } = state;
   state.network.relaySetupMs = options.setupMs ?? 0;
   const requested = NodeEvents.EventEmitter.once(app.listener, "request");
@@ -730,6 +739,60 @@ it.each(["admitted", "expired"])(
     NodeAssert.equal(network.relayDials, 3);
     NodeAssert.equal(direct.attempts(), 4);
     NodeAssert.deepEqual(direct.submitted, outcome === "expired" ? [] : ["GET /once"]);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
+
+it.each([
+  { method: "GET", outcome: "admitted" },
+  { method: "HEAD", outcome: "admitted" },
+  { method: "GET", outcome: "expired" },
+])(
+  "the unsent $method retry gets one new address within its original deadline when $outcome",
+  async ({ method, outcome }) => {
+    const retained = await peer("direct");
+    const added = await peer("direct");
+    const { app, direct, relay, request, socket, pending } = await recoverBoth(method, {
+      retained: retained.address,
+    });
+    for (const attempt of pending) attempt.drop();
+    for (const address of [direct, retained]) {
+      (await address.next()).drop();
+      (await address.next()).drop();
+    }
+    NodeAssert.equal(await socket.message, "lost");
+    const retry = await relay.next();
+    vi.advanceTimersByTime(10_000);
+    const live = upgrade(app.port, "/live");
+    (await relay.next()).drop();
+    const winner = await direct.connect();
+    const competing = await retained.connect();
+    vi.advanceTimersByTime(1_000);
+    const withdrawn = await direct.connect();
+    const kept = await retained.connect();
+    withdrawn.welcome();
+    kept.welcome();
+    vi.advanceTimersByTime(1_000);
+    winner.welcome({ direct: [retained.address, added.address] });
+    winner.admit();
+    NodeAssert.equal(await live.message, "direct");
+    await Promise.all([competing.closed, withdrawn.closed]);
+    vi.advanceTimersByTime(250);
+    const next = await added.connect();
+    next.welcome();
+    const expired = outcome === "expired";
+    vi.advanceTimersByTime(expired ? 2_750 : 2_650);
+    if (expired) await next.closed;
+    else next.admit();
+    NodeAssert.equal(await request.status, expired ? 502 : 200);
+    await Promise.all([retry.closed, kept.closed]);
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.equal(retained.attempts(), 4);
+    NodeAssert.equal(direct.attempts(), 5);
+    NodeAssert.equal(relay.attempts(), 4);
+    NodeAssert.deepEqual(added.submitted, expired ? [] : [method + " /once"]);
+    NodeAssert.deepEqual(direct.submitted, ["CONNECT /live"]);
+    NodeAssert.deepEqual(retained.submitted, []);
     NodeAssert.deepEqual(relay.submitted, []);
   },
 );
@@ -955,6 +1018,177 @@ it.each(["requests", "sockets"] as const)(
     NodeAssert.deepEqual(relay.submitted, []);
   },
 );
+
+it.each(["direct", "submitted", "cancelled"])(
+  "a direct-first GET retry follows one replacement only while unsent, outcome=%s",
+  async (outcome) => {
+    setup();
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const added = await peer("direct");
+    const app = await client(relay.address, true, [direct.address]);
+    const original = await app.pair(direct);
+    const socket = upgrade(app.port);
+    const winner = await direct.connect();
+    original.drop();
+    await app.closed[0];
+    const read = localRequest(app.port, "GET", "/once");
+    (await direct.next()).drop();
+    (await relay.next()).drop();
+    const retry = await direct.connect();
+    retry.welcome();
+    winner.welcome({ direct: [added.address] });
+    winner.admit();
+    NodeAssert.equal(await socket.message, "direct");
+    await retry.closed;
+    const fallback = await relay.next();
+    const next = await added.connect();
+    next.welcome();
+    if (outcome === "submitted") {
+      const lane = await fallback.accept();
+      await next.closed;
+      lane.welcome();
+      lane.admit(undefined, (stream) => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
+      NodeAssert.equal(await read.status, 502);
+    } else if (outcome === "cancelled") {
+      read.cancel();
+      await Promise.all([next.closed, fallback.closed]);
+      NodeAssert.equal(await read.status, undefined);
+    } else {
+      next.admit();
+      NodeAssert.equal(await read.status, 200);
+      await fallback.closed;
+    }
+    NodeAssert.equal(direct.attempts(), 4);
+    NodeAssert.equal(relay.attempts(), 2);
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket"]);
+    NodeAssert.deepEqual(relay.submitted, outcome === "submitted" ? ["GET /once"] : []);
+    NodeAssert.deepEqual(added.submitted, outcome === "direct" ? ["GET /once"] : []);
+  },
+);
+
+it.each([
+  "direct",
+  "relay",
+  "cancelled before dial",
+  "cancelled during admission",
+  "disconnected",
+  "zero capacity",
+  "replacement failed",
+])(
+  "a direct-first upgrade keeps its replacement through relay SETTINGS when %s",
+  async (outcome) => {
+    setup();
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const retained = await peer("direct");
+    const added = await peer("direct");
+    const app = await client(relay.address, true, [direct.address]);
+    const original = await app.pair(direct, { direct: [direct.address, retained.address] });
+    const socket = upgrade(app.port);
+    const withdrawn = await direct.connect();
+    const kept = await retained.connect();
+    withdrawn.welcome();
+    kept.welcome();
+    vi.advanceTimersByTime(250);
+    const stalled = await relay.connect();
+    const disconnected = app.closed.at(-1);
+    NodeAssert.ok(disconnected);
+    stalled.welcome();
+    original.drop();
+    await app.closed[0];
+    const write = localRequest(app.port, "POST", "/once");
+    const winner = await direct.connect();
+    const competing = await retained.connect();
+    winner.welcome({ direct: [retained.address, added.address] });
+    winner.admit();
+    NodeAssert.equal(await write.status, 200);
+    await Promise.all([withdrawn.closed, competing.closed]);
+    if (outcome === "cancelled before dial") {
+      socket.cancel();
+      await Promise.all([kept.closed, stalled.closed]);
+      vi.advanceTimersByTime(4_000);
+      NodeAssert.equal(await socket.message, "lost");
+      NodeAssert.equal(added.attempts(), 0);
+      NodeAssert.deepEqual(relay.submitted, []);
+      NodeAssert.deepEqual(direct.submitted, ["POST /once"]);
+      return;
+    }
+    vi.advanceTimersByTime(250);
+    const next = await added.connect();
+    next.welcome({ tickets: ["e".repeat(22)] });
+    const cancelled = outcome === "cancelled during admission";
+    const viaRelay = outcome === "relay" || outcome === "replacement failed";
+    if (viaRelay) {
+      if (outcome === "replacement failed") {
+        next.drop();
+        await next.closed;
+      }
+      stalled.admit();
+    } else if (cancelled) socket.cancel();
+    else {
+      if (outcome === "disconnected") {
+        stalled.drop();
+        await disconnected;
+      } else if (outcome === "zero capacity") {
+        stalled.admit({ enableConnectProtocol: true, maxConcurrentStreams: 0 });
+        await stalled.closed;
+      }
+      next.admit();
+    }
+    const viaDirect = !cancelled && !viaRelay;
+    NodeAssert.equal(await socket.message, cancelled ? "lost" : viaRelay ? "relay" : "direct");
+    if (!viaDirect) await next.closed;
+    if (!viaRelay) await stalled.closed;
+    vi.advanceTimersByTime(4_000);
+    await kept.closed;
+    NodeAssert.equal(added.attempts(), 1);
+    NodeAssert.equal(retained.attempts(), 2);
+    NodeAssert.equal(relay.attempts(), 1);
+    NodeAssert.deepEqual(added.submitted, viaDirect ? ["CONNECT /socket"] : []);
+    NodeAssert.deepEqual(direct.submitted, ["POST /once"]);
+    NodeAssert.deepEqual(retained.submitted, []);
+    NodeAssert.deepEqual(relay.submitted, viaRelay ? ["CONNECT /socket"] : []);
+    NodeAssert.deepEqual(app.tickets, viaDirect ? ["e".repeat(22)] : []);
+  },
+);
+
+it("an idle relay uses the first upgrade's own replacement deadline", async () => {
+  setup();
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const added = await peer("direct");
+  const app = await client(relay.address, false, [direct.address]);
+  const opening = app.open();
+  const initial = [await direct.connect(), await direct.connect()];
+  vi.advanceTimersByTime(250);
+  const waiting = [await relay.next(), await relay.next()];
+  // Neither direct peer supports upgrades, so only HTTP can publish the new list.
+  for (const lane of initial) {
+    lane.welcome({ direct: [added.address] });
+    lane.admit({ enableConnectProtocol: false });
+  }
+  await opening;
+  const unused = await Promise.race(waiting.map((lane) => lane.closed.then(() => lane)));
+  const idle = waiting.find((lane) => lane !== unused);
+  NodeAssert.ok(idle);
+  const stalled = await idle.accept();
+  // The prewarm's original deadline has passed, but the relay started 250 ms later.
+  vi.advanceTimersByTime(14_800);
+  NodeAssert.equal(added.attempts(), 0);
+  const live = upgrade(app.port);
+  const next = await added.connect();
+  next.welcome();
+  next.admit();
+  NodeAssert.equal(await live.message, "direct");
+  await stalled.closed;
+  NodeAssert.deepEqual(added.submitted, ["CONNECT /socket"]);
+  NodeAssert.deepEqual(direct.submitted, []);
+  NodeAssert.deepEqual(relay.submitted, []);
+  NodeAssert.equal(added.attempts(), 1);
+  NodeAssert.equal(relay.attempts(), 2);
+});
 
 async function mixedReplacement(first: "requests" | "sockets", delay = 1_000) {
   const retained = await peer("direct");
@@ -1583,13 +1817,16 @@ it("a waiting upgrade gets one deadline across a relay failure and replacement a
   waiting.welcome();
   original.drop();
   await app.closed[0];
+  // The replacement is first learned at 12 seconds, after the initial direct dial timed out.
+  vi.advanceTimersByTime(250);
+  const fallback = await relay.next();
+  vi.advanceTimersByTime(11_750);
+  await waiting.closed;
   const opening = app.open();
   const winner = await direct.connect();
   winner.welcome({ direct: [replacement.address] });
   winner.admit();
   await opening;
-  const fallback = await relay.next();
-  vi.advanceTimersByTime(12_000);
   fallback.drop();
   const next = await replacement.connect();
   next.welcome();
