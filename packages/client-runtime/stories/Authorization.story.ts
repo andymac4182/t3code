@@ -1,11 +1,92 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 
+import { BearerConnectionProfile, DpopConnectionCredential } from "../src/connection/catalog.ts";
+import { sealedConnectionId } from "../src/connection/routes.ts";
 import type { StoryStep } from "../testkit/story/Runner.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Auth } = Story;
 
 describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
+  for (const change of ["relink", "remove"] as const) {
+    it.effect(`discards a pending sealed renewal after ${change}`, () => {
+      const box = Story.Host.define("sealed", {
+        label: "Sealed",
+        httpBaseUrl: "http://127.0.0.1:41001",
+        dpopEnabled: true,
+      });
+      return Story.make({ name: `late-sealed-renewal-${change}`, hosts: [box] })(
+        Story.do("change the saved registration while the exchange is pending", (state) =>
+          Effect.gen(function* () {
+            const host = state.host(box);
+            const machine = { hostname: "box.example.test", key: "original-machine" };
+            const connectionId = sealedConnectionId(box.environmentId, machine);
+            const save = (key: string, sealedAppKey: string) => {
+              state.storage.profiles.set(
+                connectionId,
+                new BearerConnectionProfile({
+                  connectionId,
+                  environmentId: box.environmentId,
+                  label: "Sealed",
+                  httpBaseUrl: "https://sealed.invalid",
+                  wsBaseUrl: "wss://sealed.invalid",
+                  sealed: { ...machine, key },
+                }),
+              );
+              const credential = new DpopConnectionCredential({
+                accessToken: "original-token",
+                expiresAtEpochMs: 3_600_000,
+                sealedAppKey,
+              });
+              state.storage.credentials.set(connectionId, credential);
+              return credential;
+            };
+            const original = save(machine.key, "original-app");
+            const prepared = yield* state.auth().authorizeDirectDpop({
+              connectionId,
+              expectedEnvironmentId: box.environmentId,
+              httpBaseUrl: host.httpBaseUrl,
+              wsBaseUrl: host.wsBaseUrl,
+              sealedMachineKey: machine.key,
+            });
+            const auth = prepared.httpAuthorization;
+            if (auth?._tag !== "Dpop" || auth.directConnection === undefined) {
+              throw new Error("Expected a direct signed connection");
+            }
+            const requests = yield* Queue.unbounded<number>();
+            const gate = yield* Deferred.make<void>();
+            host.setTokenExchangeBehavior({ gate, requests });
+            const renewal = yield* state
+              .auth()
+              .authorizeDirectDpopHttp(auth.directConnection, original.accessToken)
+              .pipe(Effect.result, Effect.forkChild);
+            yield* Queue.take(requests);
+            expect(state.dpopSigner.proofs).toMatchObject([
+              { method: "POST", url: "http://127.0.0.1:41001/api/auth/websocket-ticket/rpc" },
+              { method: "GET", url: "http://127.0.0.1:41001/ws" },
+              { method: "POST", url: "http://127.0.0.1:41001/oauth/token" },
+            ]);
+            state.storage.profiles.delete(connectionId);
+            state.storage.credentials.delete(connectionId);
+            const replacement = change === "relink" ? save("new-machine", "new-app") : undefined;
+            yield* Deferred.succeed(gate, undefined);
+            const result = yield* Fiber.join(renewal);
+            expect(state.storage.credentials.get(connectionId)).toBe(replacement);
+            expect(result._tag).toBe("Failure");
+            expect(
+              (yield* Effect.flip(state.auth().authorizeDirectDpopHttp(auth.directConnection)))
+                .reason,
+            ).toBe("authentication");
+          }),
+        ),
+      );
+    });
+  }
+
   it.effect("enforces address-class authorization timeouts (3s LAN vs 10s tailnet and SSH)", () => {
     const lan = Story.Host.define("env-auth-lan", {
       label: "LAN Auth Box",

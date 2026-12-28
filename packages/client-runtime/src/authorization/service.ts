@@ -85,7 +85,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
-      readonly viaSealedGateway?: boolean;
+      readonly sealedMachineKey?: string;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
@@ -102,7 +102,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly connectionId: string;
       readonly httpBaseUrl: string;
       readonly wsBaseUrl: string;
-      readonly viaSealedGateway?: boolean;
+      readonly sealedMachineKey?: string;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDirectDpopHttp: (
       connection: DirectDpopConnection,
@@ -243,11 +243,12 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       readonly expectedEnvironmentId: EnvironmentId;
       readonly httpBaseUrl: string;
       readonly connectionMethod: ClientConnectionMethod;
-      readonly viaSealedGateway?: boolean;
+      readonly sealedMachineKey?: string;
     }) {
-      const checked = input.viaSealedGateway
-        ? undefined
-        : checkedDescriptors.get(input.httpBaseUrl);
+      const checked =
+        input.sealedMachineKey !== undefined
+          ? undefined
+          : checkedDescriptors.get(input.httpBaseUrl);
       checkedDescriptors.delete(input.httpBaseUrl);
       // A remembered mismatch still reads again, so a host that answers for the
       // right environment a moment later is not blocked.
@@ -261,7 +262,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
               input.connectionMethod,
               // SSH forwards and sealed gateways listen on loopback but reach a remote host.
               input.connectionMethod === "direct" &&
-                !input.viaSealedGateway &&
+                input.sealedMachineKey === undefined &&
                 isNearbyAddress(input.httpBaseUrl)
                 ? NEARBY_DESCRIPTOR_TIMEOUT_MS
                 : undefined,
@@ -285,7 +286,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
-      readonly viaSealedGateway?: boolean;
+      readonly sealedMachineKey?: string;
     }) {
       const descriptor = yield* verifyDirectEndpoint(input);
       const socket =
@@ -639,7 +640,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     return yield* directTokenLocks.withLock(
       connection.connectionId,
       Effect.gen(function* () {
-        const stored = yield* credentials.get(connection.connectionId);
+        const stored = yield* credentials.get(connection.connectionId, connection.sealedMachineKey);
         if (Option.isNone(stored) || stored.value._tag !== "DpopConnectionCredential") {
           return yield* credentialMissingError(connection.connectionId);
         }
@@ -676,7 +677,10 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           accessToken: access.access_token,
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
         });
-        yield* credentials.put(connection.connectionId, renewed);
+        yield* credentials.put(connection.connectionId, renewed, {
+          credential: current,
+          sealedMachineKey: connection.sealedMachineKey,
+        });
         return renewed;
       }),
     );
@@ -698,7 +702,13 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       input: Parameters<RemoteEnvironmentAuthorization["Service"]["authorizeDirectDpop"]>[0],
     ) {
       const descriptor = yield* verifyDirectEndpoint({ ...input, connectionMethod: "direct" });
-      const connection = { connectionId: input.connectionId, httpBaseUrl: input.httpBaseUrl };
+      const connection = {
+        connectionId: input.connectionId,
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.sealedMachineKey === undefined
+          ? {}
+          : { sealedMachineKey: input.sealedMachineKey }),
+      };
       const openSocket = (credential: DpopConnectionCredential) =>
         resolveRemoteDpopWebSocketConnectionUrl({
           wsBaseUrl: input.wsBaseUrl,
