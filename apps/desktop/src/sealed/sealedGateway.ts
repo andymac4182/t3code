@@ -79,6 +79,8 @@ export interface SealedGateway {
   readonly port: number;
   /** Resolves when the machine lets this app in, and says why when it does not. */
   readonly open: () => Promise<unknown>;
+  /** A legacy reopen can switch lists while the other lane is still dialing. */
+  readonly addressesChanged?: () => void;
   readonly close: () => void;
 }
 
@@ -202,6 +204,18 @@ export async function openSealedGateway(
     ];
   };
 
+  const replaceFixed = (next: readonly string[]) => {
+    fixedRevision++;
+    for (const [address, dial] of fixedDials) {
+      if (next.includes(address)) continue;
+      fixedDials.delete(address);
+      dial.abort();
+    }
+    if (next.length > 0) {
+      for (const opening of lanes.values()) opening.pending?.changed?.();
+    }
+  };
+
   /** Whether the machine named a way that this app did not know. */
   const learn = (
     said: MachineAbilities,
@@ -249,15 +263,7 @@ export async function openSealedGateway(
     if (!direct) forgetOffer();
     if (!said.direct || (options.machine.hostname === "" && said.direct.length === 0)) return false;
     if (!addresses.put(said.direct)) return false;
-    fixedRevision++;
-    for (const [address, dial] of fixedDials) {
-      if (said.direct.includes(address)) continue;
-      fixedDials.delete(address);
-      dial.abort();
-    }
-    if (said.direct.length > 0) {
-      for (const opening of lanes.values()) opening.pending?.changed?.();
-    }
+    replaceFixed(said.direct);
     return !direct;
   };
 
@@ -701,6 +707,7 @@ export async function openSealedGateway(
   const watch = watchNetwork(onNetworkChange);
   return {
     port: (server.address() as NodeNet.AddressInfo).port,
+    addressesChanged: () => replaceFixed(addresses.get()),
     open: async () => {
       await follow("requests");
       if (closed) throw new SealedConnectionError("unreachable");

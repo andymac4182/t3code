@@ -45,8 +45,13 @@ interface Machine {
 }
 
 // A saved gateway can have several waiters. Only its admission may try the other list once.
-function withLegacyFallback(gateway: SealedGateway, fallback: () => boolean): SealedGateway {
+function withLegacyFallback(gateway: SealedGateway, switchList: () => boolean): SealedGateway {
   let pending: Promise<unknown> | undefined;
+  const fallback = () => {
+    if (!switchList()) return false;
+    gateway.addressesChanged?.();
+    return true;
+  };
   const open = async () => {
     try {
       return await gateway.open();

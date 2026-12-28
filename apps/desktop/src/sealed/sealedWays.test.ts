@@ -19,6 +19,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
@@ -30,6 +31,7 @@ import * as SealedMachines from "./SealedMachines.ts";
 import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
 import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
+import { peer, upgrade } from "./test-sealedRoutes.ts";
 import { MACHINE, OTHER_MACHINE, type TestKey } from "./testKeys.ts";
 import { openBestWay, openDirectWay } from "./sealedWays.ts";
 
@@ -189,6 +191,44 @@ it.live.each([true, false])(
         expect(attempts).toBeLessThanOrEqual(16);
       }
     }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
+);
+
+it.live("moves a pending WebSocket dial when a legacy machine falls back to its link", () =>
+  Effect.gen(function* () {
+    const old = yield* Effect.promise(() => peer("direct"));
+    const home = yield* Effect.promise(() => peer("direct"));
+    const machines = yield* savedMachines([old.address]);
+    const opening = yield* machines
+      .open({
+        machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
+        appKey: generateAppKey(),
+      })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    const pending = yield* Effect.promise(async () => {
+      const first = await old.next();
+      const other = await old.connect();
+      first.drop();
+      const requests = await home.connect();
+      requests.welcome();
+      requests.admit();
+      return other;
+    });
+    const result = yield* Fiber.join(opening);
+    if (result.type !== "open") throw new Error(result.failure);
+    yield* Effect.promise(async () => {
+      const socket = upgrade(Number(new URL(result.httpBaseUrl).port));
+      const sockets = await Promise.race([home.connect(), socket.message]);
+      if (typeof sockets === "string") throw new Error(sockets);
+      sockets.welcome();
+      sockets.admit();
+      expect(await socket.message).toBe("direct");
+      await pending.closed;
+    });
+    expect(home.submitted).toEqual(["CONNECT /socket"]);
+    expect(old.submitted).toEqual([]);
+    expect(old.attempts()).toBe(2);
+    expect(home.attempts()).toBe(2);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live(
