@@ -1,4 +1,3 @@
-import type { ConnectionCredential } from "@t3tools/client-runtime/connection";
 import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
 import type { OpenSealedMachineInput, OpenSealedMachineResult } from "@t3tools/contracts/ipc";
 import * as Context from "effect/Context";
@@ -23,9 +22,18 @@ interface OpenMachine {
 }
 
 interface Registration {
-  readonly credential: ConnectionCredential;
+  readonly appKey: string;
+  readonly direct: readonly string[] | undefined;
+  readonly bearerToken: string | undefined;
   readonly enabled: boolean;
 }
+
+// A signed token can rotate while an invite with the saved key is still exchanging its code.
+const registrationChanged = (previous: Registration | undefined, next: Registration) =>
+  previous === undefined ||
+  previous.appKey !== next.appKey ||
+  previous.bearerToken !== next.bearerToken ||
+  !Equal.equals(previous.direct, next.direct);
 
 interface Machine {
   current: OpenMachine | undefined;
@@ -93,7 +101,12 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
         if (closed) return;
         closed = true;
         if (state[slot] === opening) state[slot] = undefined;
-        if (state.current === opening) state.current = undefined;
+        if (state.current === opening) {
+          state.current = undefined;
+          if (inviteSecret !== undefined && state.keysOfLinks.get(inviteSecret) === appKey) {
+            state.keysOfLinks.delete(inviteSecret);
+          }
+        }
         ready.reject(failure ?? new SealedConnectionError("unreachable"));
         gateway?.close();
       },
@@ -149,7 +162,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     const key = id(machine);
     if (inviteSecret === undefined && registered !== undefined) {
       const saved = registered.get(key);
-      if (!saved?.enabled || saved.credential.sealedAppKey !== input.appKey) {
+      if (!saved?.enabled || saved.appKey !== input.appKey) {
         return { type: "failed", failure: "unreachable" };
       }
     }
@@ -247,7 +260,15 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
           if (credential?.sealedAppKey === undefined) continue;
           const key = id(profile.sealed);
           const enabled = !catalog.disabledEnvironmentIds.includes(environmentId);
-          if (enabled || !next.has(key)) next.set(key, { credential, enabled });
+          if (enabled || !next.has(key)) {
+            next.set(key, {
+              appKey: credential.sealedAppKey,
+              direct: profile.sealed.direct,
+              bearerToken:
+                credential._tag === "BearerConnectionCredential" ? credential.token : undefined,
+              enabled,
+            });
+          }
         }
         for (const key of registered?.keys() ?? []) {
           if (!next.has(key)) forget(key);
@@ -256,14 +277,10 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
           const state = machines.get(key);
           if (state === undefined) continue;
           const previous = registered?.get(key);
-          const appKey = saved.credential.sealedAppKey;
+          const { appKey } = saved;
           if (state.pending?.appKey !== appKey) state.pending?.close();
           if (state.current?.appKey !== appKey) state.current?.close();
-          if (
-            state.link &&
-            state.link.appKey === appKey &&
-            !Equal.equals(previous?.credential, saved.credential)
-          ) {
+          if (state.link?.appKey === appKey && registrationChanged(previous, saved)) {
             state.pending?.close();
             state.link.activate();
           }
