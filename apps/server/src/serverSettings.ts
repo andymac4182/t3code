@@ -1540,30 +1540,28 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid);
 
     // Remove retired keys only after copying secrets and writing the new file; failures retry on next load.
-    const sourceControl =
+    const sourceControlMigration =
       settingsFileTrusted &&
       (legacySourceControl.bitbucket !== undefined || legacySourceControl.github !== undefined)
         ? migrateLegacySourceControlSettings(folded, legacySourceControl)
         : undefined;
-    let sourceControlMigration = sourceControl;
-    if (sourceControl && sourceControl.secretMoves.length > 0) {
+    if (sourceControlMigration && sourceControlMigration.secretMoves.length > 0) {
       yield* lockForMigration;
-      const copied = yield* Effect.gen(function* () {
-        const changes: SecretChange[] = [];
-        for (const move of sourceControl.secretMoves) {
-          const secret = yield* secretStore.get(move.from);
-          if (Option.isSome(secret)) {
-            changes.push({ kind: "write", secretName: move.to, value: secret.value });
-          }
+      // Even an unrelated rewrite would discard the legacy fields needed to retry a failed copy.
+      const changes: SecretChange[] = [];
+      for (const move of sourceControlMigration.secretMoves) {
+        const secret = yield* secretStore
+          .get(move.from)
+          .pipe(
+            Effect.mapError(
+              (cause) => new ServerSettingsError({ settingsPath, operation: "read-secret", cause }),
+            ),
+          );
+        if (Option.isSome(secret)) {
+          changes.push({ kind: "write", secretName: move.to, value: secret.value });
         }
-        yield* stage(changes);
-      }).pipe(
-        Effect.as(true),
-        Effect.catch(() =>
-          Effect.logWarning("failed to copy source control secrets").pipe(Effect.as(false)),
-        ),
-      );
-      if (!copied) sourceControlMigration = undefined;
+      }
+      yield* stage(changes);
     }
     const migrated = settingsFileTrusted
       ? yield* moveInlineSettingsSecrets(
