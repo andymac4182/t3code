@@ -271,6 +271,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const fs = yield* FileSystem.FileSystem;
         const read = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
+        const off = '{"sealedConnections":"off"}';
+        const required = '{"sealedConnections":"only"}';
+        const delayed = kind === "verified" ? required : off;
         const delayedFs = FileSystem.FileSystem.of({
           ...fs,
           readFileString: (path, encoding) =>
@@ -278,7 +281,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               .readFileString(path, encoding)
               .pipe(
                 Effect.tap((raw) =>
-                  raw === '{"sealedConnections":"off"}'
+                  raw === delayed
                     ? Deferred.succeed(read, undefined).pipe(
                         Effect.andThen(Deferred.await(release)),
                       )
@@ -289,8 +292,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         yield* Effect.gen(function* () {
           const { settingsPath } = yield* ServerConfig.ServerConfig;
           const settings = yield* ServerSettingsModule.ServerSettingsService;
-          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"off"}');
+          yield* fs.writeFileString(settingsPath, off);
           if (kind === "verified") {
+            assert.equal((yield* settings.getConnectionSettings).sealedConnections, "off");
+            yield* fs.writeFileString(settingsPath, required);
             const verified = yield* Effect.forkChild(Effect.result(settings.getConnectionSettings));
             yield* Deferred.await(read);
             yield* fs.writeFileString(settingsPath, '{"sealedConnections":');
@@ -301,7 +306,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           }
           const cached = yield* Effect.forkChild(settings.getSettings);
           yield* Deferred.await(read);
-          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          yield* fs.writeFileString(settingsPath, required);
           assert.equal((yield* settings.getConnectionSettings).sealedConnections, "only");
           yield* Deferred.succeed(release, undefined);
           assert.equal((yield* Fiber.join(cached)).sealedConnections, "only");
