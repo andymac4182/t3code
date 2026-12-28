@@ -339,7 +339,11 @@ export async function openSealedGateway(
     );
   };
 
-  const open = (lane: Lane, mode: "both" | "single" | "replacement" = "both"): Opening => {
+  const open = (
+    lane: Lane,
+    deadline: number,
+    mode: "both" | "single" | "replacement" = "both",
+  ): Opening => {
     if (closed) throw new SealedConnectionError("unreachable");
     const current = lanes.get(lane);
     if (current !== undefined) return current;
@@ -362,6 +366,7 @@ export async function openSealedGateway(
             candidates,
             (better) => improve(lane, opening, better),
             serverFirst(),
+            deadline,
           );
     const opening: Opening = {
       get fixedRevision() {
@@ -377,7 +382,7 @@ export async function openSealedGateway(
     opening.way.catch(() => forget(lane, opening));
     // A window that comes back wants both, and two at once cost no more time than one.
     if (mode === "both" && invite === undefined)
-      open(lane === "sockets" ? "requests" : "sockets", "single");
+      open(lane === "sockets" ? "requests" : "sockets", deadline, "single");
     return opening;
   };
 
@@ -392,7 +397,7 @@ export async function openSealedGateway(
   ) => {
     // Callers sharing a dial keep their own deadlines across retries.
     const deadline = Date.now() + OPEN_TIMEOUT_MS;
-    let opening = open(lane);
+    let opening = open(lane, deadline);
     const timeout = Promise.withResolvers<never>();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -436,7 +441,7 @@ export async function openSealedGateway(
           // A sibling can replace the only fixed address while this dial awaits admission.
           const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
           if (!changed && !caller?.read) throw error;
-          opening = open(lane, changed ? "replacement" : "single");
+          opening = open(lane, deadline, changed ? "replacement" : "single");
           continue;
         }
         if (!caller.cancelled()) caller.submit(way.connection.http);

@@ -454,6 +454,7 @@ async function openOnce(
   way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
     const socket = await openTls(carrier, options.machine);
+    check();
     const relayHello = way.direct === undefined ? options.onRelayHello?.() : undefined;
     check();
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));

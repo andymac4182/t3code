@@ -1,8 +1,9 @@
-// oxlint-disable effecttsgo/global-timers -- races of sockets, below where Effect begins.
+// oxlint-disable effecttsgo/global-timers, effecttsgo/global-date -- races of sockets, below where Effect begins.
 // The ways to one machine: its own addresses, such as the one it has at home, and the T3 Connect
 // server that finds it from anywhere. All of them end at the machine's key, so none is trusted
 // more than another. A direct one is only faster.
 import {
+  OPEN_TIMEOUT_MS,
   openDirectConnection,
   openSealedConnection,
   SealedConnectionError,
@@ -77,31 +78,66 @@ export async function openDirectWay(
   }
 }
 
+/** Leave the direct handshake its usual window without giving up a slow but usable relay. */
+async function preferRelay(
+  options: SealedConnectionOptions,
+  dial: (options: SealedConnectionOptions) => Promise<Way>,
+  deadline: number,
+): Promise<Way> {
+  const relay = new AbortController();
+  const direct = new AbortController();
+  const withSignal = ({ signal }: AbortController) => ({
+    ...options,
+    signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
+  });
+  const fallback = Promise.withResolvers<void>();
+  const timer = setTimeout(
+    fallback.resolve,
+    Math.max(0, deadline - Date.now() - DIRECT_TIMEOUT_MS),
+  );
+  const preferred = openSealedConnection(withSignal(relay)).then(
+    (connection) => ({ connection, direct: false }),
+    (error: unknown) => {
+      fallback.resolve();
+      throw error;
+    },
+  );
+  const alternate = fallback.promise.then(() => {
+    if (direct.signal.aborted || options.signal?.aborted || Date.now() >= deadline)
+      throw new SealedConnectionError("unreachable");
+    return dial(withSignal(direct));
+  });
+  try {
+    const way = await Promise.any([preferred, alternate]);
+    if (way.direct) relay.abort();
+    else direct.abort();
+    return way;
+  } catch (error) {
+    // The server's error identifies the named machine even if every direct address failed.
+    throw error instanceof AggregateError ? error.errors[0] : error;
+  } finally {
+    clearTimeout(timer);
+    fallback.resolve();
+  }
+}
+
 /**
  * The best way that works now. The server's starts a moment later, so that a machine on the same
  * network is reached without it. Where that one comes first all the same, a direct one that opens
- * after it is handed to `onBetter`. With `serverFirst` a direct one is only for when the server's
- * does not open.
+ * after it is handed to `onBetter`. With `serverFirst` the relay has a head start instead.
  */
 export function openBestWay(
   options: SealedConnectionOptions,
   addresses: readonly string[] | (() => readonly (string | DirectAddress)[]),
   onBetter: (way: Way) => void,
   serverFirst = false,
+  deadline = Date.now() + OPEN_TIMEOUT_MS,
 ): Promise<Way> {
   // A relay failure can take seconds. Resolve the offer only when we actually dial.
-  const dial = () =>
-    openDirectWay(options, typeof addresses === "function" ? addresses() : addresses);
-  if (options.machine.hostname === "") return dial();
-  if (serverFirst) {
-    return openSealedConnection(options).then(
-      (connection) => ({ connection, direct: false }),
-      (error: unknown) =>
-        dial().catch(() => {
-          throw error;
-        }),
-    );
-  }
+  const dial = (using: SealedConnectionOptions) =>
+    openDirectWay(using, typeof addresses === "function" ? addresses() : addresses);
+  if (options.machine.hostname === "") return dial(options);
+  if (serverFirst) return preferRelay(options, dial, deadline);
   return new Promise((resolve, reject) => {
     const relay = new AbortController();
     let opened = false;
@@ -129,7 +165,7 @@ export function openBestWay(
       );
     };
     const headStart = setTimeout(throughServer, HEAD_START_MS);
-    const direct = dial();
+    const direct = dial(options);
     direct.then(take, throughServer);
   });
 }
