@@ -1,6 +1,7 @@
 import {
   BearerConnectionProfile,
   ConnectionTransientError,
+  CredentialStore,
   DpopConnectionCredential,
   PrimaryConnectionTarget,
   sealedConnectionId,
@@ -10,6 +11,7 @@ import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -35,34 +37,131 @@ afterEach(() => {
 });
 
 describe("ConnectionStorage.makeCatalogStore", () => {
-  it.effect("checks a sealed renewal against the stored registration past a window's cache", () =>
-    Effect.gen(function* () {
-      const environmentId = EnvironmentId.make("desk");
-      const machine = { hostname: "desk.example.test", key: "original" };
-      const connectionId = sealedConnectionId(environmentId, machine);
-      const profile = {
+  const environmentId = EnvironmentId.make("desk");
+  const machine = { hostname: "desk.example.test", key: "original" };
+  const connectionId = sealedConnectionId(environmentId, machine);
+  const expired = new DpopConnectionCredential({
+    accessToken: "expired",
+    expiresAtEpochMs: 0,
+    sealedAppKey: "app",
+  });
+  const refreshed = new DpopConnectionCredential({
+    ...expired,
+    accessToken: "refreshed",
+    expiresAtEpochMs: 3_600_000,
+  });
+  const relinked = new DpopConnectionCredential({
+    ...refreshed,
+    accessToken: "relinked",
+    sealedAppKey: "other",
+  });
+  const withCredential = (credential: DpopConnectionCredential, key = machine.key) => ({
+    ...emptyCatalog,
+    profiles: [
+      new BearerConnectionProfile({
         connectionId,
         environmentId,
         label: "Desk",
         httpBaseUrl: "https://sealed.invalid",
         wsBaseUrl: "wss://sealed.invalid",
-      };
-      const original = new DpopConnectionCredential({
-        accessToken: "expired",
-        expiresAtEpochMs: 0,
-        sealedAppKey: "app",
+        sealed: { ...machine, key },
+      }),
+    ],
+    credentials: [{ connectionId, credential }],
+  });
+  const renewal = { credential: expired, sealedMachineKey: machine.key };
+
+  it.effect("keeps another tab's relink or removal between a renewal read and commit", () =>
+    Effect.gen(function* () {
+      for (const replacement of [withCredential(relinked), emptyCatalog]) {
+        let stored = encodeCatalog(withCredential(expired));
+        const read = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const backend = {
+          read: Effect.sync(() => stored),
+          write: (raw: string, previous: string | null) =>
+            Effect.sync(() => {
+              if (previous !== stored) return false;
+              stored = raw;
+              return true;
+            }),
+        };
+        const first = yield* ConnectionStorage.makeCatalogStore({
+          ...backend,
+          read: backend.read.pipe(
+            Effect.tap(() => Deferred.succeed(read, undefined)),
+            Effect.tap(() => Deferred.await(resume)),
+          ),
+        });
+        const second = yield* ConnectionStorage.makeCatalogStore(backend);
+        const pending = yield* first.credentials
+          .put(connectionId, refreshed, renewal)
+          .pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(read);
+        yield* second.update(() => replacement);
+        yield* Deferred.succeed(resume, undefined);
+        expect((yield* Fiber.join(pending))._tag).toBe("Failure");
+        const restarted = yield* ConnectionStorage.makeCatalogStore(backend);
+        expect(yield* restarted.read).toEqual(replacement);
+        expect(yield* first.read).toEqual(replacement);
+      }
+    }),
+  );
+
+  it.effect("holds the catalog lock until a canceled desktop save finishes", () =>
+    Effect.gen(function* () {
+      let stored = encodeCatalog(withCredential(expired));
+      const renewalRaw = encodeCatalog(withCredential(refreshed));
+      const dispatched = Promise.withResolvers<void>();
+      const completed = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const writes: string[] = [];
+      vi.stubGlobal("window", {
+        desktopBridge: {
+          getConnectionCatalog: async () => stored,
+          setConnectionCatalog: async (raw: string) => {
+            if (raw === renewalRaw) {
+              dispatched.resolve();
+              await finish.promise;
+            }
+            writes.push(raw);
+            stored = raw;
+            if (raw === renewalRaw) completed.resolve();
+            return true;
+          },
+        },
       });
-      const renewed = new DpopConnectionCredential({
-        ...original,
-        accessToken: "renewed",
-        expiresAtEpochMs: 1000,
+      const overlap = Effect.gen(function* () {
+        const credentials = yield* CredentialStore.ConnectionCredentialStore;
+        const pending = yield* credentials
+          .put(connectionId, refreshed, renewal)
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => dispatched.promise);
+        const cancel = yield* Fiber.interrupt(pending).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const replacement = yield* credentials
+          .put(connectionId, relinked)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Effect.yieldNow;
+        finish.resolve();
+        yield* Effect.promise(() => completed.promise);
+        yield* Fiber.join(cancel);
+        yield* Fiber.join(replacement);
+        expect(yield* credentials.get(connectionId)).toEqual(Option.some(relinked));
       });
-      const registration = (key = machine.key, credential = original) => ({
-        ...emptyCatalog,
-        profiles: [new BearerConnectionProfile({ ...profile, sealed: { ...machine, key } })],
-        credentials: [{ connectionId, credential }],
-      });
-      const saved = encodeCatalog(registration());
+      yield* overlap.pipe(Effect.provide(ConnectionStorage.layer));
+      expect(writes.map((raw) => decodeCatalog(raw))).toEqual([
+        withCredential(refreshed),
+        withCredential(relinked),
+      ]);
+      expect(decodeCatalog(stored)).toEqual(withCredential(relinked));
+    }),
+  );
+
+  it.effect("checks a sealed renewal against the stored registration past a window's cache", () =>
+    Effect.gen(function* () {
+      const saved = encodeCatalog(withCredential(expired));
       let stored = saved;
       const writes: string[] = [];
       const store = yield* ConnectionStorage.makeCatalogStore({
@@ -71,17 +170,13 @@ describe("ConnectionStorage.makeCatalogStore", () => {
           Effect.sync(() => {
             writes.push(raw);
             stored = raw;
+            return true;
           }),
       });
-      const expected = { credential: original, sealedMachineKey: machine.key };
-      const renew = store.credentials.put(connectionId, renewed, expected);
+      const renew = store.credentials.put(connectionId, refreshed, renewal);
       for (const replacement of [
-        registration("different"),
-        registration(
-          machine.key,
-          new DpopConnectionCredential({ ...original, sealedAppKey: "different" }),
-        ),
-        registration(machine.key, renewed),
+        withCredential(expired, "different"),
+        withCredential(relinked),
         emptyCatalog,
       ]) {
         stored = saved;
@@ -91,10 +186,16 @@ describe("ConnectionStorage.makeCatalogStore", () => {
         expect(writes).toHaveLength(0);
         expect(yield* store.read).toEqual(replacement);
       }
+      const winner = new DpopConnectionCredential({ ...refreshed, accessToken: "another-tab" });
+      stored = encodeCatalog(withCredential(winner));
+      expect(yield* renew).toEqual(winner);
+      expect(writes).toHaveLength(0);
       stored = saved;
       yield* renew;
       expect(writes).toHaveLength(1);
-      expect(yield* store.credentials.get(connectionId, machine.key)).toEqual(Option.some(renewed));
+      expect(yield* store.credentials.get(connectionId, machine.key)).toEqual(
+        Option.some(refreshed),
+      );
       expect(yield* store.credentials.get(connectionId, "different")).toEqual(Option.none());
     }),
   );
@@ -105,7 +206,11 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       const quarantined: string[] = [];
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.succeed("{not-json"),
-        write: (raw) => Effect.sync(() => writes.push(raw)),
+        write: (raw) =>
+          Effect.sync(() => {
+            writes.push(raw);
+            return true;
+          }),
         quarantine: (raw) => Effect.sync(() => quarantined.push(raw)),
       });
 
@@ -124,7 +229,7 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       });
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.fail(failure),
-        write: () => Effect.void,
+        write: () => Effect.succeed(true),
       });
 
       expect(yield* Effect.flip(store.read)).toBe(failure);
@@ -136,7 +241,11 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       let stored = encodeCatalog(emptyCatalog);
       const backend = {
         read: Effect.sync(() => stored),
-        write: (raw: string) => Effect.sync(() => void (stored = raw)),
+        write: (raw: string) =>
+          Effect.sync(() => {
+            stored = raw;
+            return true;
+          }),
       };
       const first = yield* ConnectionStorage.makeCatalogStore(backend);
       const second = yield* ConnectionStorage.makeCatalogStore(backend);
@@ -261,7 +370,7 @@ describe("browser GitHub routing permissions", () => {
         read: Effect.succeed(
           encodeCatalog({ ...emptyCatalog, githubRoutingPermissions: oldPermissions }),
         ),
-        write: () => Effect.void,
+        write: () => Effect.succeed(true),
       });
       yield* staleCatalog.read;
       const listening = yield* Deferred.make<void>();
