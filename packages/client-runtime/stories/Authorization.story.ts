@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 
 import * as Authorization from "../src/authorization/service.ts";
@@ -53,9 +54,11 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
               const other = yield* Authorization.RemoteEnvironmentAuthorization;
               winner = (yield* other.authorizeDirectDpopHttp(directConnection)).accessToken;
             }).pipe(
-              Effect.provide(Authorization.layerWithOptions()),
-              Effect.provide(state.platform.makeLayer()),
-              Effect.provide(state.runtimeContext()),
+              Effect.provide(
+                Authorization.layerWithOptions().pipe(
+                  Layer.provide([state.runtimeLayer(), state.platform.makeLayer()]),
+                ),
+              ),
             );
           yield* state
             .auth()

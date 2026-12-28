@@ -3,6 +3,7 @@ import { beforeEach, expect, it } from "@effect/vitest";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
+  DpopConnectionCredential,
 } from "@t3tools/client-runtime/connection";
 import {
   ConnectionCatalogDocument,
@@ -310,6 +311,44 @@ it.effect(
       );
       expect(listen).toHaveBeenCalledTimes(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a signed renewal cannot commit a pending invitation with the same app key", () =>
+  Effect.gen(function* () {
+    const { machines, stored } = yield* setup;
+    const signed = (accessToken: string, target: SealedMachine = machine) => {
+      const document = catalog(saved.appKey, target);
+      return {
+        ...document,
+        credentials: document.credentials.map(({ connectionId }) => ({
+          connectionId,
+          credential: new DpopConnectionCredential({
+            sealedAppKey: saved.appKey,
+            accessToken,
+            expiresAtEpochMs: accessToken === "original" ? 0 : 3_600_000,
+          }),
+        })),
+      };
+    };
+    yield* machines.reconcile(signed("original"), true);
+    const current = delayed(41001);
+    current.welcome.resolve();
+    expect(yield* machines.open(saved)).toEqual(accepted(41001));
+    const direct = ["192.168.1.12:7443"];
+    const link = { ...fresh, machine: { ...machine, direct: ["192.168.1.11:7443"] } };
+    const candidate = delayed(41002);
+    candidate.welcome.resolve();
+    expect(yield* machines.open(link)).toEqual(accepted(41002));
+    (yield* candidate.started).addresses.put(direct);
+    yield* machines.reconcile(signed("renewed"));
+    expect(yield* machines.open(saved)).toEqual(accepted(41001));
+    expect(current.close).not.toHaveBeenCalled();
+    expect(stored().addresses).toBeUndefined();
+    yield* machines.reconcile(signed("paired", link.machine));
+    expect(yield* machines.open(saved)).toEqual(accepted(41002));
+    expect(current.close).toHaveBeenCalledTimes(1);
+    expect(stored().addresses).toEqual(direct);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("abandons an unregistered welcome without losing the incumbent or retry key", () =>

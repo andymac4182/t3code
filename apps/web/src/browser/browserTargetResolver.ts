@@ -86,7 +86,7 @@ export const tunnelsEnvironmentLoopback = (target: ConnectionTarget | undefined)
   isElectron && !(target !== undefined && reachesEnvironmentLoopback(target));
 
 /** A sealed preview also tunnels localhost subdomains and the rest of 127/8. */
-export function isEnvironmentLoopback(host: string, environmentId: EnvironmentId | null): boolean {
+function isEnvironmentLoopback(host: string, environmentId: EnvironmentId | null): boolean {
   if (isLoopbackHost(host) || isWildcardHost(host)) return true;
   if (environmentId === null || !isPreviewLoopbackHost(host)) return false;
   const target = readPreparedConnection(environmentId)?.target;
