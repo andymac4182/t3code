@@ -35,7 +35,7 @@ export const invite = { name: "test", secret: "s".repeat(43) };
 
 export function setup(flag?: string) {
   vi.stubEnv(FLAG, flag);
-  const network = { addresses: [A], unavailable: false };
+  const network = { addresses: [A], unavailable: false, relayDials: 0 };
   const builtin = NodeModule.createRequire(import.meta.url);
   const interfaces = NodeTest.mock.method(
     builtin("node:os") as typeof NodeOS,
@@ -60,6 +60,7 @@ export function setup(flag?: string) {
     "request",
     (options: NodeHttps.RequestOptions) => {
       NodeAssert.equal(options.host, "127.0.0.1");
+      network.relayDials++;
       return request({ ...options, ca: MACHINE.certificate, servername: "machine.invalid" });
     },
   );

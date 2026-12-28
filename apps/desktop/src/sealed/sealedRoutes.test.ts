@@ -950,7 +950,7 @@ it("shares one last dial between unsent reads and stops when it fails", async ()
 });
 
 it("neither a cancelled read nor an unsent write starts another dial", async () => {
-  setup();
+  const network = setup();
   const relay = await peer("relay");
   const app = await client(relay.address);
   const original = await app.pair(relay);
@@ -970,7 +970,8 @@ it("neither a cancelled read nor an unsent write starts another dial", async () 
   NodeAssert.equal(await read.status, undefined);
   NodeAssert.equal(await Promise.race([write.status, relay.next()]), 502);
   NodeAssert.deepEqual(relay.submitted, []);
-  NodeAssert.equal(relay.attempts(), 3);
+  // A redundant dial could still be in outer TLS when the write's response arrives.
+  NodeAssert.equal(network.relayDials, 3);
 });
 
 it.each(["GET", "HEAD", "DELETE", "POST"])(
@@ -1051,7 +1052,7 @@ it("cancelling one upgrade during SETTINGS does not submit it or cancel a live u
 });
 
 it("close stops callers waiting for a shared redial and WebSocket SETTINGS", async () => {
-  setup("1");
+  const network = setup("1");
   const relay = await peer("relay");
   const app = await client(relay.address);
   const original = await app.pair(relay);
@@ -1062,11 +1063,15 @@ it("close stops callers waiting for a shared redial and WebSocket SETTINGS", asy
   await app.closed[0];
   const mutation = localRequest(app.port, "DELETE", "/pending");
   const pending = await relay.next();
+  const joined = NodeEvents.EventEmitter.once(app.listener, "request");
+  const read = localRequest(app.port, "HEAD", "/pending");
+  await joined;
   app.close();
   NodeAssert.equal(await mutation.status, undefined);
+  NodeAssert.equal(await read.status, undefined);
   NodeAssert.equal(await socket.message, "lost");
   await Promise.all([sockets.closed, pending.closed, ...app.closed]);
   vi.advanceTimersByTime(60_000);
   NodeAssert.deepEqual(relay.submitted, []);
-  NodeAssert.equal(relay.attempts(), 3);
+  NodeAssert.equal(network.relayDials, 3);
 });
