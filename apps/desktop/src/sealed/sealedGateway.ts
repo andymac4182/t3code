@@ -42,6 +42,8 @@ const LANES: readonly Lane[] = ["sockets", "requests"];
 
 interface Session {
   readonly streams: Set<NodeHttp2.ClientHttp2Stream>;
+  /** Discovery and competing dials stop when the lane changes, even if streams still drain. */
+  readonly probes: AbortController;
   /** Opening waits for welcome, upgrades for SETTINGS. Retirement wakes either waiter. */
   readonly ready: PromiseWithResolvers<void>;
   retired: boolean;
@@ -103,7 +105,8 @@ export async function openSealedGateway(
   let sent = 0;
   let learned = 0;
   let askedOn: Network | undefined;
-  let fixedDials = new AbortController();
+  const fixedDials = new Map<string, AbortController>();
+  let fixedRevision = 0;
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
   const lanes = new Map<Lane, Promise<Way>>();
@@ -152,16 +155,23 @@ export async function openSealedGateway(
     previous?.pending.abort();
   };
 
-  const directAddresses = (): readonly DirectAddress[] => {
-    if (closed) return [];
+  const directAddresses = (probes: AbortSignal): readonly DirectAddress[] => {
+    if (closed || probes.aborted) return [];
     const fixed = addresses.get();
-    const revision = fixedDials.signal;
-    const configured = fixed.map((address) => ({
-      address,
-      temporary: false,
-      signal: revision,
-      current: () => !revision.aborted && addresses.get().includes(address),
-    }));
+    const configured = fixed.map((address) => {
+      let dial = fixedDials.get(address);
+      if (!dial) {
+        dial = new AbortController();
+        fixedDials.set(address, dial);
+      }
+      const { signal } = dial;
+      return {
+        address,
+        fixedRevision,
+        signal: AbortSignal.any([probes, signal]),
+        current: () => !signal.aborted && addresses.get().includes(address),
+      };
+    });
     const offer = passing;
     if (!offer) return configured;
     const current = () =>
@@ -173,17 +183,12 @@ export async function openSealedGateway(
       forgetOffer();
       return configured;
     }
-    const signal = AbortSignal.any([offer.pending.signal, offer.network.signal]);
+    const signal = AbortSignal.any([probes, offer.pending.signal, offer.network.signal]);
     return [
       ...configured,
       ...offer.at
         .filter((at) => !fixed.includes(at))
-        .map((address) => ({
-          address,
-          temporary: true,
-          signal,
-          current,
-        })),
+        .map((address) => ({ address, signal, current })),
     ];
   };
 
@@ -203,9 +208,11 @@ export async function openSealedGateway(
         return false;
       learned = order;
     }
+    if (candidate?.fixedRevision !== undefined && candidate.fixedRevision !== fixedRevision)
+      return false;
     options.tickets?.put(said.tickets);
     // A temporary listener can repeat its own address even without the relay's passing flag.
-    if (candidate?.temporary) return false;
+    if (candidate && candidate.fixedRevision === undefined) return false;
     if (said.passing) {
       if (!relayHello?.request || !said.direct) return false;
       const {
@@ -232,8 +239,12 @@ export async function openSealedGateway(
     if (!direct) forgetOffer();
     if (!said.direct || (options.machine.hostname === "" && said.direct.length === 0)) return false;
     if (!addresses.put(said.direct)) return false;
-    fixedDials.abort();
-    fixedDials = new AbortController();
+    fixedRevision++;
+    for (const [address, dial] of fixedDials) {
+      if (said.direct.includes(address)) continue;
+      fixedDials.delete(address);
+      dial.abort();
+    }
     return !direct;
   };
 
@@ -242,7 +253,7 @@ export async function openSealedGateway(
   };
 
   /** Check and install together so a stale candidate never retires a live lane. */
-  const use = (lane: Lane, opening: Promise<Way>, way: Way) => {
+  const use = (lane: Lane, opening: Promise<Way>, way: Way, probes = new AbortController()) => {
     const { http, welcomed } = way.connection;
     if (closed || http.destroyed || http.closed || way.candidate?.current() === false) {
       http.destroy();
@@ -251,6 +262,7 @@ export async function openSealedGateway(
     lanes.set(lane, opening);
     const session: Session = {
       streams: new Set(),
+      probes,
       ready: Promise.withResolvers<void>(),
       retired: false,
       unpacks: false,
@@ -270,6 +282,7 @@ export async function openSealedGateway(
     }, wake);
     const lost = () => {
       forget(lane, opening);
+      probes.abort();
       wake();
     };
     http.once("close", () => {
@@ -307,6 +320,7 @@ export async function openSealedGateway(
         const session = sessions.get(http);
         if (!session) return;
         session.retired = true;
+        session.probes.abort();
         session.ready.resolve();
         if (session.streams.size === 0) http.close();
       },
@@ -318,17 +332,21 @@ export async function openSealedGateway(
     if (closed) return Promise.reject(new SealedConnectionError("unreachable"));
     const current = lanes.get(lane);
     if (current !== undefined) return current;
+    const probes = new AbortController();
     const opening = openBestWay(
       known(lane),
-      directAddresses,
+      () => directAddresses(probes.signal),
       (better) => improve(lane, opening, better),
       serverFirst(),
     ).then((way) => {
-      if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
+      if (!use(lane, opening, way, probes)) throw new SealedConnectionError("unreachable");
       return way;
     });
     lanes.set(lane, opening);
-    opening.catch(() => forget(lane, opening));
+    opening.catch(() => {
+      probes.abort();
+      forget(lane, opening);
+    });
     // A window that comes back wants both, and two at once cost no more time than one.
     if (invite === undefined)
       void open(lane === "sockets" ? "requests" : "sockets").catch(() => {});
@@ -369,7 +387,12 @@ export async function openSealedGateway(
           serverFirst()
         )
           return;
-        const better = await openDirectWay(known(lane), directAddresses()).catch(() => undefined);
+        const session = sessions.get(way.connection.http);
+        if (!session) return;
+        const better = await openDirectWay(
+          known(lane),
+          directAddresses(session.probes.signal),
+        ).catch(() => undefined);
         if (better !== undefined) improve(lane, opening, better);
       }),
     );
@@ -388,11 +411,14 @@ export async function openSealedGateway(
       lanes.get("requests") !== opening
     )
       return;
-    const discovery = await openSealedConnection(known("requests", network.signal));
+    const session = sessions.get(byServer.connection.http);
+    if (!session) return;
+    const signal = AbortSignal.any([network.signal, session.probes.signal]);
+    const discovery = await openSealedConnection(known("requests", signal));
     try {
       const said = await discovery.welcomed;
       if (
-        !network.signal.aborted &&
+        !signal.aborted &&
         lanes.get("requests") === opening &&
         learn(said, { connection: discovery, direct: false })
       )
