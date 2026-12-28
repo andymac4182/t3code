@@ -3,6 +3,9 @@ import {
   type ConnectionCatalogDocument as ConnectionCatalogDocumentType,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   ORCHESTRATION_CACHE_SCHEMA_VERSION,
+  applyServerUpdateInCatalog,
+  catalogEntry,
+  catalogMatchesRoutes,
   decodeOrDiscardOrchestrationCache,
   lastConnectedRoutesFromCatalog,
   putRemoteDpopTokenInCatalog,
@@ -14,6 +17,7 @@ import {
   setConnectionPinnedInCatalog,
   setLastConnectedRouteInCatalog,
   setRoutesInCatalog,
+  signOutOfCatalog,
   replaceCatalogValue,
   Persistence,
   ThreadTriageOutboxStore,
@@ -746,6 +750,16 @@ function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
 
 interface CatalogStore {
   readonly credentials: CredentialStore.ConnectionCredentialStore["Service"];
+  readonly remoteTokens: TokenStore.RemoteDpopAccessTokenStore["Service"];
+  readonly registrations: Required<
+    Pick<
+      Persistence.ConnectionRegistrationStore["Service"],
+      "shared" | "register" | "setRoutes" | "remove"
+    >
+  >;
+  readonly applyServerUpdate: NonNullable<
+    Persistence.ConnectionRegistrationStore["Service"]["applyServerUpdate"]
+  >;
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   /** Confirms the current document with storage, even when this tab has a cached copy. */
   readonly readStored: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
@@ -764,7 +778,9 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   // A different tab can save between reading and writing. Reapply the change to its document,
   // including the registration check for a renewal. Never retry a stale encoded document.
   const transact = Effect.fn("web.connectionStorage.updateCatalog")(function* <Conflict = never>(
-    transform?: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
+    transform?: (
+      catalog: ConnectionCatalogDocumentType,
+    ) => ConnectionCatalogDocumentType | undefined,
     sshTunnelClaim?: string,
     check?: (catalog: ConnectionCatalogDocumentType) => Conflict | undefined,
   ) {
@@ -797,12 +813,13 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         }
       }
       const conflict = check?.(catalog);
-      const changed = transform !== undefined && conflict === undefined;
+      const transformed = conflict === undefined ? transform?.(catalog) : undefined;
+      const changed = transformed !== undefined;
       if (!changed && !corrupt) {
         cached = { catalog, revision };
-        return { catalog, conflict };
+        return { catalog, conflict, changed };
       }
-      const next = changed ? transform(catalog) : catalog;
+      const next = transformed ?? catalog;
       const encoded = yield* encodeCatalog(next);
       // The desktop main process finishes a dispatched save even if its caller is interrupted.
       // Keep the permit through the acknowledgement and cache update.
@@ -828,7 +845,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         ),
         Effect.uninterruptible,
       );
-      if (stored) return { catalog: next, conflict };
+      if (stored) return { catalog: next, conflict, changed };
     }
     return yield* catalogError("write", "Concurrent catalog updates");
   });
@@ -851,6 +868,95 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   );
   const update: CatalogStore["update"] = (transform, claim) =>
     lock.withPermits(1)(transact(transform, claim)).pipe(Effect.asVoid);
+  const registrations: CatalogStore["registrations"] = {
+    shared: {
+      relayGeneration: read.pipe(
+        Effect.map((document) => document.relayGeneration ?? 0),
+        Effect.mapError((cause) => persistenceError("list-targets", cause)),
+      ),
+      entry: (id) =>
+        readStored.pipe(
+          Effect.map((document) => catalogEntry(document, id)),
+          Effect.mapError((cause) => persistenceError("list-targets", cause)),
+        ),
+      signOut: Effect.fn("Persistence.ConnectionRegistrationStore.signOut")(function* (generation) {
+        let affected: ReadonlyArray<EnvironmentId> = [];
+        const { catalog, changed } = yield* lock.withPermits(1)(
+          transact((document) => {
+            if ((document.relayGeneration ?? 0) !== generation) return undefined;
+            const result = signOutOfCatalog(document);
+            affected = result.affected;
+            return result.catalog;
+          }),
+        ).pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
+        return { generation: catalog.relayGeneration ?? 0, affected: changed ? affected : [] };
+      }),
+    },
+    register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
+      function (registration, routes, claim, guard) {
+        const id = registration.target.environmentId;
+        return lock.withPermits(1)(
+          transact((document) => {
+            if (guard !== undefined) {
+              const generation = guard.adopt ?? guard.pairingGeneration;
+              if (generation !== undefined && (document.relayGeneration ?? 0) !== generation) {
+                return undefined;
+              }
+              if (
+                guard.adopt !== undefined &&
+                (guard.expected.length !== 0 || document.removedEnvironmentIds?.includes(id))
+              ) {
+                return undefined;
+              }
+              if (!catalogMatchesRoutes(document, id, guard.expected)) return undefined;
+            }
+            return registerConnectionInCatalog(document, registration, routes);
+          }, claim),
+        ).pipe(
+          Effect.map(({ changed }) => changed),
+          Effect.mapError((cause) => persistenceError("register-connection", cause)),
+        );
+      },
+    ),
+    setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
+      function* (id, routes, guard) {
+        const { changed } = yield* lock.withPermits(1)(
+          transact((document) => {
+            if (guard && !catalogMatchesRoutes(document, id, guard.expected)) return undefined;
+            const next = setRoutesInCatalog(document, id, routes);
+            return guard?.reorder ? setLastConnectedRouteInCatalog(next, id, null) : next;
+          }),
+        ).pipe(Effect.mapError((cause) => persistenceError("set-connection-routes", cause)));
+        if (!changed) {
+          return yield* persistenceError("set-connection-routes", "Concurrent catalog updates");
+        }
+      },
+    ),
+    remove: Effect.fn("Persistence.ConnectionRegistrationStore.remove")(function* (id, options) {
+      const { changed } = yield* lock.withPermits(1)(
+        transact((document) => {
+          if (options?.expected && !catalogMatchesRoutes(document, id, options.expected)) {
+            return undefined;
+          }
+          return removeConnectionFromCatalog(document, id, options);
+        }),
+      ).pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
+      if (!changed) {
+        return yield* persistenceError("remove-connection", "Concurrent catalog updates");
+      }
+    }),
+  };
+  const applyServerUpdate: CatalogStore["applyServerUpdate"] = (environmentId, report) =>
+    lock.withPermits(1)(
+      transact((document) => applyServerUpdateInCatalog(document, environmentId, report)),
+    ).pipe(
+      Effect.map(
+        ({ changed, catalog }) =>
+          changed ||
+          ("routes" in report && catalogMatchesRoutes(catalog, environmentId, report.routes)),
+      ),
+      Effect.mapError((cause) => persistenceError("set-connection-routes", cause)),
+    );
   const credentials = CredentialStore.make({
     get: (connectionId, key) =>
       readStored.pipe(
@@ -911,7 +1017,41 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
       })),
   });
 
-  return { read, readStored, update, credentials } satisfies CatalogStore;
+  const removeRemoteToken = (environmentId: EnvironmentId, expected?: string) =>
+    lock.withPermits(1)(
+      transact((document) => {
+        const remoteDpopTokens = document.remoteDpopTokens.filter(
+          (token) =>
+            token.environmentId !== environmentId ||
+            (expected !== undefined && token.accessToken !== expected),
+        );
+        if (remoteDpopTokens.length === document.remoteDpopTokens.length) return undefined;
+        return { ...document, remoteDpopTokens };
+      }),
+    ).pipe(Effect.map(({ changed }) => changed));
+  const remoteTokens = TokenStore.make({
+    get: (environmentId) =>
+      read.pipe(
+        Effect.map((document) =>
+          Option.fromUndefinedOr(
+            document.remoteDpopTokens.find((token) => token.environmentId === environmentId),
+          ),
+        ),
+      ),
+    put: (token) => update((document) => putRemoteDpopTokenInCatalog(document, token)),
+    remove: (environmentId) => removeRemoteToken(environmentId).pipe(Effect.asVoid),
+    removeIfCurrent: removeRemoteToken,
+  });
+
+  return {
+    read,
+    readStored,
+    update,
+    credentials,
+    remoteTokens,
+    registrations,
+    applyServerUpdate,
+  } satisfies CatalogStore;
 });
 
 // The stored names predate the rename and stay, so a tab still on an older version and an
@@ -1080,30 +1220,8 @@ export const layer = Layer.effectContext(
       ),
     });
     const registrationStore = Persistence.ConnectionRegistrationStore.of({
-      register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
-        function (registration, routes, sshTunnelClaim) {
-          return catalog
-            .update(
-              (document) => registerConnectionInCatalog(document, registration, routes),
-              sshTunnelClaim,
-            )
-            .pipe(Effect.mapError((cause) => persistenceError("register-connection", cause)));
-        },
-      ),
-      setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
-        function (environmentId, routes) {
-          return catalog
-            .update((document) => setRoutesInCatalog(document, environmentId, routes))
-            .pipe(Effect.mapError((cause) => persistenceError("set-connection-routes", cause)));
-        },
-      ),
-      remove: Effect.fn("Persistence.ConnectionRegistrationStore.remove")(
-        function (environmentId, options) {
-          return catalog
-            .update((document) => removeConnectionFromCatalog(document, environmentId, options))
-            .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
-        },
-      ),
+      ...catalog.registrations,
+      applyServerUpdate: catalog.applyServerUpdate,
       setEnabled: Effect.fn("Persistence.ConnectionRegistrationStore.setEnabled")(
         function (environmentId, enabled) {
           return catalog
@@ -1150,26 +1268,6 @@ export const layer = Layer.effectContext(
             document.profiles,
             (value) => value.connectionId,
             connectionId,
-          ),
-        })),
-    });
-    const remoteTokenStore = TokenStore.make({
-      get: (environmentId) =>
-        catalog.read.pipe(
-          Effect.map((document) =>
-            Option.fromUndefinedOr(
-              document.remoteDpopTokens.find((token) => token.environmentId === environmentId),
-            ),
-          ),
-        ),
-      put: (token) => catalog.update((document) => putRemoteDpopTokenInCatalog(document, token)),
-      remove: (environmentId) =>
-        catalog.update((document) => ({
-          ...document,
-          remoteDpopTokens: removeCatalogValue(
-            document.remoteDpopTokens,
-            (value) => value.environmentId,
-            environmentId,
           ),
         })),
     });
@@ -1484,7 +1582,7 @@ export const layer = Layer.effectContext(
       Context.add(Persistence.ConnectionRegistrationStore, registrationStore),
       Context.add(ProfileStore.ConnectionProfileStore, profileStore),
       Context.add(CredentialStore.ConnectionCredentialStore, catalog.credentials),
-      Context.add(TokenStore.RemoteDpopAccessTokenStore, remoteTokenStore),
+      Context.add(TokenStore.RemoteDpopAccessTokenStore, catalog.remoteTokens),
       Context.add(Persistence.EnvironmentCacheStore, cacheStore),
       Context.add(ThreadTriageOutboxStore, browserThreadTriageOutboxStore),
       Context.add(EnvironmentQueryStore, queryStore),

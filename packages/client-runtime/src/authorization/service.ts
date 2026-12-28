@@ -385,17 +385,22 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     }
   });
 
-  // Called under tokenLock so a late rejection cannot remove a newer credential.
+  // The lock covers this runtime. Shared stores must also guard against another tab's renewal.
   const removeRejectedToken = Effect.fnUntraced(function* (
     environmentId: EnvironmentId,
     accessToken: string,
   ) {
-    const cached = yield* tokenStore.get(environmentId);
-    if (Option.isSome(cached) && cached.value.accessToken === accessToken) {
+    if (tokenStore.removeIfCurrent !== undefined) {
+      if (!(yield* tokenStore.removeIfCurrent(environmentId, accessToken))) return;
+    } else {
+      const cached = yield* tokenStore.get(environmentId);
+      if (Option.isNone(cached) || cached.value.accessToken !== accessToken) return;
       yield* tokenStore.remove(environmentId);
-      tokenOwners.delete(environmentId);
-      tokenCacheVersions.set(environmentId, ++tokenCacheVersion);
     }
+    if (tokenOwners.get(environmentId)?.accessToken === accessToken) {
+      tokenOwners.delete(environmentId);
+    }
+    tokenCacheVersions.set(environmentId, ++tokenCacheVersion);
   });
 
   const obtainBootstrap = Effect.fn("relay.connection.bootstrap.obtain")(function* (
@@ -532,6 +537,10 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     const selected = yield* tokenLock.withPermits(1)(
       Effect.gen(function* () {
         yield* assertSession(identity);
+        // Another tab may already have saved a usable replacement during the rejected request.
+        if (input.rejectedAccessToken !== undefined) {
+          yield* removeRejectedToken(input.expectedEnvironmentId, input.rejectedAccessToken);
+        }
         const cached = yield* readUsableToken;
         if (Option.isSome(cached)) {
           tokenOwners.set(input.expectedEnvironmentId, {
@@ -542,9 +551,6 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
             issued: Effect.succeed<IssuedDpopToken>({ token: cached.value }),
             fromCache: true,
           };
-        }
-        if (input.rejectedAccessToken !== undefined) {
-          yield* removeRejectedToken(input.expectedEnvironmentId, input.rejectedAccessToken);
         }
         const key = pendingTokenKey(input.expectedEnvironmentId, input.directHttpBaseUrl);
         const pending = pendingTokens.get(key);
