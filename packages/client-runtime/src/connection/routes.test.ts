@@ -13,6 +13,7 @@ import {
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  connectionHostname,
   connectionPrivacyText,
   connectionRouteId,
   connectionRouteKind,
@@ -24,6 +25,7 @@ import {
   isDirectUploadConnection,
   routeKeepsItsHost,
   routesAfterRemoving,
+  savedSealedAddress,
   sealedConnectionId,
   sendsTokenInClear,
   upsertRoute,
@@ -118,6 +120,26 @@ describe("connection routes", () => {
     expect(original).not.toBeNull();
     expect(trust({ ...machine, direct: ["192.168.1.20:7443"] })).toBe(original);
     expect(trust({ ...machine, key: "b".repeat(43) })).not.toBe(original);
+  });
+
+  it("uses the sealed catalog address only while the prepared connection is missing", () => {
+    const machine = { hostname: "", key: "a".repeat(43), direct: ["[fd00::1]:7443"] };
+    const saved = savedSealedAddress({
+      ...direct(
+        sealedConnectionId(ENVIRONMENT_ID, machine),
+        "https://direct.sealed.invalid/",
+        machine,
+      ),
+      enabled: true,
+    });
+    const httpBaseUrl = "http://127.0.0.1:43101/";
+    expect(connectionHostname(null, saved)).toBe("[fd00::1]");
+    expect(connectionHostname({ httpBaseUrl, sealedAddress: "192.168.1.25:7443" }, saved)).toBe(
+      "192.168.1.25",
+    );
+    expect(connectionHostname({ httpBaseUrl }, saved)).toBe("127.0.0.1");
+    expect(savedSealedAddress({ ...LAN, enabled: true })).toBeUndefined();
+    expect(savedSealedAddress(undefined)).toBeUndefined();
   });
 
   it("takes large uploads on direct loopback, LAN and Tailscale routes", () => {

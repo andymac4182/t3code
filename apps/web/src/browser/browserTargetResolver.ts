@@ -14,13 +14,26 @@ import {
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 
-import { isSealedTarget, type ConnectionTarget } from "@t3tools/client-runtime/connection";
+import {
+  connectionHostname,
+  isSealedTarget,
+  type ConnectionTarget,
+} from "@t3tools/client-runtime/connection";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
-import { readPreparedConnection } from "~/state/session";
+import { readPreparedConnection, readSavedSealedAddress } from "~/state/session";
 
 export { normalizeHostname, isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+
+export function readBrowserEnvironment(environmentId: EnvironmentId) {
+  const connection = readPreparedConnection(environmentId);
+  const saved = connection ? undefined : readSavedSealedAddress(environmentId);
+  return {
+    hostname: connectionHostname(connection, saved),
+    sealed: connection?.sealedAddress !== undefined || saved !== undefined,
+  };
+}
 
 const resolveEnvironmentPortTarget = (
   environmentId: EnvironmentId,
@@ -76,7 +89,9 @@ export function isEnvironmentLoopback(host: string, environmentId: EnvironmentId
   if (isLoopbackHost(host) || isWildcardHost(host)) return true;
   if (environmentId === null || !isPreviewLoopbackHost(host)) return false;
   const target = readPreparedConnection(environmentId)?.target;
-  return target !== undefined && isSealedTarget(target);
+  return target !== undefined
+    ? isSealedTarget(target)
+    : readSavedSealedAddress(environmentId) !== undefined;
 }
 
 const resolveLoopbackUrlOrThrow = (
@@ -89,7 +104,10 @@ const resolveLoopbackUrlOrThrow = (
   const host = parsed.hostname;
   if (tunnelled || !isEnvironmentLoopback(host, environmentId)) return normalizedUrl;
   const connection = readPreparedConnection(environmentId);
-  if (!connection) throw new Error(`Environment ${environmentId} is not connected.`);
+  if (!connection) {
+    if (readSavedSealedAddress(environmentId) !== undefined) return null;
+    throw new Error(`Environment ${environmentId} is not connected.`);
+  }
   if (connection.target && reachesEnvironmentLoopback(connection.target)) return normalizedUrl;
   // The gateway carries the API only. Neither its loopback nor a machine hint is a port forward.
   if (connection.target && isSealedTarget(connection.target)) return null;

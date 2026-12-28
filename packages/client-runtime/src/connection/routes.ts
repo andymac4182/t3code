@@ -135,13 +135,26 @@ function hostnameFromUrl(url: string | null): string | null {
   return url === null ? null : (parseUrl(url)?.hostname ?? null);
 }
 
+/** A sealed route keeps its identity while the supervisor replaces its gateway. */
+export function savedSealedAddress(entry: ConnectionCatalogEntry | undefined): string | undefined {
+  if (entry === undefined) return undefined;
+  const route = isSealedTarget(entry.target)
+    ? entry
+    : entry.alternateRoutes?.find(({ target }) => isSealedTarget(target));
+  if (route === undefined) return undefined;
+  // An incomplete sealed profile still rules out opening this device's localhost.
+  return connectionRouteAddress(route) ?? "";
+}
+
 /** For matching browser URLs, never for dialing the machine. */
 export function connectionHostname(
   connection: Pick<PreparedConnection, "httpBaseUrl" | "sealedAddress"> | null,
+  savedAddress?: string,
 ): string | null {
-  if (connection === null) return null;
-  const address = connection.sealedAddress;
-  return hostnameFromUrl(address === undefined ? connection.httpBaseUrl : `https://${address}`);
+  const address = connection ? connection.sealedAddress : savedAddress;
+  return hostnameFromUrl(
+    address === undefined ? (connection?.httpBaseUrl ?? null) : `https://${address}`,
+  );
 }
 
 export function directAddressKind(hostname: string, tailscale = false) {
