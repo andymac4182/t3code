@@ -408,13 +408,18 @@ export const make = Effect.gen(function* () {
   );
   const quicStallsRef = yield* Ref.make<ReadonlyArray<number>>([]);
   const quicStartupFailuresRef = yield* Ref.make(0);
+  const sealedConnections = yield* SealedConnections.SealedConnectionsChoice;
+  const readSealedChoice = Effect.result(sealedConnections.current);
   let reconcileConfig: (
     config: RelayManagedEndpointRuntimeConfig | null,
     superseded?: CloudflaredConnector | null,
+    settingsChange?: {
+      readonly choice: Effect.Success<typeof readSealedChoice>;
+      readonly running: ActiveConnector | null;
+    },
   ) => Effect.Effect<CloudManagedEndpointRuntimeStatus>;
 
   const { logsDir, port, stateDir } = yield* ServerConfig.ServerConfig;
-  const sealedConnections = yield* SealedConnections.SealedConnectionsChoice;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
   const relayClientLogPath = path.join(logsDir, RELAY_CLIENT_LOG_FILE);
@@ -1280,6 +1285,7 @@ export const make = Effect.gen(function* () {
   reconcileConfig = Effect.fn("CloudManagedEndpointRuntime.reconcileConfig")(function* (
     config,
     superseded = null,
+    settingsChange,
   ) {
     if (!config || !isManagedTunnelProvider(config.providerKind)) {
       yield* stopActive;
@@ -1293,7 +1299,7 @@ export const make = Effect.gen(function* () {
     const active = yield* Ref.get(activeRef);
     const choice =
       providerKind === "t3_relay"
-        ? yield* Effect.result(sealedConnections.current)
+        ? (settingsChange?.choice ?? (yield* readSealedChoice))
         : Result.succeed(RelayConnector.UNSEALED);
     if (Result.isFailure(choice)) {
       // Keep a running sealed-only connector for this tunnel, but don't certify a new start.
@@ -1318,7 +1324,9 @@ export const make = Effect.gen(function* () {
       (active.providerKind !== "t3_relay" ||
         (active.sealed.mode === sealed.mode && active.sealed.listen === sealed.listen))
     ) {
-      const isRunning = yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false));
+      const isRunning =
+        settingsChange?.running === active ||
+        (yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false)));
       const restored =
         !isRunning && active.providerKind === "cloudflare_tunnel"
           ? yield* restoreSupersededConnector(active)
@@ -1463,11 +1471,12 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const config = yield* Ref.get(desiredConfigRef);
         if (shutdownSignalReceived || config?.providerKind !== "t3_relay") return;
-        // The supervisor owns an exited child until its crash backoff expires.
+        // Check liveness after the read. A child that exited meanwhile belongs to its supervisor.
+        const choice = yield* readSealedChoice;
         const active = yield* Ref.get(activeRef);
         if (active && !(yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false))))
           return;
-        const status = yield* reconcileConfig(config);
+        const status = yield* reconcileConfig(config, null, { choice, running: active });
         if (status.status === "failed") {
           if (!(yield* Ref.get(activeRef))) {
             yield* Queue.offer(readinessChanges, undefined);

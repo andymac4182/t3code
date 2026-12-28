@@ -1573,11 +1573,13 @@ describe("CloudManagedEndpointRuntime", () => {
         operation: "read-file",
         settingsPath: "settings.json",
       });
-      let choice = initial;
+      let choice = Effect.succeed(initial);
       const runtime = yield* buildRelayRuntime(fixture.spawner).pipe(
         Effect.provideService(SealedConnections.SealedConnectionsChoice, {
-          current: Effect.suspend(() =>
-            choice === null ? Effect.fail(error) : Effect.succeed(choice),
+          current: Effect.suspend(() => choice).pipe(
+            Effect.flatMap((value) =>
+              value === null ? Effect.fail(error) : Effect.succeed(value),
+            ),
           ),
           changes: Stream.fromQueue(changes).pipe(
             Stream.flatMap((done) =>
@@ -1586,9 +1588,12 @@ describe("CloudManagedEndpointRuntime", () => {
           ),
         }),
       );
-      const change = Effect.fnUntraced(function* (next: SealedChoice | null) {
+      const change = Effect.fnUntraced(function* (
+        next: SealedChoice | null,
+        beforeRead: Effect.Effect<void> = Effect.void,
+      ) {
         const done = yield* Deferred.make<void>();
-        choice = next;
+        choice = Effect.as(beforeRead, next);
         yield* Queue.offer(changes, done);
         yield* Deferred.await(done);
       });
@@ -1614,21 +1619,34 @@ describe("CloudManagedEndpointRuntime", () => {
       }),
     );
 
-    it.effect("keeps crash backoff through an unrelated settings event", () =>
+    it.effect("keeps crash backoff when a connector exits during a settings read", () =>
       Effect.gen(function* () {
         const { fixture, runtime, change, apply } = yield* makeSealedRuntime(required);
         yield* apply;
         yield* Queue.take(fixture.started);
         yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(1));
         expect(yield* Queue.take(fixture.started)).toBe(1);
+        const reading = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const pending = yield* Effect.forkChild(
+          change(
+            required,
+            Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(resume))),
+          ),
+        );
+        yield* Deferred.await(reading);
         yield* Deferred.succeed(fixture.exits[1]!, ChildProcessSpawner.ExitCode(1));
         yield* TestClock.adjust(500);
-        yield* change(required);
+        yield* Deferred.succeed(resume, undefined);
+        yield* Fiber.join(pending);
+        expect(fixture.spawned).toHaveLength(2);
+        yield* change({ ...required, listen: "ask" });
         expect(fixture.spawned).toHaveLength(2);
         expect(yield* runtime.inspectConnector).toBeNull();
         yield* TestClock.adjust(500);
         expect(yield* Queue.take(fixture.started)).toBe(2);
         expect(fixture.spawned[2]?.options.env?.RELAY_CONNECTOR_SEALED).toBe("only");
+        expect(fixture.spawned[2]?.options.env?.RELAY_CONNECTOR_DIRECT).toBe("ask");
       }),
     );
 
