@@ -8,6 +8,7 @@ import {
   DpopConnectionCredential,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
+  mergeLearnedRoutes,
   sealedConnectionId,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -155,16 +156,57 @@ describe("ConnectionStorage.makeCatalogStore", () => {
     }),
   );
 
+  it.effect("accepts the same learned LAN route committed by a competing tab", () =>
+    Effect.gen(function* () {
+      const target = new RelayConnectionTarget({ environmentId, label: "Desk" });
+      const relay = { target, profile: Option.none() };
+      const report = () => ({
+        expected: [relay],
+        routes: mergeLearnedRoutes({
+          entry: { ...relay, enabled: true },
+          activeRoute: relay,
+          reported: [{ kind: "lan", httpBaseUrl: "https://192.168.1.61:3773" }],
+          allowInsecure: false,
+        })!,
+      });
+      const open = sharedCatalog({ ...emptyCatalog, targets: [target] });
+      const second = yield* open();
+      const first = yield* open(
+        second.applyServerUpdate(environmentId, report()).pipe(Effect.asVoid, Effect.orDie),
+      );
+      const proposed = report();
+      expect(yield* first.applyServerUpdate(environmentId, proposed)).toBe(true);
+      const winner = yield* first.read;
+      expect(winner.targets).toEqual(proposed.routes.map((route) => route.target));
+      expect(winner.profiles).toEqual([Option.getOrThrow(proposed.routes[0]!.profile)]);
+      expect((yield* second.read).targets).toEqual(winner.targets);
+
+      const edited = new BearerConnectionProfile({
+        environmentId,
+        connectionId: winner.profiles[0]!.connectionId,
+        label: target.label,
+        learned: true,
+        authorization: "t3-connect",
+        httpBaseUrl: "https://other.example.test/",
+        wsBaseUrl: "wss://other.example.test/",
+      });
+      yield* second.update((doc) => ({ ...doc, profiles: [edited] }));
+      expect(yield* first.applyServerUpdate(environmentId, report())).toBe(false);
+      expect((yield* first.read).profiles).toEqual([edited]);
+    }),
+  );
+
   it.effect("checks route membership and profiles again before committing discovery", () =>
     Effect.gen(function* () {
       const a = address("a");
       const b = address("b");
       const initial = registerConnectionInCatalog(emptyCatalog, a);
       const learned = address("learned");
+      const profile = new BearerConnectionProfile({ ...learned.profile, learned: true });
+      const paired = { target: a.target, profile: Option.some(a.profile) };
       const report = {
-        expected: [{ target: a.target, profile: Option.some(a.profile) }],
-        routes: [learned.target, a.target],
-        profiles: [new BearerConnectionProfile({ ...learned.profile, learned: true })],
+        expected: [paired],
+        routes: [{ target: learned.target, profile: Option.some(profile) }, paired],
       };
       const open = sharedCatalog(initial);
       const second = yield* open();
@@ -187,8 +229,8 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       yield* second.update(() => initial);
       expect(yield* first.applyServerUpdate(environmentId, report)).toBe(true);
       const updated = yield* reopened.readStored;
-      expect(updated.profiles).toEqual([a.profile, ...report.profiles]);
-      expect(updated.targets).toEqual(report.routes);
+      expect(updated.profiles).toEqual([a.profile, profile]);
+      expect(updated.targets).toEqual([learned.target, a.target]);
     }),
   );
 

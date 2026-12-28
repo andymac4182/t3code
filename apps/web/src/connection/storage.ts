@@ -4,6 +4,7 @@ import {
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   ORCHESTRATION_CACHE_SCHEMA_VERSION,
   applyServerUpdateInCatalog,
+  catalogMatchesRoutes,
   decodeOrDiscardOrchestrationCache,
   lastConnectedRoutesFromCatalog,
   putRemoteDpopTokenInCatalog,
@@ -863,7 +864,11 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     lock.withPermits(1)(
       transact((document) => applyServerUpdateInCatalog(document, environmentId, report)),
     ).pipe(
-      Effect.map(({ changed }) => changed),
+      Effect.map(
+        ({ changed, catalog }) =>
+          changed ||
+          ("routes" in report && catalogMatchesRoutes(catalog, environmentId, report.routes)),
+      ),
       Effect.mapError((cause) => persistenceError("set-connection-routes", cause)),
     );
   const credentials = CredentialStore.make({

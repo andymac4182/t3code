@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 
 import {
   type ConnectionRegistration,
+  type ConnectionRoute,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
@@ -149,13 +150,28 @@ export function setRoutesInCatalog(
   };
 }
 
+export function catalogMatchesRoutes(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  expected: ReadonlyArray<ConnectionRoute>,
+): boolean {
+  const saved = catalogRoutes(document, environmentId);
+  if (saved.length !== expected.length) return false;
+  const byId = new Map(document.profiles.map((profile) => [profile.connectionId, profile]));
+  return expected.every(({ target, profile }, index) => {
+    if (!Equal.equals(saved[index], target)) return false;
+    const id = connectionIdOf(target);
+    return Equal.equals(id === null ? undefined : byId.get(id), Option.getOrUndefined(profile));
+  });
+}
+
 export function applyServerUpdateInCatalog(
   document: ConnectionCatalogDocument,
   environmentId: EnvironmentId,
   update: ServerRouteUpdate,
 ): ConnectionCatalogDocument | undefined {
-  const saved = catalogRoutes(document, environmentId);
   if ("label" in update) {
+    const saved = catalogRoutes(document, environmentId);
     if (saved.every((target) => target.label === update.label)) return undefined;
     return {
       ...document,
@@ -167,18 +183,19 @@ export function applyServerUpdateInCatalog(
 
   // A discovery report was computed against a particular route order and set of profiles.
   // Discard it if another tab edited either, even when it reused a connection ID.
-  if (saved.length !== update.expected.length) return undefined;
-  const byId = new Map(document.profiles.map((profile) => [profile.connectionId, profile]));
-  for (const [index, { target, profile }] of update.expected.entries()) {
-    if (!Equal.equals(saved[index], target)) return undefined;
-    const id = connectionIdOf(target);
-    if (id !== null && !Equal.equals(byId.get(id), Option.getOrUndefined(profile))) {
-      return undefined;
-    }
-  }
-  const next = setRoutesInCatalog(document, environmentId, update.routes);
+  if (!catalogMatchesRoutes(document, environmentId, update.expected)) return undefined;
+  const next = setRoutesInCatalog(
+    document,
+    environmentId,
+    update.routes.map(({ target }) => target as PersistedConnectionTarget),
+  );
   let profiles = next.profiles;
-  for (const profile of update.profiles) {
+  const previous = new Map(next.profiles.map((profile) => [profile.connectionId, profile]));
+  for (const route of update.routes) {
+    const profile = Option.getOrUndefined(route.profile);
+    if (profile === undefined || Equal.equals(previous.get(profile.connectionId), profile)) {
+      continue;
+    }
     profiles = replaceCatalogValue(profiles, (value) => value.connectionId, profile);
   }
   return { ...next, profiles };

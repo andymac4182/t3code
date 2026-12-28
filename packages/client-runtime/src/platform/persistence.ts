@@ -11,11 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { MarkedText } from "../errors/translatable.ts";
-import type {
-  ConnectionProfile,
-  ConnectionRegistration,
-  ConnectionRoute,
-} from "../connection/catalog.ts";
+import type { ConnectionRegistration, ConnectionRoute } from "../connection/catalog.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
 import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import type { ShellCacheOrigin } from "./orchestrationCache.ts";
@@ -75,8 +71,7 @@ export type ServerRouteUpdate =
   | { readonly label: string }
   | {
       readonly expected: ReadonlyArray<ConnectionRoute>;
-      readonly routes: ReadonlyArray<PersistedConnectionTarget>;
-      readonly profiles: ReadonlyArray<ConnectionProfile>;
+      readonly routes: ReadonlyArray<ConnectionRoute>;
     };
 
 export class ConnectionRegistrationStore extends Context.Service<
@@ -97,7 +92,7 @@ export class ConnectionRegistrationStore extends Context.Service<
       environmentId: EnvironmentId,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
-    /** Shared catalogs must apply a server report to the current document in one transaction. */
+    /** A discovery succeeds when saved here or already saved identically by another tab. */
     readonly applyServerUpdate?: (
       environmentId: EnvironmentId,
       update: ServerRouteUpdate,
