@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PreviewRuntime } from "@t3tools/contracts/preview";
 import type {
   BrowserNavigationTarget,
   PreviewUrlResolution,
@@ -94,6 +95,18 @@ export function isEnvironmentLoopback(host: string, environmentId: EnvironmentId
     : readSavedSealedAddress(environmentId) !== undefined;
 }
 
+/** The port of an http(s) URL on a loopback or wildcard host; null for any other URL. */
+export function loopbackWebPort(url: string, environmentId: EnvironmentId | null): number | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!isEnvironmentLoopback(parsed.hostname, environmentId)) return null;
+    return Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  } catch {
+    return null;
+  }
+}
+
 const resolveLoopbackUrlOrThrow = (
   environmentId: EnvironmentId,
   rawUrl: string,
@@ -145,7 +158,11 @@ export const resolveDiscoveredServerUrl = (environmentId: EnvironmentId, rawUrl:
 export const resolveExternalServerUrl = (
   environmentId: EnvironmentId,
   rawUrl: string,
-): string | null => resolveLoopbackUrl(environmentId, rawUrl, false);
+  runtime?: PreviewRuntime,
+): string | null => {
+  const resolved = resolveLoopbackUrl(environmentId, rawUrl, false);
+  return runtime === "server" && resolved !== null ? rawUrl : resolved;
+};
 
 /** Like `resolveExternalServerUrl`, but throws when this machine has no route to the environment's loopback. */
 export const resolveReachableExternalServerUrl = (

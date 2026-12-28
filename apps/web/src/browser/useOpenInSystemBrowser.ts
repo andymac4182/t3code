@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
+import { isSealedTarget } from "@t3tools/client-runtime/connection";
 import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PreviewRuntime } from "@t3tools/contracts/preview";
+import { normalizePreviewUrl } from "@t3tools/shared/preview";
 import { msg, useMessages } from "gt-react";
 
 import { isElectron } from "~/env";
@@ -16,25 +19,11 @@ import {
 import { useEnvironmentScope } from "~/state/session";
 
 import {
-  isEnvironmentLoopback,
+  loopbackWebPort,
+  resolveExternalServerUrl,
   resolveReachableExternalServerUrl,
   tunnelsEnvironmentLoopback,
 } from "./browserTargetResolver";
-
-/** The port of an http(s) URL on a loopback or wildcard host; null for any other URL. */
-export function loopbackWebPort(
-  url: string,
-  environmentId: EnvironmentId | null = null,
-): number | null {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (!isEnvironmentLoopback(parsed.hostname, environmentId)) return null;
-    return Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Opens a URL from an environment's output in the system browser. That browser reaches another
@@ -43,12 +32,17 @@ export function loopbackWebPort(
  */
 export function useOpenInSystemBrowser(
   environmentId: EnvironmentId | null,
+  previewRuntime?: PreviewRuntime,
 ): (url: string) => Promise<void> {
   const m = useMessages();
   // Select flags, not the presentation: its server config changes on every provider or settings push.
   const connectedForwardable = useAtomValue(environmentPresentations.presentationsAtom, (all) => {
     const environment = environmentId === null ? undefined : all.get(environmentId);
-    return environment?.connection.phase === "connected" && canForwardPorts(environment);
+    return (
+      environment?.connection.phase === "connected" &&
+      (previewRuntime === undefined || isSealedTarget(environment.entry.target)) &&
+      canForwardPorts(environment)
+    );
   });
   const tunnelsLoopback = useAtomValue(environmentPresentations.presentationsAtom, (all) =>
     tunnelsEnvironmentLoopback(
@@ -58,9 +52,19 @@ export function useOpenInSystemBrowser(
   const forwardable =
     useEnvironmentScope(environmentId, AuthTerminalOperateScope) && connectedForwardable;
   const locality = useForwardLocality(forwardable ? environmentId : null);
-  return async (url) => {
+  return async (address) => {
     const api = readLocalApi();
     if (!api) throw new Error(m(msg("Link opening is unavailable.")));
+    // Ordinary previews already have an external address. A sealed machine's loopback needs
+    // the same explicit forward as a link in the transcript, whichever runtime drew the tab.
+    if (previewRuntime !== undefined && environmentId !== null) {
+      const external = resolveExternalServerUrl(environmentId, address, previewRuntime);
+      if (external !== null) {
+        await api.shell.openExternal(external);
+        return;
+      }
+    }
+    const url = previewRuntime === undefined ? address : normalizePreviewUrl(address);
     const port = loopbackWebPort(url, environmentId);
     if (environmentId === null || port === null) {
       await api.shell.openExternal(url);
