@@ -40,6 +40,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
+import { DirectoryWatchBackend } from "./watchDirectoryReplacements.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
@@ -2948,7 +2949,13 @@ const checkRestoredSettingsWatch = (settingsEvent: "none" | "early") =>
 
       assert.deepInclude(Option.getOrThrow(yield* Stream.runHead(changes)), afterEdit);
       assert.deepInclude(yield* service.getSettings, afterEdit);
-    }).pipe(Effect.provide(settingsLayer));
+    }).pipe(
+      Effect.provide(settingsLayer),
+      Effect.provideService(DirectoryWatchBackend, {
+        ...DirectoryWatchBackend.defaultValue(),
+        watch: () => ({ on: () => undefined, close: () => undefined }),
+      }),
+    );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 it.effect("publishes edits made before the restored settings watch is registered", () =>

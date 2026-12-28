@@ -22,6 +22,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -33,6 +34,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import { tryLockSettingsTarget } from "../settingsFileLock.ts";
+import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -104,6 +106,11 @@ it.effect("asks for no cloudflared download when a relay connector is configured
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, TestConsole.layer))(
   "t3 connect encryption",
   (it) => {
+    const settingsLayer = ServerSettingsModule.layer.pipe(
+      Layer.provide(ServerSecretStore.layer),
+      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+    );
     const setup = Effect.fnUntraced(function* (
       location: "canonical" | "linked" | "default" = "default",
     ) {
@@ -219,6 +226,88 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
         }),
     );
 
+    it.effect("follows a repointed userdata link and a later listen off edit", () =>
+      Effect.gen(function* () {
+        const { fs, baseDir, directory, settingsPath, run } = yield* setup("linked");
+        const path = yield* Path.Path;
+        const second = path.join(baseDir, "second");
+        yield* fs.makeDirectory(path.join(second, "secrets"), { recursive: true });
+        const original = '{"sealedConnections":"only","sealedConnectionsListen":"ask"}';
+        yield* fs.writeFileString(settingsPath, original);
+        yield* fs.writeFileString(
+          path.join(second, "settings.json"),
+          '{"sealedConnections":"only","sealedConnectionsListen":"127.0.0.1:7443"}',
+        );
+        const canonical = yield* fs.realPath(second);
+        const watchingSecond = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void>();
+        const edited = yield* Deferred.make<void>();
+        const deliver = Effect.fnUntraced(function* (signal: Deferred.Deferred<void>) {
+          yield* Deferred.succeed(signal, undefined).pipe(
+            Effect.delay(1),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* TestClock.adjust(200);
+        });
+        const silentFs = FileSystem.FileSystem.of({
+          ...fs,
+          watch: (folder, options) =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const current = yield* fs.realPath(folder);
+                if (current === canonical) {
+                  yield* Deferred.succeed(watchingSecond, undefined);
+                  yield* Deferred.await(ready);
+                }
+                options?.onReady?.();
+                if (current !== canonical) return Stream.never;
+                return Stream.fromEffect(Deferred.await(edited)).pipe(
+                  Stream.as({ _tag: "Update", path: "settings.json" } as const),
+                  Stream.concat(Stream.never),
+                );
+              }),
+            ),
+        });
+        const server = settingsLayer.pipe(
+          Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          yield* service.start;
+          const changes = yield* service.subscribeConnectionChanges;
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "ask");
+          NodeFS.unlinkSync(directory);
+          NodeFS.symlinkSync(
+            second,
+            directory,
+            (yield* HostProcess.Platform) === "win32" ? "junction" : "dir",
+          );
+          yield* TestClock.adjust("1 second");
+          yield* Deferred.await(watchingSecond);
+          yield* deliver(ready);
+          yield* Stream.runHead(changes);
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "127.0.0.1:7443");
+
+          yield* run("listen", "off");
+          yield* deliver(edited);
+          yield* Stream.runHead(changes);
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "");
+          assert.equal((yield* service.getConnectionSettings).sealedConnections, "only");
+          assert.equal(
+            yield* fs.readFileString(path.join(baseDir, "storage", "settings.json")),
+            original,
+          );
+        }).pipe(
+          Effect.provide(server),
+          Effect.provideService(FileSystem.FileSystem, silentFs),
+          Effect.provideService(DirectoryWatchBackend, {
+            ...DirectoryWatchBackend.defaultValue(),
+            watch: () => ({ on: () => undefined, close: () => undefined }),
+          }),
+        );
+      }),
+    );
+
     it.effect.each([
       { first: "server", operation: "update" },
       { first: "CLI", operation: "update" },
@@ -283,10 +372,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
                 ),
               ),
           });
-          const server = ServerSettingsModule.layer.pipe(
-            Layer.provide(ServerSecretStore.layer),
-            Layer.provide(ManagedPolicy.layerTest()),
-            Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+          const server = settingsLayer.pipe(
             Layer.provide(ServerConfig.layer({ ...config, settingsPath: serverPath })),
           );
           yield* Effect.gen(function* () {

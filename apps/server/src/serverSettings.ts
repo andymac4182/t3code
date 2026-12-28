@@ -66,7 +66,7 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { acquireSettingsFileLock, SettingsFileLockError } from "./settingsFileLock.ts";
-import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
+import { watchDirectoryPath, watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
   readSecretFieldValues,
   sourceControlHostSecretName,
@@ -2050,26 +2050,27 @@ const make = Effect.gen(function* () {
     );
   };
 
-  // A directory watch follows the directory's inode, so when the target's
-  // directory is renamed away and another takes its path, watch the new one.
+  const watchRegisteredFile = (filePath: string, ready: Deferred.Deferred<void>) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const registered = yield* Deferred.make<void>();
+        return Stream.merge(
+          watchFileChanges(filePath, registered).pipe(Stream.ignoreCause({ log: true })),
+          // Startup reloads once ready. Later watches trigger their own reload.
+          Stream.fromEffect(
+            Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
+          ).pipe(
+            Stream.filter((completedStartup) => !completedStartup),
+            Stream.as(undefined),
+          ),
+        );
+      }),
+    );
+
   const watchLinkTargetChanges = (linkTargetPath: string, ready: Deferred.Deferred<void>) =>
     watchDirectoryReplacements(
       (parentReady) => watchFileChanges(pathService.dirname(linkTargetPath), parentReady),
-      Stream.unwrap(
-        Effect.gen(function* () {
-          const registered = yield* Deferred.make<void>();
-          return Stream.merge(
-            watchFileChanges(linkTargetPath, registered).pipe(Stream.ignoreCause({ log: true })),
-            // Startup reloads once ready. Later watches trigger their own reload.
-            Stream.fromEffect(
-              Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
-            ).pipe(
-              Stream.filter((completedStartup) => !completedStartup),
-              Stream.as(undefined),
-            ),
-          );
-        }),
-      ),
+      watchRegisteredFile(linkTargetPath, ready),
     );
 
   const startWatcher = Effect.gen(function* () {
@@ -2109,11 +2110,13 @@ const make = Effect.gen(function* () {
     const settingsReady = yield* Deferred.make<void>();
     const linkTargetReady = yield* Deferred.make<void>();
     yield* Effect.gen(function* () {
-      const [settingsEvents, resolveEvents] = yield* watchFileChanges(
-        settingsPath,
-        settingsReady,
+      const [settingsEvents, resolveEvents] = yield* watchDirectoryPath(
+        settingsDir,
+        watchRegisteredFile(settingsPath, settingsReady),
+        Effect.succeed(false),
       ).pipe(
-        Stream.ignoreCause({ log: true }),
+        Stream.provideService(FileSystem.FileSystem, fs),
+        Stream.provideService(Path.Path, pathService),
         Stream.broadcastN({ n: 2, capacity: 1, strategy: "sliding" }),
       );
       // Buffer settings path changes while resolving the first target.
