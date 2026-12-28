@@ -408,6 +408,18 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Check the file itself, including edits the watcher has not delivered yet. */
+    readonly getConnectionSettings: Effect.Effect<
+      Pick<
+        ServerSettings,
+        "sealedConnections" | "sealedConnectionsListen" | "requireConnectDeviceApproval"
+      >,
+      ServerSettingsError
+    >;
+
+    /** Also wake the connector when the watcher cannot produce a settings snapshot. */
+    readonly subscribeConnectionChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
+
     readonly updateSettings: (
       patch: ServerSettingsPatch,
       guard?: (current: ServerSettings) => boolean,
@@ -491,6 +503,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getConnectionSettings: getSettings,
+    subscribeConnectionChanges: PubSub.subscribe(changesPubSub).pipe(
+      Effect.map((subscription) =>
+        Stream.fromSubscription(subscription).pipe(Stream.as(undefined)),
+      ),
+    ),
     updateSettings: (patch, guard) =>
       updateTestSettings(
         (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
@@ -564,26 +582,96 @@ const decodeSettingsFileJsonExit = Schema.decodeUnknownExit(fromLenientJson(Sche
 const decodePersistedServerSettingsExit = Schema.decodeUnknownExit(PersistedServerSettings);
 const decodeProviderInstanceIdExit = Schema.decodeUnknownExit(ProviderInstanceId);
 
-/**
- * The settings on disk with the managed policy laid over them, read without the service: no
- * database, no write, no legacy migration. Only a missing file is a first run and reads as the
- * defaults. A file that exists but cannot be read or decoded may hold an opt-out, so it reads with
- * opt-in behaviour off.
- */
-export const readServerSettingsFromDisk = Effect.gen(function* () {
+const makeSettingsFileReader = Effect.gen(function* () {
   const { settingsPath } = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const { settings: managed } = yield* ManagedPolicy.ManagedPolicy;
-  const settings = yield* fs.readFileString(settingsPath).pipe(
-    Effect.map((raw) => decodeSettingsFile(raw, managed).settings),
-    Effect.catch((error) =>
-      Effect.succeed(
-        error.reason._tag === "NotFound" ? managed.defaults : unreadableSettings(managed),
-      ),
+
+  // Cache fills can finish after a newer verified read or save.
+  let nextRead = 0;
+  let lastRead = 0;
+  let allowMissing = true;
+  let lastSealed: Pick<ServerSettings, "sealedConnections" | "sealedConnectionsListen"> | undefined;
+  const rememberSealed = (settings: ServerSettings | undefined, order = ++nextRead) => {
+    if (order < lastRead) return;
+    lastRead = order;
+    allowMissing = settings?.sealedConnections === "off";
+    if (settings) {
+      const { sealedConnections, sealedConnectionsListen } = settings;
+      lastSealed = { sealedConnections, sealedConnectionsListen };
+    }
+  };
+
+  const readRaw = fs.readFileString(settingsPath).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed(undefined),
+    ),
+    Effect.mapError(
+      (cause) => new ServerSettingsError({ settingsPath, operation: "read-file", cause }),
     ),
   );
-  return managed.applyLocks(settings);
-}).pipe(Effect.withSpan("ServerSettings.readServerSettingsFromDisk"));
+
+  const read = Effect.fn("ServerSettings.readFile")(function* (snapshot?: {
+    readonly raw: string | undefined;
+  }) {
+    const order = ++nextRead;
+    const raw =
+      snapshot === undefined
+        ? yield* readRaw.pipe(
+            Effect.tapError(() => Effect.sync(() => rememberSealed(undefined, order))),
+          )
+        : snapshot.raw;
+    if (raw === undefined) {
+      // A sparse file can omit a saved Off choice. Losing the file cannot opt out.
+      if (allowMissing) return undefined;
+      return yield* new ServerSettingsError({ settingsPath, operation: "read-file" });
+    }
+    const file = decodeSettingsFile(raw, managed);
+    rememberSealed(file.failure === undefined ? file.settings : undefined, order);
+    if (file.failure !== undefined || order < lastRead) {
+      return { ...file, settings: { ...file.settings, ...lastSealed } };
+    }
+    return file;
+  });
+
+  const verify = Effect.fnUntraced(function* (snapshot?: { readonly raw: string | undefined }) {
+    const file = yield* read(snapshot);
+    if (file?.failure !== undefined) {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "read-file",
+        cause: Cause.squash(file.failure),
+      });
+    }
+    return managed.applyLocks(file?.settings ?? managed.defaults);
+  });
+  return { read, verify, rememberSealed };
+});
+
+/** Validate the exact bytes used by each CLI write attempt, including retries under the lock. */
+export const openSettingsFileForEdit = makeSettingsFileReader.pipe(
+  Effect.map(({ verify }) => ({
+    read: verify(),
+    validate: (raw: string | undefined) => verify({ raw }).pipe(Effect.asVoid),
+  })),
+);
+
+/** Read without the database or migrations. Only a missing file is a first run. */
+export const readVerifiedServerSettingsFromDisk = makeSettingsFileReader.pipe(
+  Effect.flatMap((reader) => reader.verify()),
+  Effect.withSpan("ServerSettings.readVerifiedServerSettingsFromDisk"),
+);
+
+/** A file that cannot be read or decoded may hold an opt-out, so opt-in behaviour stays off. */
+export const readServerSettingsFromDisk = readVerifiedServerSettingsFromDisk.pipe(
+  Effect.catch(() =>
+    Effect.map(ManagedPolicy.ManagedPolicy, ({ settings }) =>
+      settings.applyLocks(unreadableSettings(settings)),
+    ),
+  ),
+  Effect.withSpan("ServerSettings.readServerSettingsFromDisk"),
+);
 
 type ServerSettingsFileReport =
   | { readonly _tag: "Unreadable"; readonly settingsPath: string; readonly reason: string }
@@ -1197,13 +1285,15 @@ const make = Effect.gen(function* () {
   const writeSemaphore = yield* Semaphore.make(1);
   const cacheKey = "settings" as const;
   const changesPubSub = yield* PubSub.unbounded<ServerSettings>();
+  const connectionChanges = yield* PubSub.sliding<void>(1);
+  const notifyConnector = PubSub.publish(connectionChanges, undefined).pipe(Effect.asVoid);
   const startedRef = yield* Ref.make(false);
   const startedDeferred = yield* Deferred.make<void, ServerSettingsError>();
   const watcherScope = yield* Scope.make("sequential");
   yield* Effect.addFinalizer(() => Scope.close(watcherScope, Exit.void));
 
   const emitChange = (settings: ServerSettings) =>
-    PubSub.publish(changesPubSub, settings).pipe(Effect.asVoid);
+    PubSub.publish(changesPubSub, settings).pipe(Effect.andThen(notifyConnector));
 
   const readConfigExists = fs.exists(settingsPath).pipe(
     Effect.mapError(
@@ -1321,6 +1411,7 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const settingsFile = yield* makeSettingsFileReader;
   const loadSettingsFromDisk = Effect.gen(function* () {
     let settings = managed.defaults;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
@@ -1328,8 +1419,8 @@ const make = Effect.gen(function* () {
     let parseFailure = Option.none<unknown>();
     let skippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES;
 
-    if (yield* readConfigExists) {
-      const file = decodeSettingsFile(yield* readRawConfig, managed);
+    const file = yield* settingsFile.read();
+    if (file !== undefined) {
       if (file.legacy !== undefined) {
         legacyProviders = file.legacy.providers;
         legacySourceControl = { bitbucket: file.legacy.bitbucket, github: file.legacy.github };
@@ -1846,6 +1937,7 @@ const make = Effect.gen(function* () {
               parseFailure: Option.none(),
               skippedProviderInstances,
             });
+            settingsFile.rememberSealed(next);
             materialized = { source: next, value: toEffective(materializedExit.value) };
             return materialized.value;
           }).pipe(Effect.ensuring(bumpSecretWriteGeneration)),
@@ -1930,7 +2022,10 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
+    const revalidateAndEmitSafely = revalidateAndEmit.pipe(
+      Effect.tapError(() => notifyConnector),
+      Effect.ignoreCause({ log: true }),
+    );
 
     // Watch symlink targets' directories for rewrites; re-resolve link changes to follow repointing.
     const watchLinkTarget = Effect.gen(function* () {
@@ -2012,6 +2107,10 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getConnectionSettings: writeSemaphore.withPermits(1)(settingsFile.verify()),
+    subscribeConnectionChanges: PubSub.subscribe(connectionChanges).pipe(
+      Effect.map((subscription) => Stream.fromSubscription(subscription)),
+    ),
     updateSettings: (patch, guard) =>
       updateAndPersistSettings(
         patch,

@@ -1836,7 +1836,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         return yield* new CloudLinkProofReplayedError({ request: "mint" });
       }
 
-      const settings = yield* serverSettings.getSettings.pipe(
+      const settings = yield* serverSettings.getConnectionSettings.pipe(
         Effect.catch(internalError("issue-credential")),
       );
       const issued = yield* environmentAuth.issueConnectCredential({

@@ -650,6 +650,8 @@ export const layer = HttpApiBuilder.group(
             failEnvironmentInternal("pairing_credential_issuance_failed", error),
           ),
           Effect.catchTags({
+            ServerSettingsError: (error) =>
+              failEnvironmentInternal("pairing_credential_issuance_failed", error),
             ManagedPolicyRefusedError: (error) =>
               Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
           }),

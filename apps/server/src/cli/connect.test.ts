@@ -13,7 +13,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as TestConsole from "effect/testing/TestConsole";
 
 import { runCliWith } from "../binCli.ts";
@@ -82,6 +84,104 @@ it.effect("asks for no cloudflared download when a relay connector is configured
     assert.equal(Option.getOrThrow(result).executablePath, "/opt/tunnel-exit-node");
     assert.deepEqual(prompts, []);
   }),
+);
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, TestConsole.layer))(
+  "t3 connect encryption",
+  (it) => {
+    const setup = Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-connect-settings-" });
+      const directory = path.join(baseDir, "userdata");
+      const settingsPath = path.join(directory, "settings.json");
+      const policyPath = path.join(baseDir, "policy.json");
+      yield* fs.makeDirectory(directory);
+      const run = (...args: ReadonlyArray<string>) =>
+        runCliWith(["connect", "encryption", ...args, "--base-dir", baseDir], {
+          version: "0.0.0",
+          cloudEnabled: true,
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("unexpected network request")),
+          ),
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: { T3CODE_DEV_MANAGED_POLICY_PATH: policyPath },
+              }),
+            ),
+          ),
+        );
+      return { fs, directory, settingsPath, policyPath, run };
+    });
+
+    it.effect("rejects a truncated file under the lock and a corrupt file on retry", () =>
+      Effect.gen(function* () {
+        const { fs, directory, settingsPath, run } = yield* setup;
+        for (const replacement of [
+          "",
+          '{"sealedConnections":"only","usageHistoryRetentionDays":0}',
+        ]) {
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          let changed = false;
+          const replace = Effect.suspend(() => {
+            if (changed) return Effect.void;
+            changed = true;
+            return fs.writeFileString(settingsPath, replacement);
+          });
+          const racingFs = FileSystem.FileSystem.of({
+            ...fs,
+            realPath: (path) =>
+              fs
+                .realPath(path)
+                .pipe(
+                  Effect.tap(() =>
+                    path === directory && replacement === "" ? replace : Effect.void,
+                  ),
+                ),
+            makeTempDirectory: (options) =>
+              fs
+                .makeTempDirectory(options)
+                .pipe(
+                  Effect.tap(() =>
+                    options?.directory === directory && replacement !== "" ? replace : Effect.void,
+                  ),
+                ),
+          });
+          const failed = yield* run("listen", "127.0.0.1:7443").pipe(
+            Effect.provideService(FileSystem.FileSystem, racingFs),
+            Effect.isFailure,
+          );
+          assert.isTrue(changed);
+          assert.isTrue(failed);
+          assert.equal(yield* fs.readFileString(settingsPath), replacement);
+        }
+      }),
+    );
+
+    it.effect("leaves the stored choice untouched for matching and conflicting locks", () =>
+      Effect.gen(function* () {
+        const { fs, settingsPath, policyPath, run } = yield* setup;
+        const raw = '{ "sealedConnections": "on" }\n';
+        yield* fs.writeFileString(settingsPath, raw);
+        yield* fs.writeFileString(
+          policyPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            settings: { sealedConnections: { value: "only", locked: true } },
+          }),
+        );
+        assert.isTrue(yield* Effect.isFailure(run("set", "off")));
+        assert.equal(yield* fs.readFileString(settingsPath), raw);
+        yield* run("set", "only");
+        assert.equal(yield* fs.readFileString(settingsPath), raw);
+      }),
+    );
+  },
 );
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))(
