@@ -167,9 +167,12 @@ export async function openSealedGateway(
     previous?.pending.abort();
   };
 
-  const directAddresses = (probes: AbortSignal): readonly DirectAddress[] => {
+  const directAddresses = (
+    probes: AbortSignal,
+    alternative?: readonly string[],
+  ): readonly DirectAddress[] => {
     if (closed || probes.aborted) return [];
-    const fixed = addresses.get();
+    const fixed = alternative ?? addresses.get();
     const configured = fixed.map((address) => {
       let dial = fixedDials.get(address);
       if (!dial) {
@@ -181,7 +184,10 @@ export async function openSealedGateway(
         address,
         fixedRevision,
         signal: AbortSignal.any([probes, signal]),
-        current: () => !signal.aborted && addresses.get().includes(address),
+        current: () =>
+          !signal.aborted &&
+          (addresses.get().includes(address) ||
+            (alternative !== undefined && addresses.alternative?.().includes(address) === true)),
       };
     });
     const offer = passing;
@@ -355,6 +361,7 @@ export async function openSealedGateway(
     lane: Lane,
     deadline: number,
     mode: "both" | "single" | "retry" | "replacement" = "both",
+    alternative?: readonly string[],
   ): Opening => {
     if (closed) throw new SealedConnectionError("unreachable");
     const current = lanes.get(lane);
@@ -397,14 +404,16 @@ export async function openSealedGateway(
       return selected;
     };
     const fixed = () =>
-      directAddresses(probes.signal).filter((candidate) => candidate.fixedRevision !== undefined);
+      directAddresses(probes.signal, alternative).filter(
+        (candidate) => candidate.fixedRevision !== undefined,
+      );
     const select = () => {
       const added = fixed().filter(({ address }) => untried(address));
       if (added.length > 0) opening.reselected = true;
       revision = fixedRevision;
       return added;
     };
-    // The relay already failed. A new fixed list gives this lane one direct attempt.
+    // A replacement gets one direct attempt without restarting the other lane.
     const dial =
       mode === "replacement"
         ? openDirectWay(connection, fixed())
@@ -423,6 +432,8 @@ export async function openSealedGateway(
         return revision;
       },
       probes,
+      // A caller joining the second list must not start a third attempt if it fails.
+      ...(alternative ? { reselected: true } : {}),
       ...(pending ? { pending } : {}),
       way: dial.then((way) => {
         if (pending?.stop.signal.aborted || lanes.get(lane) !== opening) {
@@ -509,8 +520,15 @@ export async function openSealedGateway(
             throw error;
           // A sibling can replace the only fixed address while this dial awaits admission.
           const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
-          if (!changed && !caller?.read) throw error;
-          move(open(lane, deadline, changed ? "replacement" : "retry"));
+          // A saved direct machine can admit HTTP but stall the WebSocket prewarm.
+          // Try the other list for this unsent caller without moving the working lane.
+          const alternative = caller && !changed ? addresses.alternative?.() : undefined;
+          if (alternative?.length) {
+            move(open(lane, deadline, "replacement", alternative));
+          } else {
+            if (!changed && !caller?.read) throw error;
+            move(open(lane, deadline, changed ? "replacement" : "retry"));
+          }
           continue;
         }
         if (!caller.cancelled()) caller.submit(way.connection.http);

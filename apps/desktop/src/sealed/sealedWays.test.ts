@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- a machine made of Node's own TLS and HTTP/2.
 import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import type * as NodeNet from "node:net";
@@ -9,7 +10,7 @@ import * as NodeTls from "node:tls";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import { afterEach, expect, it } from "@effect/vitest";
+import { afterEach, expect, it, vi } from "@effect/vitest";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -31,7 +32,7 @@ import * as SealedMachines from "./SealedMachines.ts";
 import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
 import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
-import { peer, upgrade } from "./test-sealedRoutes.ts";
+import { captureGatewayListener, peer, read, setup, upgrade } from "./test-sealedRoutes.ts";
 import { MACHINE, OTHER_MACHINE, type TestKey } from "./testKeys.ts";
 import { openBestWay, openDirectWay } from "./sealedWays.ts";
 
@@ -193,42 +194,52 @@ it.live.each([true, false])(
     }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
 );
 
-it.live("moves a pending WebSocket dial when a legacy machine falls back to its link", () =>
-  Effect.gen(function* () {
-    const old = yield* Effect.promise(() => peer("direct"));
-    const home = yield* Effect.promise(() => peer("direct"));
-    const machines = yield* savedMachines([old.address]);
-    const opening = yield* machines
-      .open({
-        machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
-        appKey: generateAppKey(),
-      })
-      .pipe(Effect.forkChild({ startImmediately: true }));
-    const pending = yield* Effect.promise(async () => {
-      const first = await old.next();
-      const other = await old.connect();
-      first.drop();
-      const requests = await home.connect();
-      requests.welcome();
-      requests.admit();
-      return other;
-    });
-    const result = yield* Fiber.join(opening);
-    if (result.type !== "open") throw new Error(result.failure);
-    yield* Effect.promise(async () => {
-      const socket = upgrade(Number(new URL(result.httpBaseUrl).port));
-      const sockets = await Promise.race([home.connect(), socket.message]);
-      if (typeof sockets === "string") throw new Error(sockets);
-      sockets.welcome();
-      sockets.admit();
-      expect(await socket.message).toBe("direct");
-      await pending.closed;
-    });
-    expect(home.submitted).toEqual(["CONNECT /socket"]);
-    expect(old.submitted).toEqual([]);
-    expect(old.attempts()).toBe(2);
-    expect(home.attempts()).toBe(2);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+it.live.each(["HTTP", "WebSocket"] as const)(
+  "reaches the legacy link when the learned %s lane fails before submission",
+  (failed) =>
+    Effect.gen(function* () {
+      setup();
+      const old = yield* Effect.promise(() => peer("direct"));
+      const home = yield* Effect.promise(() => peer("direct"));
+      const machines = yield* savedMachines([old.address]);
+      const captured = captureGatewayListener();
+      const opening = yield* machines
+        .open({
+          machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
+          appKey: generateAppKey(),
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const pending = yield* Effect.promise(async () => {
+        const first = await old.connect();
+        const other = await old.connect();
+        if (failed === "HTTP") first.drop();
+        const requests = failed === "HTTP" ? await home.connect() : first;
+        requests.welcome();
+        requests.admit();
+        return other;
+      });
+      const result = yield* Fiber.join(opening);
+      if (result.type !== "open") throw new Error(result.failure);
+      yield* Effect.promise(async () => {
+        const listener = captured();
+        const port = Number(new URL(result.httpBaseUrl).port);
+        const joined = NodeEvents.EventEmitter.once(listener, "upgrade");
+        const socket = upgrade(port);
+        await joined;
+        if (failed === "WebSocket") vi.advanceTimersByTime(4_000);
+        const sockets = await Promise.race([home.connect(), socket.message]);
+        if (typeof sockets === "string") throw new Error(sockets);
+        sockets.welcome();
+        sockets.admit();
+        expect(await socket.message).toBe("direct");
+        await pending.closed;
+        if (failed === "WebSocket") expect(await read(port)).toBe("direct/read");
+      });
+      expect(home.submitted).toEqual(["CONNECT /socket"]);
+      expect(old.submitted).toEqual(failed === "WebSocket" ? ["GET /read"] : []);
+      expect(old.attempts()).toBe(2);
+      expect(home.attempts()).toBe(failed === "HTTP" ? 2 : 1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live(

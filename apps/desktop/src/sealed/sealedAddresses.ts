@@ -7,6 +7,8 @@ import type { MachineLists } from "./machineLists.ts";
 /** The addresses of one machine. */
 export interface KnownAddresses {
   readonly get: () => readonly string[];
+  /** The other legacy list, if one lane fails while its sibling still works. */
+  readonly alternative?: () => readonly string[];
   /** Whether they are others than before. */
   readonly put: (addresses: readonly string[]) => boolean;
 }
@@ -68,14 +70,18 @@ export const addressesOf = (
       return fromLink;
     return alternate ? unused : learned;
   };
+  const alternative = () => {
+    if (lists.get(machine) !== legacy || registrationId?.() !== undefined) return [];
+    return alternate ? learned : unused;
+  };
   const fallback = () => {
-    if (lists.get(machine) !== legacy || registrationId?.() !== undefined) return false;
+    if (alternative().length === 0) return false;
     alternate = !alternate;
     return true;
   };
   return {
     get,
-    ...(unused.length > 0 ? { fallback } : {}),
+    ...(unused.length > 0 ? { fallback, alternative } : {}),
     put: (addresses) => {
       const replace = directOnly && useLink;
       useLink = false;

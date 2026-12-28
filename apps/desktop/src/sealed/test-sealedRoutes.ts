@@ -186,13 +186,33 @@ export async function peer(route: "relay" | "direct") {
   };
 }
 
-export async function client(hostname: string, pairing = true, fixed: string[] = []) {
-  const closed: Promise<void>[] = [];
-  const { connect } = NodeHttp2;
+/** Observe when a local caller has joined a dial before advancing the fixture clock. */
+export function captureGatewayListener() {
   const local = NodeTest.mock.method(
     NodeModule.createRequire(import.meta.url)("node:http") as typeof NodeHttp,
     "createServer",
   );
+  NodeModule.syncBuiltinESMExports();
+  let active = true;
+  const restore = () => {
+    if (!active) return;
+    active = false;
+    local.mock.restore();
+    NodeModule.syncBuiltinESMExports();
+  };
+  onTestFinished(restore);
+  return () => {
+    const listener = local.mock.calls[0]?.result;
+    restore();
+    NodeAssert.ok(listener);
+    return listener;
+  };
+}
+
+export async function client(hostname: string, pairing = true, fixed: string[] = []) {
+  const closed: Promise<void>[] = [];
+  const { connect } = NodeHttp2;
+  const captured = captureGatewayListener();
   const sessions = NodeTest.mock.method(
     NodeModule.createRequire(import.meta.url)("node:http2") as typeof NodeHttp2,
     "connect",
@@ -221,10 +241,7 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
     tickets: { take: () => tickets.pop(), put: (next) => tickets.push(...next) },
     ...(pairing ? { invite } : {}),
   });
-  const listener = local.mock.calls[0]?.result;
-  local.mock.restore();
-  NodeModule.syncBuiltinESMExports();
-  NodeAssert.ok(listener);
+  const listener = captured();
   onTestFinished(async () => {
     gateway.close();
     await Promise.all(closed);

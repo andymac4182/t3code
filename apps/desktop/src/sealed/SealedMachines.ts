@@ -131,6 +131,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
       directOnly,
       () => registered?.get(key)?.registrationId,
     );
+    const { alternative, fallback } = known;
     const ready = Promise.withResolvers<SealedGateway>();
     let gateway: SealedGateway | undefined;
     let closed = false;
@@ -188,6 +189,9 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
         },
         addresses: {
           get: () => (closed ? [] : (direct ?? known.get())),
+          ...(alternative
+            ? { alternative: () => (closed || direct !== undefined ? [] : alternative()) }
+            : {}),
           put: (next) => {
             if (closed || (directOnly && next.length === 0)) return false;
             if (state.current === opening) return known.put(next);
@@ -201,7 +205,6 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
           : { invite: { secret: inviteSecret, name: deviceName } }),
       });
       if (closed) return gateway.close();
-      const { fallback } = known;
       if (fallback) {
         gateway = withLegacyFallback(gateway, () => !closed && direct === undefined && fallback());
       }
