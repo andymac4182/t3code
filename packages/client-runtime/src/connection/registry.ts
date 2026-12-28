@@ -697,8 +697,14 @@ export const make = Effect.gen(function* () {
   });
 
   // A sign-out cleanup waits for an adoption save in flight, then ends that listing's generation.
-  const relayGeneration = yield* Ref.make(0);
+  const shared = registrations.shared;
+  const relayGeneration = yield* Ref.make(shared ? yield* shared.relayGeneration : 0);
   const relayAdoptionLock = yield* Semaphore.make(1);
+  const routeChanged = () =>
+    new ConnectionBlockedError({
+      reason: "configuration",
+      ...translatableDetail(msg("This route changed or was removed while pairing.")),
+    });
 
   const register = Effect.fn("EnvironmentRegistry.register")(function* (
     registration: ConnectionRegistration,
@@ -723,7 +729,7 @@ export const make = Effect.gen(function* () {
           options?.adopt !== undefined &&
           (options.adopt !== (yield* Ref.get(relayGeneration)) ||
             previous !== undefined ||
-            (yield* storage.listRemoved).includes(environmentId))
+            (!shared && (yield* storage.listRemoved).includes(environmentId)))
         ) {
           return false;
         }
@@ -748,10 +754,7 @@ export const make = Effect.gen(function* () {
             connectionRouteId(sameAddress.target) !== pairing.routeId ||
             !isRelayLearnedRoute(sameAddress)
           ) {
-            return yield* new ConnectionBlockedError({
-              reason: "configuration",
-              ...translatableDetail(msg("This route changed or was removed while pairing.")),
-            });
+            return yield* routeChanged();
           }
         }
         const pinned = (yield* Ref.get(pinnedEnvironmentIds)).has(environmentId);
@@ -768,11 +771,39 @@ export const make = Effect.gen(function* () {
           }
           entry = entryWithLabel(next.entry, reported);
         }
-        yield* registrations.register(
-          registration,
-          persistedRoutes(entry),
-          options?.sshTunnelClaim,
-        );
+        const commit = (next: ConnectionCatalogEntry, expected: ReadonlyArray<ConnectionRoute>) =>
+          registrations.register(registration, persistedRoutes(next), options?.sshTunnelClaim, {
+            expected,
+            ...(options?.adopt === undefined ? {} : { adopt: options.adopt }),
+            ...(pairing === undefined ? {} : { pairingGeneration: pairing.generation }),
+          });
+        if ((yield* commit(entry, saved)) === false) {
+          if (options?.adopt !== undefined) return false;
+          if (pairing && shared && (yield* shared.relayGeneration) !== pairing.generation) {
+            return false;
+          }
+          // Retry only a distinct addition. A replacement, removal or change of trust requires
+          // the user's original view of that address to still be current.
+          const current =
+            shared && !sealed && !options?.knownAddressOnly && !pairing && !sameAddress
+              ? yield* shared.entry(environmentId)
+              : undefined;
+          const latest = current ? connectionRoutes(current) : [];
+          const incomingId = connectionRouteId(incoming.target);
+          if (
+            !current ||
+            isSealedEntry(current) ||
+            findRouteToSameAddress(latest, incoming) ||
+            latest.some((route) => connectionRouteId(route.target) === incomingId) ||
+            !saved.every((route) => latest.some((other) => Equal.equals(route, other)))
+          ) {
+            return yield* routeChanged();
+          }
+          const next = withRoutes(current, upsertRoute(latest, incoming));
+          entry = entryWithLabel(next.entry, reported);
+          if (!previous) yield* forgetRoutingTrust(environmentId, "register-connection");
+          if ((yield* commit(entry, latest)) === false) return yield* routeChanged();
+        }
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
@@ -789,13 +820,26 @@ export const make = Effect.gen(function* () {
   const replaceRoutesLocked = Effect.fn("EnvironmentRegistry.replaceRoutesLocked")(function* (
     previous: ConnectionCatalogEntry,
     routes: ReadonlyArray<ConnectionRoute>,
+    reorder = false,
   ) {
     const environmentId = previous.target.environmentId;
     const next = withRoutes(previous, routes);
     if (next.addressesChanged) {
       yield* forgetRoutingTrust(environmentId, "set-connection-routes");
     }
-    yield* registrations.setRoutes(environmentId, persistedRoutes(next.entry));
+    if (reorder && !shared) yield* registrations.setLastConnectedRoute(environmentId, null);
+    yield* registrations.setRoutes(environmentId, persistedRoutes(next.entry), {
+      expected: connectionRoutes(previous),
+      reorder,
+    });
+    const remembered = (yield* Ref.get(lastConnectedRoutes)).get(environmentId);
+    if (
+      reorder ||
+      (remembered !== undefined &&
+        !routes.some((route) => connectionRouteId(route.target) === remembered))
+    ) {
+      yield* forgetLastConnectedRoute(environmentId);
+    }
     yield* installEntryLocked(next.entry);
   });
 
@@ -1062,7 +1106,15 @@ export const make = Effect.gen(function* () {
     const entry = yield* getEntry(environmentId);
 
     yield* pullRequestRoutingPermissions.forget(environmentId);
-    yield* registrations.remove(environmentId);
+    yield* registrations.remove(environmentId, { expected: connectionRoutes(entry) });
+    yield* retireEntryLocked(environmentId, entry, true);
+  });
+
+  const retireEntryLocked = Effect.fn("EnvironmentRegistry.retireEntryLocked")(function* (
+    environmentId: EnvironmentId,
+    entry: ConnectionCatalogEntry | undefined,
+    clearData: boolean,
+  ) {
     yield* Ref.update(persistedEnvironmentIds, (current) => {
       const next = new Set(current);
       next.delete(environmentId);
@@ -1081,7 +1133,8 @@ export const make = Effect.gen(function* () {
       return next;
     });
     yield* closeServiceScope(environmentId);
-    if (isSealedEntry(entry)) yield* closeRetiredSealedMachines(entry);
+    if (entry && isSealedEntry(entry)) yield* closeRetiredSealedMachines(entry);
+    if (!clearData) return;
     yield* Effect.all(
       [
         cache.clear(environmentId).pipe(
@@ -1097,6 +1150,7 @@ export const make = Effect.gen(function* () {
       { concurrency: "unbounded", discard: true },
     );
 
+    if (!entry) return;
     for (const route of connectionRoutes(entry)) {
       const profile = Option.getOrNull(route.profile);
       if (profile !== null && isSshConnectionProfile(profile)) {
@@ -1203,13 +1257,6 @@ export const make = Effect.gen(function* () {
         if (route === undefined) return;
         const remaining = routesAfterRemoving(routes, routeId);
         if (remaining.length === 0) return yield* removeLocked(environmentId);
-        const remembered = (yield* Ref.get(lastConnectedRoutes)).get(environmentId);
-        if (
-          remembered !== undefined &&
-          !remaining.some((candidate) => connectionRouteId(candidate.target) === remembered)
-        ) {
-          yield* forgetLastConnectedRoute(environmentId);
-        }
         yield* replaceRoutesLocked(entry, remaining);
         const profile = Option.getOrNull(route.profile);
         if (profile !== null && isSshConnectionProfile(profile)) {
@@ -1237,9 +1284,7 @@ export const make = Effect.gen(function* () {
           });
         }
         if (reordered.every((route, index) => route === routes[index])) return;
-        yield* forgetLastConnectedRoute(environmentId);
-        yield* registrations.setLastConnectedRoute(environmentId, null);
-        yield* replaceRoutesLocked(entry, reordered);
+        yield* replaceRoutesLocked(entry, reordered, true);
       }),
     );
   });
@@ -1280,7 +1325,9 @@ export const make = Effect.gen(function* () {
 
   const removeRelayEnvironments = Effect.fn("EnvironmentRegistry.removeRelayEnvironments")(
     function* () {
-      yield* Ref.update(relayGeneration, (current) => current + 1);
+      const previous = yield* Ref.get(relayGeneration);
+      const signedOut = shared ? yield* shared.signOut(previous) : undefined;
+      yield* Ref.set(relayGeneration, signedOut?.generation ?? previous + 1);
       const relayEnvironmentIds = [...(yield* SubscriptionRef.get(entries)).values()]
         .filter((entry) => {
           const routes = connectionRoutes(entry);
@@ -1288,12 +1335,33 @@ export const make = Effect.gen(function* () {
         })
         .map((entry) => entry.target.environmentId);
 
+      const affected = new Set(signedOut?.affected);
       yield* Effect.forEach(
-        relayEnvironmentIds,
+        new Set([...relayEnvironmentIds, ...affected]),
         (environmentId) =>
           withLeaseLock(
             environmentId,
             Effect.gen(function* () {
+              if (shared) {
+                if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
+                const local = (yield* SubscriptionRef.get(entries)).get(environmentId);
+                if (affected.has(environmentId)) {
+                  yield* pullRequestRoutingPermissions.forget(environmentId);
+                }
+                const current = yield* shared.entry(environmentId);
+                const remaining = current ? routesAfterSignOut(connectionRoutes(current)) : [];
+                if (current && remaining.length > 0) {
+                  if (local) {
+                    yield* installEntryLocked(entryWithRoutes(current, remaining), {
+                      retainEquivalentRuntime: true,
+                    });
+                  }
+                  return;
+                }
+                // A later sign-in may already own the saved environment. Retire only our lease.
+                const removed = !current && affected.has(environmentId);
+                return yield* retireEntryLocked(environmentId, local, removed);
+              }
               const entry = yield* userEntry(environmentId);
               const remaining = routesAfterSignOut(connectionRoutes(entry));
               if (remaining.length === 0) return yield* removeLocked(environmentId);
@@ -1306,7 +1374,7 @@ export const make = Effect.gen(function* () {
         },
       );
       // The next sign-in adds every account environment again, removed ones included.
-      if ((yield* storage.listRemoved).length > 0) yield* registrations.forgetRemoved;
+      if (!shared && (yield* storage.listRemoved).length > 0) yield* registrations.forgetRemoved;
     },
     (cleanup) => relayAdoptionLock.withPermits(1)(cleanup),
   );

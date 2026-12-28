@@ -5,13 +5,19 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  type ConnectionCatalogEntry,
   type ConnectionRegistration,
   type ConnectionRoute,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
-import { connectionRouteId, targetWithLabel } from "../connection/routes.ts";
+import {
+  connectionRouteId,
+  entryWithRoutes,
+  routesAfterSignOut,
+  targetWithLabel,
+} from "../connection/routes.ts";
 import type { ServerRouteUpdate } from "./persistence.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
@@ -42,6 +48,8 @@ export const ConnectionCatalogDocument = Schema.Struct({
   ),
   // Environments removed on this device. T3 Connect does not add these back by itself.
   removedEnvironmentIds: Schema.optionalKey(Schema.Array(EnvironmentId)),
+  // A sign-out in another tab cancels listings started before it, even for an empty catalog.
+  relayGeneration: Schema.optionalKey(Schema.Number),
   pinnedEnvironmentIds: Schema.Array(EnvironmentId).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed([])),
   ),
@@ -115,6 +123,34 @@ export function catalogRoutes(
   return document.targets.filter((target) => target.environmentId === environmentId);
 }
 
+function savedRoutes(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ReadonlyArray<ConnectionRoute> {
+  const byId = new Map(document.profiles.map((profile) => [profile.connectionId, profile]));
+  return catalogRoutes(document, environmentId).map((target) => {
+    const id = connectionIdOf(target);
+    return { target, profile: Option.fromUndefinedOr(id === null ? undefined : byId.get(id)) };
+  });
+}
+
+export function catalogEntry(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ConnectionCatalogEntry | undefined {
+  const routes = savedRoutes(document, environmentId);
+  const first = routes[0];
+  if (!first) return undefined;
+  return entryWithRoutes(
+    {
+      ...first,
+      enabled: !document.disabledEnvironmentIds.includes(environmentId),
+      ...(document.pinnedEnvironmentIds.includes(environmentId) ? { pinned: true } : {}),
+    },
+    routes,
+  );
+}
+
 /**
  * Records owned by a dropped route go with it; the environment keeps its
  * position in the catalog. An empty list leaves the environment's other records
@@ -155,14 +191,15 @@ export function catalogMatchesRoutes(
   environmentId: EnvironmentId,
   expected: ReadonlyArray<ConnectionRoute>,
 ): boolean {
-  const saved = catalogRoutes(document, environmentId);
-  if (saved.length !== expected.length) return false;
-  const byId = new Map(document.profiles.map((profile) => [profile.connectionId, profile]));
-  return expected.every(({ target, profile }, index) => {
-    if (!Equal.equals(saved[index], target)) return false;
-    const id = connectionIdOf(target);
-    return Equal.equals(id === null ? undefined : byId.get(id), Option.getOrUndefined(profile));
-  });
+  const saved = savedRoutes(document, environmentId);
+  return (
+    saved.length === expected.length &&
+    saved.every(
+      ({ target, profile }, index) =>
+        Equal.equals(target, expected[index]!.target) &&
+        Equal.equals(profile, expected[index]!.profile),
+    )
+  );
 }
 
 export function applyServerUpdateInCatalog(
@@ -294,6 +331,41 @@ export function forgetRemovedConnectionsInCatalog(
 ): ConnectionCatalogDocument {
   if ((document.removedEnvironmentIds ?? []).length === 0) return document;
   return { ...document, removedEnvironmentIds: [] };
+}
+
+export function signOutOfCatalog(document: ConnectionCatalogDocument) {
+  let next = document;
+  const affected: Array<EnvironmentId> = [];
+  const candidates = new Set<EnvironmentId>();
+  for (const target of document.targets) {
+    if (target._tag === "RelayConnectionTarget") candidates.add(target.environmentId);
+  }
+  for (const profile of document.profiles) {
+    if (profile._tag === "BearerConnectionProfile" && profile.pairedOver === "t3-connect") {
+      candidates.add(profile.environmentId);
+    }
+  }
+  for (const id of candidates) {
+    const saved = savedRoutes(document, id);
+    const remaining = routesAfterSignOut(saved);
+    if (remaining.length === saved.length) continue;
+    affected.push(id);
+    next =
+      remaining.length === 0
+        ? removeConnectionFromCatalog(next, id)
+        : setRoutesInCatalog(
+            next,
+            id,
+            remaining.map(({ target }) => target as PersistedConnectionTarget),
+          );
+  }
+  return {
+    affected,
+    catalog: {
+      ...forgetRemovedConnectionsInCatalog(next),
+      relayGeneration: (document.relayGeneration ?? 0) + 1,
+    },
+  };
 }
 
 export function setConnectionPinnedInCatalog(

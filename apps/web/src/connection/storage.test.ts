@@ -7,7 +7,9 @@ import {
   CredentialStore,
   DpopConnectionCredential,
   PrimaryConnectionTarget,
+  RelayConnectionRegistration,
   RelayConnectionTarget,
+  connectionRoutes,
   mergeLearnedRoutes,
   sealedConnectionId,
 } from "@t3tools/client-runtime/connection";
@@ -153,6 +155,113 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       yield* second.update((doc) => removeConnectionFromCatalog(doc, environmentId));
       expect(yield* first.applyServerUpdate(environmentId, { label: "Late" })).toBe(false);
       expect((yield* reopened.readStored).targets).toEqual([]);
+    }),
+  );
+
+  it.effect.each(["pair", "remove", "sign out"])(
+    "cancels a pending relay adoption when another tab commits first (%s)",
+    (action) =>
+      Effect.gen(function* () {
+        const target = new RelayConnectionTarget({ environmentId, label: "Desk" });
+        const relay = new RelayConnectionRegistration({ target });
+        const direct = address("direct");
+        const open = sharedCatalog(emptyCatalog);
+        const second = yield* open();
+        const first = yield* open(
+          Effect.gen(function* () {
+            if (action === "sign out") {
+              yield* second.registrations.shared.signOut(0);
+            } else if (action === "remove") {
+              yield* second.registrations.remove(environmentId, { expected: [] });
+            } else {
+              yield* second.registrations.register(direct, [direct.target], undefined, {
+                expected: [],
+              });
+            }
+          }).pipe(Effect.orDie),
+        );
+        const adopt = first.registrations.register(relay, [target], undefined, {
+          expected: [],
+          adopt: 0,
+        });
+        expect(yield* adopt).toBe(false);
+        expect(yield* adopt).toBe(false);
+        const reopened = yield* open();
+        const saved = yield* reopened.read;
+        expect(saved.targets).toEqual(action === "pair" ? [direct.target] : []);
+        expect(saved.profiles).toEqual(action === "pair" ? [direct.profile] : []);
+        expect(saved.credentials.map((value) => value.connectionId)).toEqual(
+          action === "pair" ? ["direct"] : [],
+        );
+        expect(saved.removedEnvironmentIds ?? []).toEqual(
+          action === "remove" ? [environmentId] : [],
+        );
+      }),
+  );
+
+  it.effect("keeps independent routes when a concurrent pairing changes sign-out", () =>
+    Effect.gen(function* () {
+      const relay = new RelayConnectionTarget({ environmentId, label: "Desk" });
+      const manual = address("manual");
+      const via = address("via");
+      const linked = new BearerConnectionRegistration({
+        ...via,
+        profile: new BearerConnectionProfile({ ...via.profile, pairedOver: "t3-connect" }),
+      });
+      const open = sharedCatalog({
+        ...emptyCatalog,
+        targets: [relay],
+        disabledEnvironmentIds: [environmentId],
+        pinnedEnvironmentIds: [environmentId],
+      });
+      const second = yield* open();
+      const first = yield* open(
+        second
+          .update((doc) =>
+            registerConnectionInCatalog(
+              registerConnectionInCatalog(doc, linked, [linked.target, relay]),
+              manual,
+              [manual.target, linked.target, relay],
+            ),
+          )
+          .pipe(Effect.orDie),
+      );
+      expect(yield* first.registrations.shared.signOut(0)).toEqual({
+        generation: 1,
+        affected: [environmentId],
+      });
+      const reopened = yield* open();
+      const saved = yield* reopened.read;
+      expect(saved.targets).toEqual([manual.target]);
+      expect(saved.profiles).toEqual([manual.profile]);
+      expect(saved.credentials.map((v) => v.credential.registrationId)).toEqual(["manual"]);
+      expect(saved.pinnedEnvironmentIds).toEqual([environmentId]);
+      expect(saved.disabledEnvironmentIds).toEqual([environmentId]);
+      expect(saved.removedEnvironmentIds ?? []).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps the preferred route when stale edits and removal are rejected", () =>
+    Effect.gen(function* () {
+      const a = address("a");
+      const b = address("b");
+      const open = sharedCatalog({
+        ...registerConnectionInCatalog(emptyCatalog, a),
+        lastConnectedRoutes: [{ environmentId, routeId: "a" }],
+      });
+      const first = yield* open();
+      const second = yield* open();
+      const expected = connectionRoutes((yield* first.registrations.shared.entry(environmentId))!);
+      yield* second.registrations.register(b, [b.target, a.target], undefined, { expected });
+      const stale = first.registrations;
+      expect(yield* stale.register(a, [a.target], undefined, { expected })).toBe(false);
+      yield* Effect.flip(stale.setRoutes(environmentId, [a.target], { expected, reorder: true }));
+      yield* Effect.flip(stale.remove(environmentId, { expected }));
+      const reopened = yield* open();
+      const saved = yield* reopened.read;
+      expect(saved.targets).toEqual([b.target, a.target]);
+      expect(saved.credentials.map((value) => value.connectionId)).toEqual(["a", "b"]);
+      expect(saved.lastConnectedRoutes).toEqual([{ environmentId, routeId: "a" }]);
     }),
   );
 
