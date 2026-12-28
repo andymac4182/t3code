@@ -55,6 +55,32 @@ const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
 
+const stagedSettingsEdit = Effect.fnUntraced(function* (replacement: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let target: string | undefined;
+  const racingFs = FileSystem.FileSystem.of({
+    ...fs,
+    makeTempDirectory: (options) =>
+      fs.makeTempDirectory(options).pipe(
+        Effect.tap(() => {
+          if (target === undefined || options?.directory !== path.dirname(target))
+            return Effect.void;
+          const file = target;
+          target = undefined;
+          return fs.writeFileString(file, replacement);
+        }),
+      ),
+  });
+  return {
+    fs,
+    racingFs,
+    arm: (file: string) => {
+      target = file;
+    },
+  };
+});
+
 const layerServerSettings = (policy?: ManagedPolicyDocument) =>
   ServerSettingsModule.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
@@ -578,28 +604,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
   it.effect("reports a conflict if an external edit lands while a save is staged", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const replacement = '{"sealedConnections":"only"}';
-      let target: string | undefined;
-      const racingFs = FileSystem.FileSystem.of({
-        ...fs,
-        makeTempDirectory: (options) =>
-          fs.makeTempDirectory(options).pipe(
-            Effect.tap(() => {
-              if (target === undefined || options?.directory !== path.dirname(target))
-                return Effect.void;
-              const file = target;
-              target = undefined;
-              return fs.writeFileString(file, replacement);
-            }),
-          ),
-      });
+      const { fs, racingFs, arm } = yield* stagedSettingsEdit(replacement);
       yield* Effect.gen(function* () {
         const { settingsPath } = yield* ServerConfig.ServerConfig;
         const service = yield* ServerSettingsModule.ServerSettingsService;
         yield* fs.writeFileString(settingsPath, '{"sealedConnections":"on"}');
-        target = settingsPath;
+        arm(settingsPath);
         const error = yield* Effect.flip(service.updateSettings({ defaultAutoPull: true }));
         assert.equal(error.operation, "write-file");
         assert.include(error.message, "Try again");
@@ -1968,6 +1979,54 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isTrue(Option.isNone(yield* secrets.get("bitbucket-access-token")));
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
+  it.effect.each(["inline", "legacy"] as const)(
+    "rolls back a rejected %s secret migration before retrying a redacted file",
+    (kind) =>
+      Effect.gen(function* () {
+        const name = (field: string) =>
+          sourceControlHostSecretName({ kind: "bitbucket", field, serverHost: null });
+        const encoder = new TextEncoder();
+        const saved = JSON.stringify({
+          sourceControlHosts: { bitbucket: { accessToken: SECRET_REDACTED } },
+        });
+        const { fs, racingFs, arm } = yield* stagedSettingsEdit(saved);
+        yield* Effect.gen(function* () {
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          yield* store.set(name("accessToken"), encoder.encode("previous"));
+          if (kind === "legacy") {
+            yield* store.set("bitbucket-access-token", encoder.encode("replacement"));
+            yield* store.set("bitbucket-api-token", encoder.encode("new"));
+          }
+          const input =
+            kind === "legacy"
+              ? { bitbucket: { accessToken: SECRET_REDACTED, apiToken: SECRET_REDACTED } }
+              : {
+                  sourceControlHosts: {
+                    bitbucket: { accessToken: "replacement", apiToken: "new" },
+                  },
+                };
+          yield* fs.writeFileString(settingsPath, JSON.stringify(input));
+          arm(settingsPath);
+          const loaded = yield* service.getSettings;
+          assert.equal(yield* fs.readFileString(settingsPath), saved);
+          assert.equal(loaded.sourceControlHosts.bitbucket?.accessToken, "previous");
+          assert.deepEqual(
+            Option.getOrThrow(yield* store.get(name("accessToken"))),
+            encoder.encode("previous"),
+          );
+          assert.isTrue(Option.isNone(yield* store.get(name("apiToken"))));
+          if (kind === "legacy") {
+            assert.isTrue(Option.isSome(yield* store.get("bitbucket-access-token")));
+          }
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets()),
+          Effect.provideService(FileSystem.FileSystem, racingFs),
+        );
+      }),
+  );
+
   it.effect("rolls back provider secret changes when the settings file commit fails", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2812,11 +2871,14 @@ const checkRestoredSettingsWatch = (settingsEvent: "none" | "early") =>
     const active = path.join(dotfiles, "active");
     const restored = path.join(dotfiles, "restored");
     const target = path.join(active, "settings.json");
-    const beforeEdit = { responseStreamingMode: "turn", environmentName: "Restored directory" };
+    const beforeEdit = {
+      responseStreamingMode: "turn",
+      environmentName: "Restored directory",
+    } as const;
     const afterEdit = {
       responseStreamingMode: "paragraph",
       environmentName: "Edited during registration",
-    };
+    } as const;
     yield* fs.makeDirectory(active);
     yield* fs.makeDirectory(restored);
     yield* fs.writeFileString(target, `{ "responseStreamingMode": "turn" }`);

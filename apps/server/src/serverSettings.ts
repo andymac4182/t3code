@@ -1273,9 +1273,13 @@ function foldLegacyProjectSettings(
   };
 }
 
+const isSettingsFileLockError = Schema.is(SettingsFileLockError);
+const isWriteConflict = (cause: unknown) =>
+  isSettingsFileLockError(cause) && cause.reason !== "failed";
+
 class SettingsWriteConflict extends ServerSettingsError {
   override get message() {
-    return this.cause instanceof SettingsFileLockError ? this.cause.message : super.message;
+    return isSettingsFileLockError(this.cause) ? this.cause.message : super.message;
   }
 }
 
@@ -1311,7 +1315,7 @@ const make = Effect.gen(function* () {
 
   const writeFailure = (cause: unknown) => {
     const fields = { settingsPath, operation: "write-file" as const, cause };
-    return cause instanceof SettingsFileLockError && cause.reason !== "failed"
+    return isWriteConflict(cause)
       ? new SettingsWriteConflict(fields)
       : new ServerSettingsError(fields);
   };
@@ -1365,6 +1369,9 @@ const make = Effect.gen(function* () {
     function* (
       settings: ServerSettings,
       beforeMove: Effect.Effect<void, ServerSettingsError, Scope.Scope>,
+      stage: (
+        changes: ReadonlyArray<SecretChange>,
+      ) => Effect.Effect<void, ServerSettingsError, Scope.Scope>,
     ) {
       const pending: SettingsSecret[] = [];
       mapSettingsSecrets(settings, (secret) => {
@@ -1376,16 +1383,16 @@ const make = Effect.gen(function* () {
       if (pending.length > 0) yield* beforeMove;
       const moved = new Set<string>();
       for (const secret of pending) {
-        const stored = yield* secretStore
-          .set(secret.secretName, textEncoder.encode(secret.value))
-          .pipe(
-            Effect.as(true),
-            Effect.catch(() =>
-              Effect.logWarning("failed to move a settings secret into the secret store").pipe(
-                Effect.as(false),
-              ),
+        const stored = yield* stage([
+          { kind: "write", secretName: secret.secretName, value: textEncoder.encode(secret.value) },
+        ]).pipe(
+          Effect.as(true),
+          Effect.catch(() =>
+            Effect.logWarning("failed to move a settings secret into the secret store").pipe(
+              Effect.as(false),
             ),
-          );
+          ),
+        );
         if (stored) moved.add(secret.secretName);
       }
       const withMoved =
@@ -1524,31 +1531,45 @@ const make = Effect.gen(function* () {
     const folded = settingsFileTrusted
       ? foldLegacyProjectSettings(loaded, legacyProjectRows)
       : loaded;
+    // Register undo after taking the file lock. A rejected migration restores the previous
+    // values before releasing the lock or retrying a redacted document.
+    let committed = false;
+    const stage = (changes: ReadonlyArray<SecretChange>) =>
+      Effect.acquireRelease(applySettingsSecretChanges(changes), (rollback) =>
+        committed ? Effect.void : rollback,
+      ).pipe(Effect.asVoid);
+
     // Remove retired keys only after copying secrets and writing the new file; failures retry on next load.
     const sourceControl =
       settingsFileTrusted &&
       (legacySourceControl.bitbucket !== undefined || legacySourceControl.github !== undefined)
         ? migrateLegacySourceControlSettings(folded, legacySourceControl)
         : undefined;
-    if (sourceControl) yield* lockForMigration;
-    const legacySecretsCopied = yield* Effect.forEach(sourceControl?.secretMoves ?? [], (move) =>
-      secretStore.get(move.from).pipe(
-        Effect.flatMap((secret) =>
-          Option.isNone(secret) ? Effect.void : secretStore.set(move.to, secret.value),
-        ),
+    let sourceControlMigration = sourceControl;
+    if (sourceControl && sourceControl.secretMoves.length > 0) {
+      yield* lockForMigration;
+      const copied = yield* Effect.gen(function* () {
+        const changes: SecretChange[] = [];
+        for (const move of sourceControl.secretMoves) {
+          const secret = yield* secretStore.get(move.from);
+          if (Option.isSome(secret)) {
+            changes.push({ kind: "write", secretName: move.to, value: secret.value });
+          }
+        }
+        yield* stage(changes);
+      }).pipe(
         Effect.as(true),
         Effect.catch(() =>
-          Effect.logWarning("failed to copy a source control secret to its new name", {
-            secretName: move.to,
-          }).pipe(Effect.as(false)),
+          Effect.logWarning("failed to copy source control secrets").pipe(Effect.as(false)),
         ),
-      ),
-    ).pipe(Effect.map((copied) => copied.every(Boolean)));
-    const sourceControlMigration = legacySecretsCopied ? sourceControl : undefined;
+      );
+      if (!copied) sourceControlMigration = undefined;
+    }
     const migrated = settingsFileTrusted
       ? yield* moveInlineSettingsSecrets(
           sourceControlMigration?.settings ?? folded,
           Effect.asVoid(lockForMigration),
+          stage,
         )
       : folded;
     let raw = file?.raw;
@@ -1557,11 +1578,18 @@ const make = Effect.gen(function* () {
       (settingsFileTrusted && legacyProviders !== undefined) ||
       sourceControlMigration !== undefined
     ) {
-      raw = yield* writeSettingsAtomically(
-        yield* lockForMigration,
-        raw,
-        migrated,
-        skippedProviderInstances,
+      const locked = yield* lockForMigration;
+      raw = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const contents = yield* writeSettingsAtomically(
+            locked,
+            raw,
+            migrated,
+            skippedProviderInstances,
+          );
+          committed = true;
+          return contents;
+        }),
       );
       for (const move of sourceControlMigration?.secretMoves ?? []) {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
@@ -1575,8 +1603,7 @@ const make = Effect.gen(function* () {
     Effect.scoped,
     Effect.retry({
       times: 1,
-      while: (error) =>
-        error.cause instanceof SettingsFileLockError && error.cause.reason === "changed",
+      while: (error) => isSettingsFileLockError(error.cause) && error.cause.reason === "changed",
     }),
   );
   const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => readForCache, {
@@ -1978,9 +2005,7 @@ const make = Effect.gen(function* () {
         return resolved;
       }).pipe(
         Effect.tapError((error) =>
-          error instanceof SettingsWriteConflict
-            ? Cache.invalidate(settingsCache, cacheKey)
-            : Effect.void,
+          isWriteConflict(error.cause) ? Cache.invalidate(settingsCache, cacheKey) : Effect.void,
         ),
         Effect.scoped,
       ),
