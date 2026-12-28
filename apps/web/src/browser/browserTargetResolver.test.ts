@@ -3,13 +3,32 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const readPreparedConnection = vi.fn();
+const readSavedSealedAddress = vi.fn();
 const env = vi.hoisted(() => ({ isElectron: false }));
 
-vi.mock("~/state/session", () => ({ readPreparedConnection }));
+vi.mock("~/state/session", () => ({ readPreparedConnection, readSavedSealedAddress }));
 vi.mock("~/env", () => env);
 
 describe("browser target resolver", () => {
-  beforeEach(() => readPreparedConnection.mockReset());
+  beforeEach(() => {
+    readPreparedConnection.mockReset();
+    readSavedSealedAddress.mockReset();
+  });
+
+  it("keeps sealed localhost out of the system browser between gateways", async () => {
+    const { resolveExternalServerUrl } = await import("./browserTargetResolver");
+    const environmentId = EnvironmentId.make("environment-1");
+    readPreparedConnection.mockReturnValue(null);
+    readSavedSealedAddress.mockReturnValue("desk.example.test:7443");
+    for (const host of ["localhost", "127.0.0.7", "app.localhost", "[::]"]) {
+      expect(resolveExternalServerUrl(environmentId, `http://${host}:3000/`)).toBeNull();
+    }
+    const external = "https://docs.example.test/";
+    expect(resolveExternalServerUrl(environmentId, external)).toBe(external);
+    readSavedSealedAddress.mockReturnValue(undefined);
+    const local = "http://localhost:3000/";
+    expect(resolveExternalServerUrl(environmentId, local)).toBe(local);
+  });
 
   it("refuses public relay hosts until the authenticated gateway exists", async () => {
     readPreparedConnection.mockReturnValue({ httpBaseUrl: "https://relay.example.com" });
