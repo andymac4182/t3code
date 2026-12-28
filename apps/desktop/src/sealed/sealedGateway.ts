@@ -338,20 +338,36 @@ export async function openSealedGateway(
     );
   };
 
-  const open = (lane: Lane, warmOther = true): Opening => {
+  const open = (lane: Lane, mode: "both" | "single" | "replacement" = "both"): Opening => {
     if (closed) throw new SealedConnectionError("unreachable");
     const current = lanes.get(lane);
     if (current !== undefined) return current;
     const probes = new AbortController();
+    let revision = fixedRevision;
+    const candidates = () => {
+      // A server-first fallback may see a newer list than the one at the start of TLS.
+      revision = fixedRevision;
+      return directAddresses(probes.signal);
+    };
+    // The relay already failed. A new fixed list gives this lane one direct attempt.
+    const dial =
+      mode === "replacement"
+        ? openDirectWay(
+            known(lane),
+            candidates().filter((candidate) => candidate.fixedRevision !== undefined),
+          )
+        : openBestWay(
+            known(lane),
+            candidates,
+            (better) => improve(lane, opening, better),
+            serverFirst(),
+          );
     const opening: Opening = {
-      fixedRevision,
+      get fixedRevision() {
+        return revision;
+      },
       probes,
-      way: openBestWay(
-        known(lane),
-        () => directAddresses(probes.signal),
-        (better) => improve(lane, opening, better),
-        serverFirst(),
-      ).then((way) => {
+      way: dial.then((way) => {
         if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
         return way;
       }),
@@ -359,7 +375,8 @@ export async function openSealedGateway(
     lanes.set(lane, opening);
     opening.way.catch(() => forget(lane, opening));
     // A window that comes back wants both, and two at once cost no more time than one.
-    if (warmOther && invite === undefined) open(lane === "sockets" ? "requests" : "sockets", false);
+    if (mode === "both" && invite === undefined)
+      open(lane === "sockets" ? "requests" : "sockets", "single");
     return opening;
   };
 
@@ -396,7 +413,7 @@ export async function openSealedGateway(
       } catch (error) {
         // A sibling can replace the only fixed address while this dial awaits admission.
         // Only reads may otherwise try again. Both paths share one attempt before submission.
-        const changed = options.machine.hostname === "" && opening.fixedRevision !== fixedRevision;
+        const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
         if (
           closed ||
           retried ||
@@ -407,7 +424,7 @@ export async function openSealedGateway(
         )
           throw error;
         retried = true;
-        opening = open(lane, false);
+        opening = open(lane, changed ? "replacement" : "single");
         continue;
       }
       if (!caller.cancelled()) caller.submit(way.connection.http);
