@@ -58,10 +58,11 @@ import { browserCatalogIssue } from "./browserCatalogIssue";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 
 const DATABASE_NAME = "t3code:connection-runtime";
-// The desktop bridge owns its catalog. Only browsers need to fence out v5 writers that
-// discard pairing IDs. Keep the same database, stores and document format.
+// Some desktop builds used v6. Reopen those caches without upgrading v5 installations.
 const DESKTOP_CACHE_VERSION = 5;
-const BROWSER_DATABASE_VERSION = 6;
+const LEGACY_DESKTOP_CACHE_VERSION = 6;
+// Browser v5 writers discard pairing IDs. A delayed v6 renewal can replace a newer pairing.
+const BROWSER_DATABASE_VERSION = 7;
 const CATALOG_STORE_NAME = "catalog";
 const SHELL_STORE_NAME = "shell";
 const THREAD_STORE_NAME = "thread";
@@ -203,18 +204,22 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
       );
       return;
     }
-    try {
-      const request = indexedDB.open(
-        DATABASE_NAME,
-        browser ? BROWSER_DATABASE_VERSION : DESKTOP_CACHE_VERSION,
-      );
+    const open = (version: number) => {
+      let request: IDBOpenDBRequest;
+      try {
+        request = indexedDB.open(DATABASE_NAME, version);
+      } catch (cause) {
+        resume(Effect.fail(catalogError("open", cause)));
+        return;
+      }
       if (browser) {
         request.addEventListener("blocked", () => {
           if (!signal.aborted) browserCatalogIssue.setState("blocked");
         });
       }
       request.addEventListener("upgradeneeded", () => {
-        if (signal.aborted) {
+        // The cache may have been reset between the two desktop opens. Never create v6.
+        if (signal.aborted || (!browser && version === LEGACY_DESKTOP_CACHE_VERSION)) {
           request.transaction?.abort();
           return;
         }
@@ -246,11 +251,17 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
       });
       request.addEventListener("error", () => {
         if (signal.aborted) return;
-        if (browser && request.error?.name === "VersionError") {
-          // An automatic reload could replay a one-use pairing link.
-          browserCatalogIssue.setState("outdated");
-          resume(catalogFailure("open", null, msg("Reload or restart T3 Code on this device.")));
-          return;
+        if (request.error?.name === "VersionError") {
+          if (browser) {
+            // An automatic reload could replay a one-use pairing link.
+            browserCatalogIssue.setState("outdated");
+            resume(catalogFailure("open", null, msg("Reload or restart T3 Code on this device.")));
+            return;
+          }
+          if (version === DESKTOP_CACHE_VERSION) {
+            open(LEGACY_DESKTOP_CACHE_VERSION);
+            return;
+          }
         }
         resume(catalogFailure("open", request.error, msg("Unknown IndexedDB error")));
       });
@@ -259,9 +270,8 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         if (signal.aborted) request.result.close();
         else resume(Effect.succeed(request.result));
       });
-    } catch (cause) {
-      resume(Effect.fail(catalogError("open", cause)));
-    }
+    };
+    open(browser ? BROWSER_DATABASE_VERSION : DESKTOP_CACHE_VERSION);
   });
 });
 
