@@ -13,6 +13,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -26,6 +27,7 @@ import { vi } from "vite-plus/test";
 import { DesktopConnectionCatalogStore } from "../app/DesktopConnectionCatalogStore.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { getConnectionCatalog, setConnectionCatalog } from "../ipc/methods/connectionCatalog.ts";
+import { openSealedMachine } from "../ipc/methods/sealedMachine.ts";
 import { MachineLists } from "./machineLists.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { readKeptAddresses } from "./sealedAddresses.ts";
@@ -88,6 +90,20 @@ function delayed(port: number) {
     },
   }));
   return { started: Effect.promise(() => started.promise), welcome, close };
+}
+
+function renderer() {
+  const events = new EventTarget();
+  const sender = {
+    id: 1,
+    isDestroyed: () => false,
+    on: events.addEventListener.bind(events),
+    removeListener: events.removeEventListener.bind(events),
+  };
+  return {
+    event: { sender },
+    emit: (name: string) => events.dispatchEvent(new Event(name)),
+  };
 }
 
 const setup = Effect.gen(function* () {
@@ -314,6 +330,81 @@ it.effect(
       expect((yield* machines.open(saved)).type).toBe("failed");
       expect(yield* machines.open({ machine, appKey: relink.appKey })).toEqual(
         accepted(41002, relink.appKey),
+      );
+      expect(listen).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["did-navigate", "render-process-gone", "destroyed"])(
+  "retires only the document's provisional gateway on %s",
+  (eventName) =>
+    Effect.gen(function* () {
+      const { machines, stored } = yield* setup;
+      const window = renderer();
+      yield* machines.reconcile(catalog(saved.appKey), true);
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open(saved);
+      const candidate = delayed(41002);
+      const relink = { ...fresh, appKey: "replacement" };
+      const pending = yield* openSealedMachine
+        .handler(relink, window.event)
+        .pipe(Effect.provideService(SealedMachines.SealedMachines, machines), Effect.forkChild);
+      const options = yield* candidate.started;
+      if (eventName === "render-process-gone") window.emit(eventName);
+      candidate.welcome.resolve();
+      const result = yield* Fiber.join(pending);
+      if (eventName !== "render-process-gone") {
+        expect(result).toEqual(accepted(41002, relink.appKey));
+        window.emit("did-navigate-in-page");
+        expect(candidate.close).not.toHaveBeenCalled();
+        window.emit(eventName);
+      }
+      expect(candidate.close).toHaveBeenCalledTimes(1);
+      expect(current.close).not.toHaveBeenCalled();
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      expect(options.addresses.put(["192.168.1.12:7443"])).toBe(false);
+      expect(stored().addresses).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([true, false])(
+  "settles a provisional gateway after a reload during persistence, stored=%s",
+  (success) =>
+    Effect.gen(function* () {
+      const { machines } = yield* setup;
+      const window = renderer();
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<boolean>();
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          get: Effect.succeedSome(encodeCatalog(catalog(saved.appKey))),
+          set: () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+        }),
+      );
+      yield* getConnectionCatalog.handler(undefined, window.event).pipe(Effect.provide(ipc));
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open(saved);
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      const relink = { ...fresh, appKey: "replacement" };
+      yield* openSealedMachine.handler(relink, window.event).pipe(Effect.provide(ipc));
+      const saving = yield* setConnectionCatalog
+        .handler(encodeCatalog(catalog(relink.appKey)), window.event)
+        .pipe(Effect.provide(ipc), Effect.forkChild);
+      yield* Deferred.await(started);
+      window.emit("did-navigate");
+      expect(candidate.close).not.toHaveBeenCalled();
+      yield* Deferred.succeed(finish, success);
+      expect(yield* Fiber.join(saving)).toBe(success);
+      expect(candidate.close).toHaveBeenCalledTimes(success ? 0 : 1);
+      expect(current.close).toHaveBeenCalledTimes(success ? 1 : 0);
+      const appKey = success ? relink.appKey : saved.appKey;
+      expect(yield* machines.open({ machine, appKey })).toEqual(
+        accepted(success ? 41002 : 41001, appKey),
       );
       expect(listen).toHaveBeenCalledTimes(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

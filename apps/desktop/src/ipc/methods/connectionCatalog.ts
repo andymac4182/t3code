@@ -6,16 +6,18 @@ import * as Electron from "electron";
 import * as DesktopConnectionCatalogStore from "../../app/DesktopConnectionCatalogStore.ts";
 import * as SealedMachines from "../../sealed/SealedMachines.ts";
 import * as IpcChannels from "../channels.ts";
+import * as ConnectionDocument from "../ConnectionDocument.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import * as SshOnboardingClaims from "../SshOnboardingClaims.ts";
 
 const reconcileMachines = Effect.fn("desktop.ipc.connectionCatalog.reconcileMachines")(function* (
   catalog: string,
   initial = false,
+  owner?: AbortSignal,
 ) {
   const machines = yield* SealedMachines.SealedMachines;
   yield* DesktopConnectionCatalogStore.decodeRuntimeConnectionCatalogDocumentJson(catalog).pipe(
-    Effect.flatMap((document) => machines.reconcile(document, initial)),
+    Effect.flatMap((document) => machines.reconcile(document, initial, owner)),
     Effect.ignore,
   );
 });
@@ -42,9 +44,17 @@ export const setConnectionCatalog = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.connectionCatalog.set")(function* (input, event) {
     const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
     const catalog = typeof input === "string" ? input : input.catalog;
-    const save = store
-      .set(catalog)
-      .pipe(Effect.tap((stored) => (stored ? reconcileMachines(catalog) : Effect.void)));
+    const document = ConnectionDocument.forEvent(event);
+    const save = ConnectionDocument.save(
+      document,
+      store
+        .set(catalog)
+        .pipe(
+          Effect.tap((stored) =>
+            stored ? reconcileMachines(catalog, false, document?.lifetime.signal) : Effect.void,
+          ),
+        ),
+    );
     if (typeof input === "string") return yield* save;
     const renderer = event === undefined ? undefined : Electron.webContents.fromId(event.sender.id);
     return renderer === undefined
