@@ -1402,9 +1402,12 @@ const make = Effect.gen(function* () {
     const locked = yield* acquireSettingsFileLock(settingsPath);
     if (pendingUndo.length > 0) {
       yield* locked.assertTarget;
-      yield* Effect.forEach(pendingUndo, ({ session, write }) => resumeUndo(session, write), {
-        discard: true,
-      }).pipe(Effect.uninterruptible);
+      yield* Effect.forEach(
+        pendingUndo,
+        ({ session, write }) =>
+          session.checkCurrent.pipe(Effect.andThen(restoreSecret(session, session, write))),
+        { discard: true },
+      ).pipe(Effect.uninterruptible);
       pendingUndo.length = 0;
     }
     let pinned: PinnedSecrets | undefined;
@@ -1709,8 +1712,8 @@ const make = Effect.gen(function* () {
         }),
       );
       for (const move of sourceControlMigration?.secretMoves ?? []) {
-        const { store, checkOriginal } = yield* locked.secrets;
-        yield* checkOriginal.pipe(Effect.andThen(store.remove(move.from)), Effect.ignore);
+        const session = yield* locked.secrets;
+        yield* mutateSecret(session, session, move.from, undefined).pipe(Effect.ignore);
       }
     }
     return { snapshot: { settings: migrated, parseFailure, skippedProviderInstances }, raw };
@@ -1934,28 +1937,69 @@ const make = Effect.gen(function* () {
     readonly providerInstanceId?: string;
     readonly environmentVariable?: string;
   };
-  const restoreSecret = (
-    { store, checkOriginal }: Pick<PinnedSecrets, "store" | "checkOriginal">,
-    write: StagedSecret,
-  ) =>
-    checkOriginal.pipe(
-      Effect.andThen(
-        Option.isSome(write.previousValue)
-          ? store.set(write.secretName, write.previousValue.value)
-          : store.remove(write.secretName),
-      ),
+  type SecretTarget = Pick<PinnedSecrets, "store" | "checkOriginal">;
+  const mutateSecret = Effect.fnUntraced(function* (
+    session: PinnedSecrets,
+    target: SecretTarget,
+    name: string,
+    value: Uint8Array | undefined,
+  ) {
+    const { store, checkOriginal } = target;
+    const directory = store.directory;
+    if (directory === undefined) {
+      return yield* value === undefined ? store.remove(name) : store.set(name, value);
+    }
+    const file = pathService.join(directory, yield* ServerSecretStore.secretFileName(name));
+    yield* checkOriginal;
+    // Either direction of the rename requires a directory unique to this store. A
+    // replacement between the last check and the syscall cannot receive the edit.
+    yield* Effect.acquireUseRelease(
+      fs.makeTempDirectory({ directory, prefix: ".settings-" }),
+      (scratch) =>
+        Effect.gen(function* () {
+          yield* checkOriginal;
+          const temporary = pathService.join(scratch, "value.tmp");
+          if (value === undefined) return yield* fs.rename(file, temporary);
+          yield* fs.writeFile(temporary, value, { flag: "wx", mode: 0o600 });
+          yield* fs.chmod(temporary, 0o600);
+          yield* checkOriginal;
+          yield* fs.rename(temporary, file);
+        }),
+      (scratch) =>
+        Effect.gen(function* () {
+          const owner = (yield* Effect.isSuccess(checkOriginal))
+            ? target
+            : yield* session.rollbackStore;
+          yield* owner.checkOriginal;
+          if (owner.store.directory !== undefined) {
+            const path = pathService.join(owner.store.directory, pathService.basename(scratch));
+            yield* fs.remove(pathService.join(path, "value.tmp"), { force: true });
+            yield* fs.remove(path);
+          }
+        }).pipe(Effect.ignore),
     );
-  // A folder moved out of reach may return after another edit. Only undo our own
-  // staged value, under the next lock and in the original directory.
-  const resumeUndo = Effect.fnUntraced(function* (session: PinnedSecrets, write: StagedSecret) {
-    yield* session.checkCurrent;
-    yield* session.checkOriginal;
-    const current = yield* session.store.get(write.secretName);
-    yield* session.checkOriginal;
+    yield* checkOriginal;
+  });
+  // An edit may have landed even before the first attempt to undo the save.
+  const restoreSecret = Effect.fnUntraced(function* (
+    session: PinnedSecrets,
+    target: SecretTarget,
+    write: StagedSecret,
+  ) {
+    yield* target.checkOriginal;
+    const current = yield* target.store.get(write.secretName);
+    yield* target.checkOriginal;
     const unchanged = Option.isSome(current)
       ? write.stagedValue !== undefined && Buffer.compare(current.value, write.stagedValue) === 0
       : write.stagedValue === undefined;
-    if (unchanged) yield* restoreSecret(session, write);
+    if (unchanged) {
+      yield* mutateSecret(
+        session,
+        target,
+        write.secretName,
+        Option.getOrUndefined(write.previousValue),
+      );
+    }
   });
   const rollbackSettingsSecretWrites = (
     session: PinnedSecrets,
@@ -1965,7 +2009,7 @@ const make = Effect.gen(function* () {
       writes.toReversed(),
       (write) =>
         session.rollbackStore.pipe(
-          Effect.flatMap((target) => restoreSecret(target, write)),
+          Effect.flatMap((target) => restoreSecret(session, target, write)),
           Effect.catch((cause) => {
             pendingUndo.push({ session, write });
             return Effect.logWarning("failed to roll back settings secret", {
@@ -2018,13 +2062,10 @@ const make = Effect.gen(function* () {
             const value = change.kind === "write" ? change.value : undefined;
             const previousValue = yield* readSecret(change, change.secretName);
             yield* checkOriginal.pipe(Effect.mapError(writeFailure));
-            // A store operation may mutate before reporting an error (for example chmod after rename).
+            if (value === undefined && Option.isNone(previousValue)) return;
+            // A store operation may mutate before reporting an error.
             applied.push({ ...change, previousValue, stagedValue: value });
-            yield* (
-              value !== undefined
-                ? store.set(change.secretName, value)
-                : store.remove(change.secretName)
-            ).pipe(
+            yield* mutateSecret(session, session, change.secretName, value).pipe(
               Effect.mapError(
                 (cause) =>
                   new ServerSettingsError({

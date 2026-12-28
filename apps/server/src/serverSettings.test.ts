@@ -2269,6 +2269,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         });
         let armed = false;
         let protectedByOs = false;
+        let edited: string | undefined;
         const independent: Record<string, string> = {};
         const racingFs = FileSystem.FileSystem.of({
           ...fs,
@@ -2299,6 +2300,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                     return yield* result.failure;
                   }
                   yield* fs.rename(replacement, source);
+                  if (moved === "secrets") {
+                    edited = Object.keys(staged).find((file) => staged[file] === "staged")!;
+                    yield* fs.writeFileString(path.join(parked, edited), "later edit");
+                  }
                 }
               }
               return yield* fs.makeTempDirectory(options);
@@ -2349,6 +2354,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           assert.equal(error.operation, "write-file");
           if (moved !== "link" && !protectedByOs) {
             assert.deepEqual(yield* readSecrets(first), independent);
+            if (edited !== undefined) expected[edited] = "later edit";
             if (moved === "detached secrets") {
               assert.include(error.message, "Restore the original");
               assert.include(
@@ -2377,6 +2383,72 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           assert.deepEqual(yield* readSecrets(second), independent);
           assert.equal(yield* fs.readFileString(file), original);
           assert.isFalse(yield* fs.exists(path.join(second, "settings.json")));
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets(base)),
+          Effect.provideService(FileSystem.FileSystem, racingFs),
+        );
+      }),
+  );
+
+  it.effect.each(["write", "publish", "remove"] as const)(
+    "leaves a replacement store untouched during a secret %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-secret-mutation-" }),
+        );
+        const directory = path.join(base, "userdata", "secrets");
+        const name =
+          sourceControlHostSecretName({
+            kind: "bitbucket",
+            field: "accessToken",
+            serverHost: null,
+          }) + ".bin";
+        const target = path.join(directory, name);
+        const parked = directory + ".old";
+        let armed = false;
+        const swap = (step: typeof operation) =>
+          Effect.gen(function* () {
+            if (!armed || step !== operation) return;
+            armed = false;
+            yield* fs.rename(directory, parked);
+            yield* fs.makeDirectory(directory);
+            yield* fs.writeFileString(target, "independent");
+          });
+        const racingFs = FileSystem.FileSystem.of({
+          ...fs,
+          writeFile: (file, bytes, options) =>
+            (path.dirname(file).startsWith(directory) &&
+            new TextDecoder().decode(bytes) === "staged"
+              ? swap("write")
+              : Effect.void
+            ).pipe(Effect.andThen(fs.writeFile(file, bytes, options))),
+          rename: (from, to) =>
+            (to === target ? swap("publish") : from === target ? swap("remove") : Effect.void).pipe(
+              Effect.andThen(fs.rename(from, to)),
+            ),
+          remove: (file, options) =>
+            (file === target ? swap("remove") : Effect.void).pipe(
+              Effect.andThen(fs.remove(file, options)),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const update = (accessToken: string) =>
+            service.updateSettings({ sourceControlHosts: { bitbucket: { accessToken } } });
+          yield* update("previous");
+          const original = yield* fs.readFileString(settingsPath);
+          armed = true;
+          assert.isTrue(yield* Effect.isFailure(update(operation === "remove" ? "" : "staged")));
+          assert.isFalse(armed);
+          assert.equal(yield* fs.readFileString(target), "independent");
+          assert.equal(yield* fs.readFileString(path.join(parked, name)), "previous");
+          assert.deepEqual(yield* fs.readDirectory(directory), [name]);
+          assert.deepEqual(yield* fs.readDirectory(parked), [name]);
+          assert.equal(yield* fs.readFileString(settingsPath), original);
         }).pipe(
           Effect.provide(layerServerSettingsWithSecrets(base)),
           Effect.provideService(FileSystem.FileSystem, racingFs),
