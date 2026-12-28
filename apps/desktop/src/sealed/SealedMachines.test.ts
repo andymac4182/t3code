@@ -659,28 +659,36 @@ it.effect.each([true, false])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("uses the committed direct link when shutdown interrupts the hint write", () =>
-  Effect.gen(function* () {
-    const { machines, stored, restart } = yield* setup;
-    const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
-    const moved = { ...old, direct: ["192.168.1.12:7443"] };
-    const learned = ["192.168.1.11:7443"];
-    yield* machines.reconcile(catalog("old", old), true);
-    const current = delayed(41001);
-    current.welcome.resolve();
-    yield* machines.open({ machine: old, appKey: "old" });
-    (yield* current.started).addresses.put(learned);
-    yield* machines.open({ machine: moved, appKey: "new", inviteSecret: "replace" });
-    expect(stored(old).addresses).toEqual(learned);
+it.effect.each([false, true])(
+  "uses the committed direct link after an interrupted hint write, stale caller=%s",
+  (stale) =>
+    Effect.gen(function* () {
+      const { machines, stored, restart } = yield* setup;
+      const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+      const moved = { ...old, direct: ["192.168.1.12:7443"] };
+      const learned = ["192.168.1.11:7443"];
+      yield* machines.reconcile(catalog("old", old), true);
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open({ machine: old, appKey: "old" });
+      (yield* current.started).addresses.put(learned);
+      const appKey = stale ? "old" : "new";
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      yield* machines.open({ machine: moved, appKey, inviteSecret: "replace" });
+      expect((yield* candidate.started).addresses.get()).toEqual(moved.direct);
+      expect(stored(old).addresses).toEqual(learned);
 
-    // The new catalog reached disk, but the process stopped before updating the hint file.
-    const after = yield* restart;
-    yield* after.reconcile(catalog("new", moved), true);
-    const reopened = delayed(41002);
-    reopened.welcome.resolve();
-    yield* after.open({ machine: moved, appKey: "new" });
-    expect((yield* reopened.started).addresses.get()).toEqual(moved.direct);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      // The new catalog reached disk, but the process stopped before updating the hint file.
+      const after = yield* restart;
+      yield* after.reconcile(catalog(appKey, moved), true);
+      const reopened = delayed(41003);
+      reopened.welcome.resolve();
+      yield* after.open({ machine: stale ? old : moved, appKey });
+      const options = yield* reopened.started;
+      expect(options.addresses.get()).toEqual(moved.direct);
+      expect(options.machine).toEqual(moved);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(

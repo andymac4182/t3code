@@ -181,7 +181,12 @@ it.live(
         ],
       });
       yield* machines.reconcile(catalog("original"), true);
+      const resumed = yield* machines.open({
+        ...saved,
+        machine: { ...saved.machine, direct: [] },
+      });
       const original = yield* open();
+      expect(resumed).toMatchObject({ type: "open", httpBaseUrl: original });
       const refused = yield* machines.open({ ...saved, inviteSecret: refusedInvite });
       expect(refused.type === "failed" && refused.failure).toBe("link-invalid");
       expect(yield* open()).toBe(original);

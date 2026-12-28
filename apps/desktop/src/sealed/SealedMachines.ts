@@ -77,14 +77,17 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
 
   const start = (
     state: Machine,
-    { machine, inviteSecret }: OpenSealedMachineInput,
+    { machine: requested, inviteSecret }: OpenSealedMachineInput,
     appKey: string,
     owner: AbortSignal | undefined,
   ) => {
-    const key = id(machine);
+    const key = id(requested);
     const kept = ticketsOf(tickets, key);
     const slot = inviteSecret === undefined ? "pending" : "link";
-    const directOnly = machine.hostname === "";
+    const directOnly = requested.hostname === "";
+    // An old renderer can still know the saved app key after the link's addresses change.
+    const saved = directOnly && slot === "pending" ? registered?.get(key)?.direct : undefined;
+    const machine = saved === undefined ? requested : { ...requested, direct: saved };
     const known = addressesOf(
       addresses,
       key,
