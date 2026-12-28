@@ -87,7 +87,9 @@ export class ConnectionRegistrationStore extends Context.Service<
       readonly entry: (
         environmentId: EnvironmentId,
       ) => Effect.Effect<ConnectionCatalogEntry | undefined, ConnectionPersistenceError>;
-      readonly signOut: (generation: number) => Effect.Effect<
+      readonly signOut: (
+        generation: number,
+      ) => Effect.Effect<
         { readonly generation: number; readonly affected: ReadonlyArray<EnvironmentId> },
         ConnectionPersistenceError
       >;

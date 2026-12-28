@@ -881,82 +881,92 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         ),
       signOut: Effect.fn("Persistence.ConnectionRegistrationStore.signOut")(function* (generation) {
         let affected: ReadonlyArray<EnvironmentId> = [];
-        const { catalog, changed } = yield* lock.withPermits(1)(
-          transact((document) => {
-            if ((document.relayGeneration ?? 0) !== generation) return undefined;
-            const result = signOutOfCatalog(document);
-            affected = result.affected;
-            return result.catalog;
-          }),
-        ).pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
+        const { catalog, changed } = yield* lock
+          .withPermits(1)(
+            transact((document) => {
+              if ((document.relayGeneration ?? 0) !== generation) return undefined;
+              const result = signOutOfCatalog(document);
+              affected = result.affected;
+              return result.catalog;
+            }),
+          )
+          .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
         return { generation: catalog.relayGeneration ?? 0, affected: changed ? affected : [] };
       }),
     },
     register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
       function (registration, routes, claim, guard) {
         const id = registration.target.environmentId;
-        return lock.withPermits(1)(
-          transact((document) => {
-            if (guard !== undefined) {
-              const generation = guard.adopt ?? guard.pairingGeneration;
-              if (generation !== undefined && (document.relayGeneration ?? 0) !== generation) {
-                return undefined;
+        return lock
+          .withPermits(1)(
+            transact((document) => {
+              if (guard !== undefined) {
+                const generation = guard.adopt ?? guard.pairingGeneration;
+                if (generation !== undefined && (document.relayGeneration ?? 0) !== generation) {
+                  return undefined;
+                }
+                if (
+                  guard.adopt !== undefined &&
+                  (guard.expected.length !== 0 || document.removedEnvironmentIds?.includes(id))
+                ) {
+                  return undefined;
+                }
+                if (!catalogMatchesRoutes(document, id, guard.expected)) return undefined;
               }
-              if (
-                guard.adopt !== undefined &&
-                (guard.expected.length !== 0 || document.removedEnvironmentIds?.includes(id))
-              ) {
-                return undefined;
-              }
-              if (!catalogMatchesRoutes(document, id, guard.expected)) return undefined;
-            }
-            return registerConnectionInCatalog(document, registration, routes);
-          }, claim),
-        ).pipe(
-          Effect.map(({ changed }) => changed),
-          Effect.mapError((cause) => persistenceError("register-connection", cause)),
-        );
+              return registerConnectionInCatalog(document, registration, routes);
+            }, claim),
+          )
+          .pipe(
+            Effect.map(({ changed }) => changed),
+            Effect.mapError((cause) => persistenceError("register-connection", cause)),
+          );
       },
     ),
     setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
       function* (id, routes, guard) {
-        const { changed } = yield* lock.withPermits(1)(
-          transact((document) => {
-            if (guard && !catalogMatchesRoutes(document, id, guard.expected)) return undefined;
-            const next = setRoutesInCatalog(document, id, routes);
-            return guard?.reorder ? setLastConnectedRouteInCatalog(next, id, null) : next;
-          }),
-        ).pipe(Effect.mapError((cause) => persistenceError("set-connection-routes", cause)));
+        const { changed } = yield* lock
+          .withPermits(1)(
+            transact((document) => {
+              if (guard && !catalogMatchesRoutes(document, id, guard.expected)) return undefined;
+              const next = setRoutesInCatalog(document, id, routes);
+              return guard?.reorder ? setLastConnectedRouteInCatalog(next, id, null) : next;
+            }),
+          )
+          .pipe(Effect.mapError((cause) => persistenceError("set-connection-routes", cause)));
         if (!changed) {
           return yield* persistenceError("set-connection-routes", "Concurrent catalog updates");
         }
       },
     ),
     remove: Effect.fn("Persistence.ConnectionRegistrationStore.remove")(function* (id, options) {
-      const { changed } = yield* lock.withPermits(1)(
-        transact((document) => {
-          if (options?.expected && !catalogMatchesRoutes(document, id, options.expected)) {
-            return undefined;
-          }
-          return removeConnectionFromCatalog(document, id, options);
-        }),
-      ).pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
+      const { changed } = yield* lock
+        .withPermits(1)(
+          transact((document) => {
+            if (options?.expected && !catalogMatchesRoutes(document, id, options.expected)) {
+              return undefined;
+            }
+            return removeConnectionFromCatalog(document, id, options);
+          }),
+        )
+        .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
       if (!changed) {
         return yield* persistenceError("remove-connection", "Concurrent catalog updates");
       }
     }),
   };
   const applyServerUpdate: CatalogStore["applyServerUpdate"] = (environmentId, report) =>
-    lock.withPermits(1)(
-      transact((document) => applyServerUpdateInCatalog(document, environmentId, report)),
-    ).pipe(
-      Effect.map(
-        ({ changed, catalog }) =>
-          changed ||
-          ("routes" in report && catalogMatchesRoutes(catalog, environmentId, report.routes)),
-      ),
-      Effect.mapError((cause) => persistenceError("set-connection-routes", cause)),
-    );
+    lock
+      .withPermits(1)(
+        transact((document) => applyServerUpdateInCatalog(document, environmentId, report)),
+      )
+      .pipe(
+        Effect.map(
+          ({ changed, catalog }) =>
+            changed ||
+            ("routes" in report && catalogMatchesRoutes(catalog, environmentId, report.routes)),
+        ),
+        Effect.mapError((cause) => persistenceError("set-connection-routes", cause)),
+      );
   const credentials = CredentialStore.make({
     get: (connectionId, key) =>
       readStored.pipe(
@@ -1018,17 +1028,19 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   });
 
   const removeRemoteToken = (environmentId: EnvironmentId, expected?: string) =>
-    lock.withPermits(1)(
-      transact((document) => {
-        const remoteDpopTokens = document.remoteDpopTokens.filter(
-          (token) =>
-            token.environmentId !== environmentId ||
-            (expected !== undefined && token.accessToken !== expected),
-        );
-        if (remoteDpopTokens.length === document.remoteDpopTokens.length) return undefined;
-        return { ...document, remoteDpopTokens };
-      }),
-    ).pipe(Effect.map(({ changed }) => changed));
+    lock
+      .withPermits(1)(
+        transact((document) => {
+          const remoteDpopTokens = document.remoteDpopTokens.filter(
+            (token) =>
+              token.environmentId !== environmentId ||
+              (expected !== undefined && token.accessToken !== expected),
+          );
+          if (remoteDpopTokens.length === document.remoteDpopTokens.length) return undefined;
+          return { ...document, remoteDpopTokens };
+        }),
+      )
+      .pipe(Effect.map(({ changed }) => changed));
   const remoteTokens = TokenStore.make({
     get: (environmentId) =>
       read.pipe(

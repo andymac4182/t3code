@@ -1948,7 +1948,7 @@ const make = Effect.gen(function* () {
   const materializeSettingsSecrets = Effect.fn("serverSettings.materializeSettingsSecrets")(
     function* (
       settings: ServerSettings,
-      store = secretStore,
+      store: ServerSecretStore.ServerSecretStore["Service"] = secretStore,
     ): Effect.fn.Return<ServerSettings, ServerSettingsError> {
       const storedSecrets = new Map<string, string>();
       const pending = new Map<string, SettingsSecret>();
@@ -2214,7 +2214,7 @@ const make = Effect.gen(function* () {
           Effect.flatMap((session) => applySecretBatch(locked, session, changes)),
         );
 
-  const applySecretBatch = (
+  const applySecretBatch = Effect.fn("applySecretBatch")((
     locked: SettingsLock,
     session: PinnedSecrets,
     changes: ReadonlyArray<SecretChange>,
@@ -2278,7 +2278,7 @@ const make = Effect.gen(function* () {
       Effect.tapError(() => rollback),
       Effect.as(rollback),
     );
-  };
+  });
 
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,

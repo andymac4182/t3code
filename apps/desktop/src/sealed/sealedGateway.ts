@@ -463,8 +463,7 @@ export async function openSealedGateway(
       stop.abort();
       start.resolve();
     };
-    const live = () =>
-      !stop.signal.aborted && lanes.get(lane) === opening && timeLeft(pending) > 0;
+    const live = () => !stop.signal.aborted && lanes.get(lane) === opening && timeLeft(pending) > 0;
     const result = start.promise.then(async () => {
       clearTimeout(timer);
       if (!live()) return;
