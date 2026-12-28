@@ -202,11 +202,13 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
   );
   NodeModule.syncBuiltinESMExports();
   const tickets: string[] = [];
+  const updated = Promise.withResolvers<void>();
   const addresses = {
     get: () => fixed,
     put: (at: readonly string[]) => {
       if (fixed.join() === at.join()) return false;
       fixed = [...at];
+      updated.resolve();
       return true;
     },
   };
@@ -235,7 +237,16 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
     await opening;
     return lane;
   };
-  return { ...gateway, tickets, addresses, ask: () => read(gateway.port), closed, pair, listener };
+  return {
+    ...gateway,
+    tickets,
+    addresses,
+    updated: updated.promise,
+    ask: () => read(gateway.port),
+    closed,
+    pair,
+    listener,
+  };
 }
 
 export function read(port: number) {

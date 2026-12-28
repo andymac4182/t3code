@@ -483,6 +483,13 @@ it.each([
     const received = NodeEvents.EventEmitter.once(app.listener, "request");
     const mutation = localRequest(app.port, "DELETE", "/change");
     await received;
+    // Another window can open after the list changes but before the old dial has closed.
+    const reopening = app.updated
+      .then(() => app.open())
+      .then(
+        () => "opened",
+        () => "failed",
+      );
     const httpFirst = first === "requests";
     const [winner, waiting] = httpFirst ? [requests, sockets] : [sockets, requests];
     const updated = retained ? [direct.address, added.address] : [added.address];
@@ -503,6 +510,7 @@ it.each([
       next.admit();
     }
     NodeAssert.equal(await opening, "opened");
+    NodeAssert.equal(await reopening, "opened");
     NodeAssert.equal(await mutation.status, 200);
     NodeAssert.equal(await socket.message, "direct");
     const calls = httpFirst
@@ -515,6 +523,31 @@ it.each([
     NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
   },
 );
+
+it("a read redirected to the new fixed address stops if that dial fails", async () => {
+  setup();
+  const direct = await peer("direct");
+  const replacement = await peer("direct");
+  const app = await client("", true, [direct.address]);
+  const original = await app.pair(direct);
+  const socket = upgrade(app.port);
+  const sockets = await direct.connect();
+  original.drop();
+  await app.closed[0];
+  const read = localRequest(app.port, "GET", "/pending");
+  const waiting = await direct.connect();
+  waiting.welcome();
+  sockets.welcome({ direct: [replacement.address] });
+  sockets.admit();
+  NodeAssert.equal(await socket.message, "direct");
+  await waiting.closed;
+  const retry = await replacement.next();
+  retry.drop();
+  NodeAssert.equal(await Promise.race([read.status, replacement.next()]), 502);
+  NodeAssert.equal(replacement.attempts(), 1);
+  NodeAssert.deepEqual(replacement.submitted, []);
+  NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket"]);
+});
 
 it("a saved direct-only desktop starts when the first admission replaces the other dial", async () => {
   setup();

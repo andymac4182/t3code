@@ -40,10 +40,16 @@ const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 type Lane = "sockets" | "requests";
 const LANES: readonly Lane[] = ["sockets", "requests"];
 
-interface Session {
-  readonly streams: Set<NodeHttp2.ClientHttp2Stream>;
+interface Opening {
+  readonly way: Promise<Way>;
+  /** A later caller can join this dial after a sibling has changed the address list. */
+  readonly fixedRevision: number;
   /** Discovery and competing dials stop when the lane changes, even if streams still drain. */
   readonly probes: AbortController;
+}
+
+interface Session {
+  readonly streams: Set<NodeHttp2.ClientHttp2Stream>;
   /** Opening waits for welcome, upgrades for SETTINGS. Retirement wakes either waiter. */
   readonly ready: PromiseWithResolvers<void>;
   retired: boolean;
@@ -109,7 +115,7 @@ export async function openSealedGateway(
   let fixedRevision = 0;
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
-  const lanes = new Map<Lane, Promise<Way>>();
+  const lanes = new Map<Lane, Opening>();
   /** All that are open, and what each still carries. */
   const sessions = new Map<NodeHttp2.ClientHttp2Session, Session>();
   /** What the machine opened for this app, and the network it is on then. */
@@ -248,12 +254,13 @@ export async function openSealedGateway(
     return !direct;
   };
 
-  const forget = (lane: Lane, opening: Promise<Way>) => {
+  const forget = (lane: Lane, opening: Opening) => {
+    opening.probes.abort();
     if (lanes.get(lane) === opening) lanes.delete(lane);
   };
 
   /** Check and install together so a stale candidate never retires a live lane. */
-  const use = (lane: Lane, opening: Promise<Way>, way: Way, probes = new AbortController()) => {
+  const use = (lane: Lane, opening: Opening, way: Way) => {
     const { http, welcomed } = way.connection;
     if (closed || http.destroyed || http.closed || way.candidate?.current() === false) {
       http.destroy();
@@ -262,7 +269,6 @@ export async function openSealedGateway(
     lanes.set(lane, opening);
     const session: Session = {
       streams: new Set(),
-      probes,
       ready: Promise.withResolvers<void>(),
       retired: false,
       unpacks: false,
@@ -282,7 +288,6 @@ export async function openSealedGateway(
     }, wake);
     const lost = () => {
       forget(lane, opening);
-      probes.abort();
       wake();
     };
     http.once("close", () => {
@@ -310,17 +315,22 @@ export async function openSealedGateway(
    * What is under way on the old connection ends there, and nothing is cut off for this. So a
    * window's socket moves when it next opens, which it does after every change of network.
    */
-  const improve = (lane: Lane, current: Promise<Way>, better: Way) => {
-    current.then(
+  const improve = (lane: Lane, current: Opening, better: Way) => {
+    current.way.then(
       (old) => {
         if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
-        if (!use(lane, Promise.resolve(better), better)) return;
+        const replacement = {
+          way: Promise.resolve(better),
+          fixedRevision,
+          probes: new AbortController(),
+        };
+        if (!use(lane, replacement, better)) return;
+        current.probes.abort();
         // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
         const { http } = old.connection;
         const session = sessions.get(http);
         if (!session) return;
         session.retired = true;
-        session.probes.abort();
         session.ready.resolve();
         if (session.streams.size === 0) http.close();
       },
@@ -328,28 +338,28 @@ export async function openSealedGateway(
     );
   };
 
-  const open = (lane: Lane, warmOther = true): Promise<Way> => {
-    if (closed) return Promise.reject(new SealedConnectionError("unreachable"));
+  const open = (lane: Lane, warmOther = true): Opening => {
+    if (closed) throw new SealedConnectionError("unreachable");
     const current = lanes.get(lane);
     if (current !== undefined) return current;
     const probes = new AbortController();
-    const opening = openBestWay(
-      known(lane),
-      () => directAddresses(probes.signal),
-      (better) => improve(lane, opening, better),
-      serverFirst(),
-    ).then((way) => {
-      if (!use(lane, opening, way, probes)) throw new SealedConnectionError("unreachable");
-      return way;
-    });
+    const opening: Opening = {
+      fixedRevision,
+      probes,
+      way: openBestWay(
+        known(lane),
+        () => directAddresses(probes.signal),
+        (better) => improve(lane, opening, better),
+        serverFirst(),
+      ).then((way) => {
+        if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
+        return way;
+      }),
+    };
     lanes.set(lane, opening);
-    opening.catch(() => {
-      probes.abort();
-      forget(lane, opening);
-    });
+    opening.way.catch(() => forget(lane, opening));
     // A window that comes back wants both, and two at once cost no more time than one.
-    if (warmOther && invite === undefined)
-      void open(lane === "sockets" ? "requests" : "sockets", false).catch(() => {});
+    if (warmOther && invite === undefined) open(lane === "sockets" ? "requests" : "sockets", false);
     return opening;
   };
 
@@ -362,13 +372,12 @@ export async function openSealedGateway(
       readonly read?: boolean;
     },
   ) => {
-    const revision = fixedRevision;
     let opening = open(lane);
     let retried = false;
     for (;;) {
       let way: Way;
       try {
-        way = await opening;
+        way = await opening.way;
         const { http, welcomed } = way.connection;
         if (!caller || lane === "sockets") await sessions.get(http)?.ready.promise;
         if (closed) throw new SealedConnectionError("unreachable");
@@ -378,17 +387,16 @@ export async function openSealedGateway(
           continue;
         }
         if (!caller) return welcomed;
-        if (
-          !current ||
-          http.closed ||
-          http.destroyed ||
-          (lane === "sockets" && !http.remoteSettings.enableConnectProtocol)
-        )
+        if (http.closed || http.destroyed) {
+          forget(lane, opening);
+          throw new SealedConnectionError("unreachable");
+        }
+        if (!current || (lane === "sockets" && !http.remoteSettings.enableConnectProtocol))
           throw new SealedConnectionError("unreachable");
       } catch (error) {
         // A sibling can replace the only fixed address while this dial awaits admission.
         // Only reads may otherwise try again. Both paths share one attempt before submission.
-        const changed = options.machine.hostname === "" && revision !== fixedRevision;
+        const changed = options.machine.hostname === "" && opening.fixedRevision !== fixedRevision;
         if (
           closed ||
           retried ||
@@ -412,7 +420,7 @@ export async function openSealedGateway(
       LANES.map(async (lane) => {
         const opening = lanes.get(lane);
         if (!opening) return;
-        const way = await opening.catch(() => undefined);
+        const way = await opening.way.catch(() => undefined);
         if (
           closed ||
           lanes.get(lane) !== opening ||
@@ -422,11 +430,9 @@ export async function openSealedGateway(
           serverFirst()
         )
           return;
-        const session = sessions.get(way.connection.http);
-        if (!session) return;
         const better = await openDirectWay(
           known(lane),
-          directAddresses(session.probes.signal),
+          directAddresses(opening.probes.signal),
         ).catch(() => undefined);
         if (better !== undefined) improve(lane, opening, better);
       }),
@@ -435,7 +441,8 @@ export async function openSealedGateway(
   /** Ask over a connection of its own, because one that is open has asked on another network. */
   const askForDirect = async (network: Network) => {
     const opening = lanes.get("requests");
-    const byServer = await opening?.catch(() => undefined);
+    if (!opening) return;
+    const byServer = await opening.way.catch(() => undefined);
     if (!byServer || byServer.direct) return;
     if (invite !== undefined) await byServer.connection.welcomed;
     if (
@@ -446,9 +453,7 @@ export async function openSealedGateway(
       lanes.get("requests") !== opening
     )
       return;
-    const session = sessions.get(byServer.connection.http);
-    if (!session) return;
-    const signal = AbortSignal.any([network.signal, session.probes.signal]);
+    const signal = AbortSignal.any([network.signal, opening.probes.signal]);
     const discovery = await openSealedConnection(known("requests", signal));
     try {
       const said = await discovery.welcomed;
