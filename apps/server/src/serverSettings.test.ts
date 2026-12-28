@@ -1841,6 +1841,72 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("keeps both MCP values when a rename temporarily loses its copy source", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      let source: string | undefined;
+      let reads = 0;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        readFile: (file) =>
+          Effect.gen(function* () {
+            // The load sees the reference. Only the subsequent copy loses its directory.
+            if (file !== source || ++reads !== 2) return yield* fs.readFile(file);
+            const directory = path.dirname(file);
+            const parked = directory + ".parked";
+            yield* fs.rename(directory, parked);
+            return yield* fs
+              .readFile(file)
+              .pipe(Effect.ensuring(fs.rename(parked, directory).pipe(Effect.orDie)));
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath, secretsDir } = yield* ServerConfig.ServerConfig;
+        const server = (value: string) => ({
+          enabled: true,
+          transport: {
+            type: "stdio" as const,
+            command: "fixture",
+            args: [],
+            env: [
+              {
+                name: "TOKEN",
+                value,
+                sensitive: true,
+                ...(value
+                  ? {}
+                  : { valueRedacted: true, storedAs: { server: "from", variable: "TOKEN" } }),
+              },
+            ],
+          },
+        });
+        yield* service.updateSettings({
+          mcpServers: { from: server("original"), to: server("existing") },
+        });
+        const original = yield* fs.readFileString(settingsPath);
+        for (const name of yield* fs.readDirectory(secretsDir)) {
+          const file = path.join(secretsDir, name);
+          if ((yield* fs.readFileString(file)) === "original") source = file;
+        }
+        const rename = service.updateSettings({ mcpServers: { from: null, to: server("") } });
+        assert.equal((yield* Effect.flip(rename)).operation, "read-secret");
+        assert.equal(reads, 2);
+        assert.equal(yield* fs.readFileString(settingsPath), original);
+        const values = yield* Effect.forEach(yield* fs.readDirectory(secretsDir), (name) =>
+          fs.readFileString(path.join(secretsDir, name)),
+        );
+        assert.sameMembers(values, ["original", "existing"]);
+        const saved = (yield* rename).mcpServers.to?.transport;
+        assert.equal(saved?.type === "stdio" ? saved.env[0]?.value : undefined, "original");
+      }).pipe(
+        Effect.provide(layerServerSettingsWithSecrets()),
+        Effect.provideService(FileSystem.FileSystem, racingFs),
+      );
+    }),
+  );
+
   it.effect("sets one MCP server in a project's overrides and keeps the rest of the entry", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
@@ -2051,16 +2117,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isTrue(Option.isNone(yield* secrets.get("bitbucket-access-token")));
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
-  it.effect.each(["read-secret", "write-secret"] as const)(
+  it.effect.each(["read-secret", "write-secret", "missing-source"] as const)(
     "keeps the original document after a failed legacy secret copy (%s)",
-    (operation) =>
+    (failure) =>
       Effect.gen(function* () {
+        const operation = failure === "missing-source" ? "read-secret" : failure;
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const name = (field: string) =>
           sourceControlHostSecretName({ kind: "bitbucket", field, serverHost: null });
         const denied = PlatformError.systemError({
-          _tag: "PermissionDenied",
+          _tag: failure === "missing-source" ? "NotFound" : "PermissionDenied",
           module: "FileSystem",
           method: operation === "read-secret" ? "readFile" : "rename",
         });
@@ -2192,16 +2259,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         yield* fs.makeDirectory(path.join(second, "secrets"), { recursive: true });
         if (moved === "link") yield* fs.symlink(first, link);
         if (moved === "detached secrets") yield* fs.makeDirectory(path.dirname(parked));
-        const readSecrets = Effect.fnUntraced(function* (root: string) {
+        const readSecrets = Effect.fnUntraced(function* (root: string, duringSave = false) {
           const directory = path.join(root, "secrets");
           const values: Record<string, string> = {};
           for (const file of yield* fs.readDirectory(directory)) {
+            if (duringSave && file === ".settings-undo") continue;
             values[file] = yield* fs.readFileString(path.join(directory, file));
           }
           return values;
         });
         let armed = false;
         let protectedByOs = false;
+        let edited: string | undefined;
         const independent: Record<string, string> = {};
         const racingFs = FileSystem.FileSystem.of({
           ...fs,
@@ -2213,7 +2282,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                 options.directory === first
               ) {
                 armed = false;
-                const staged = yield* readSecrets(first);
+                const staged = yield* readSecrets(first, true);
                 assert.sameMembers(Object.values(staged), ["staged", "added"]);
                 for (const file of Object.keys(staged)) {
                   independent[file] = "independent";
@@ -2232,6 +2301,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                     return yield* result.failure;
                   }
                   yield* fs.rename(replacement, source);
+                  if (moved === "secrets") {
+                    edited = Object.keys(staged).find((file) => staged[file] === "staged")!;
+                    yield* fs.writeFileString(path.join(parked, edited), "later edit");
+                  }
                 }
               }
               return yield* fs.makeTempDirectory(options);
@@ -2281,12 +2354,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           assert.isFalse(armed);
           assert.equal(error.operation, "write-file");
           if (moved !== "link" && !protectedByOs) {
+            const restart = ServerSettingsModule.ServerSettingsService.use((restarted) => {
+              assert.notEqual(restarted, service);
+              return restarted.getSettings;
+            }).pipe(Effect.provide(Layer.fresh(layerServerSettingsWithSecrets(base))));
             assert.deepEqual(yield* readSecrets(first), independent);
+            if (edited !== undefined) expected[edited] = "later edit";
             if (moved === "detached secrets") {
               assert.include(error.message, "Restore the original");
+              const guard = yield* fs.readFileString(path.join(first, ".settings-rollback"));
+              assert.equal(
+                guard,
+                (yield* fs.readFileString(path.join(parked, ".settings-undo"))).split("\n")[0],
+              );
+              assert.isTrue(/^t3-settings-undo-v1(?::-?\d+){4}$/.test(guard));
+              assert.include((yield* Effect.flip(restart)).message, "Restore the original");
               assert.include(
                 (yield* Effect.flip(service.getSettings)).message,
-                "before restarting",
+                "Restore the original",
               );
               assert.isTrue(
                 yield* Effect.isFailure(service.updateSettings({ defaultAutoPull: true })),
@@ -2301,9 +2386,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             yield* fs.rename(source, replacement);
             yield* fs.rename(parked, source);
             if (moved === "detached secrets") {
+              const fresh = yield* restart;
+              assert.equal(
+                fresh.providerInstances[ProviderInstanceId.make("codex_swap")]?.environment?.[0]
+                  ?.value,
+                "previous",
+              );
               const restored = yield* service.getSettings;
               const instance = restored.providerInstances[ProviderInstanceId.make("codex_swap")];
               assert.equal(instance?.environment?.[0]?.value, "previous");
+              assert.isFalse(yield* fs.exists(path.join(first, ".settings-rollback")));
             }
           }
           assert.deepEqual(yield* readSecrets(first), expected);
@@ -2315,6 +2407,205 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           Effect.provideService(FileSystem.FileSystem, racingFs),
         );
       }),
+  );
+
+  it.effect.each(["write", "publish", "remove"] as const)(
+    "leaves a replacement store untouched during a secret %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-secret-mutation-" }),
+        );
+        const directory = path.join(base, "userdata", "secrets");
+        const name =
+          sourceControlHostSecretName({
+            kind: "bitbucket",
+            field: "accessToken",
+            serverHost: null,
+          }) + ".bin";
+        const target = path.join(directory, name);
+        const parked = directory + ".old";
+        let armed = false;
+        const swap = (step: typeof operation) =>
+          Effect.gen(function* () {
+            if (!armed || step !== operation) return;
+            armed = false;
+            yield* fs.rename(directory, parked);
+            yield* fs.makeDirectory(directory);
+            yield* fs.writeFileString(target, "independent");
+          });
+        const racingFs = FileSystem.FileSystem.of({
+          ...fs,
+          writeFile: (file, bytes, options) =>
+            (path.dirname(file).startsWith(directory) &&
+            new TextDecoder().decode(bytes) === "staged"
+              ? swap("write")
+              : Effect.void
+            ).pipe(Effect.andThen(fs.writeFile(file, bytes, options))),
+          rename: (from, to) =>
+            (to === target ? swap("publish") : from === target ? swap("remove") : Effect.void).pipe(
+              Effect.andThen(fs.rename(from, to)),
+            ),
+          remove: (file, options) =>
+            (file === target ? swap("remove") : Effect.void).pipe(
+              Effect.andThen(fs.remove(file, options)),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const update = (accessToken: string) =>
+            service.updateSettings({ sourceControlHosts: { bitbucket: { accessToken } } });
+          yield* update("previous");
+          const original = yield* fs.readFileString(settingsPath);
+          armed = true;
+          assert.isTrue(yield* Effect.isFailure(update(operation === "remove" ? "" : "staged")));
+          assert.isFalse(armed);
+          assert.equal(yield* fs.readFileString(target), "independent");
+          assert.equal(yield* fs.readFileString(path.join(parked, name)), "previous");
+          assert.deepEqual(yield* fs.readDirectory(directory), [name]);
+          assert.deepEqual(yield* fs.readDirectory(parked), [name]);
+          assert.equal(yield* fs.readFileString(settingsPath), original);
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets(base)),
+          Effect.provideService(FileSystem.FileSystem, racingFs),
+        );
+      }),
+  );
+
+  it.effect.each(["rollback", "cleanup"] as const)(
+    "recovers interrupted %s after an inline migration and edit share a lock",
+    (interruption) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-undo-" }));
+        const userdata = path.join(base, "userdata");
+        const file = path.join(userdata, "settings.json");
+        const secrets = path.join(userdata, "secrets");
+        const undo = path.join(secrets, ".settings-undo");
+        const patch = (accessToken: string) => ({
+          sourceControlHosts: { bitbucket: { accessToken } },
+        });
+        yield* fs.makeDirectory(userdata);
+        yield* fs.writeFileString(file, JSON.stringify(patch("migrated")));
+        const denied = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "rename",
+        });
+        let documents = 0;
+        let interrupted = false;
+        const failing = FileSystem.FileSystem.of({
+          ...fs,
+          rename: (from, to) =>
+            Effect.gen(function* () {
+              if (to === file) {
+                documents++;
+                if (documents === 2 && interruption === "rollback") return yield* denied;
+              }
+              if (
+                interruption === "cleanup" ? from === undo : documents === 2 && to.endsWith(".bin")
+              ) {
+                interrupted = true;
+                return yield* denied;
+              }
+              return yield* fs.rename(from, to);
+            }),
+        });
+        const edit = yield* ServerSettingsModule.ServerSettingsService.use((service) =>
+          service.updateSettings(patch("edited")),
+        ).pipe(
+          Effect.provide(layerServerSettingsWithSecrets(base)),
+          Effect.provideService(FileSystem.FileSystem, failing),
+          Effect.result,
+        );
+        assert.equal(edit._tag, interruption === "rollback" ? "Failure" : "Success");
+        assert.isTrue(interrupted);
+        assert.equal(documents, 2);
+        const saved = yield* fs.readFileString(file);
+        assert.notInclude(saved, "migrated");
+        assert.notInclude(saved, "edited");
+        const read = ServerSettingsModule.ServerSettingsService.use(
+          (service) => service.getSettings,
+        ).pipe(Effect.provide(Layer.fresh(layerServerSettingsWithSecrets(base))));
+        const record = yield* fs.readFileString(undo);
+        yield* fs.writeFileString(undo, "");
+        assert.include((yield* Effect.flip(read)).message, "Restore the original");
+        assert.equal(yield* fs.readFileString(undo), "");
+        yield* fs.writeFileString(undo, record);
+        if (interruption === "rollback") {
+          yield* fs.rename(file, file + ".original");
+          yield* fs.writeFileString(file, saved);
+          assert.include((yield* Effect.flip(read)).message, "Restore the original");
+          assert.equal(yield* fs.readFileString(undo), record);
+          yield* fs.rename(file + ".original", file);
+        }
+        assert.equal(
+          (yield* read).sourceControlHosts.bitbucket?.accessToken,
+          interruption === "rollback" ? "migrated" : "edited",
+        );
+        assert.isFalse(yield* fs.exists(undo));
+        assert.equal(yield* fs.readFileString(file), saved);
+      }),
+  );
+
+  it.effect("rechecks the secrets directory before a Windows settings rename retry", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const blocked = yield* Deferred.make<void>();
+      const busy = PlatformError.systemError({
+        _tag: "Busy",
+        module: "FileSystem",
+        method: "rename",
+        cause: { code: "EBUSY" },
+      });
+      let target: string | undefined;
+      let attempts = 0;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        rename: (from, to) =>
+          Effect.suspend(() =>
+            to === target && ++attempts === 1
+              ? Deferred.succeed(blocked, undefined).pipe(Effect.andThen(Effect.fail(busy)))
+              : fs.rename(from, to),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath, secretsDir } = yield* ServerConfig.ServerConfig;
+        const save = (accessToken: string) =>
+          service.updateSettings({ sourceControlHosts: { bitbucket: { accessToken } } });
+        yield* save("previous");
+        const original = yield* fs.readFileString(settingsPath);
+        const name =
+          sourceControlHostSecretName({
+            kind: "bitbucket",
+            field: "accessToken",
+            serverHost: null,
+          }) + ".bin";
+        target = yield* fs.realPath(settingsPath);
+        const writer = yield* save("staged").pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(blocked);
+        const parked = secretsDir + ".old";
+        yield* fs.rename(secretsDir, parked);
+        yield* fs.makeDirectory(secretsDir);
+        yield* fs.writeFileString(path.join(secretsDir, name), "independent");
+        yield* TestClock.adjust("100 millis");
+        assert.equal((yield* Fiber.join(writer))._tag, "Failure");
+        assert.equal(attempts, 1);
+        assert.equal(yield* fs.readFileString(settingsPath), original);
+        assert.equal(yield* fs.readFileString(path.join(parked, name)), "previous");
+        assert.equal(yield* fs.readFileString(path.join(secretsDir, name)), "independent");
+      }).pipe(
+        Effect.provide(layerServerSettingsWithSecrets()),
+        Effect.provideService(FileSystem.FileSystem, racingFs),
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+    }),
   );
 
   it.effect("rolls back provider secret changes when the settings file commit fails", () =>
