@@ -1505,6 +1505,64 @@ describe("CloudManagedEndpointRuntime", () => {
       }),
     );
 
+    it.effect(
+      "launches with the selected direct listener only while sealed connections are enabled",
+      () =>
+        Effect.gen(function* () {
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const fixture = yield* makeTransportSpawner();
+          const runtime = yield* buildCloudManagedEndpointRuntime(
+            fixture.spawner,
+            layerRelayClientAvailable,
+            unusedHttpClient,
+            emptySecretStoreLayer,
+            {
+              T3CODE_RELAY_CONNECTOR_PATH: process.execPath,
+              RELAY_CONNECTOR_DIRECT: "127.0.0.1:1",
+              RELAY_CONNECTOR_SEALED: "on",
+              RELAY_CONNECTOR_SEALED_ORIGIN: "127.0.0.1:2",
+            },
+          );
+          yield* runtime.applyConfig(relayConfig);
+          const next = Queue.take(fixture.started).pipe(
+            Effect.map((index) => fixture.spawned[index]?.options.env),
+          );
+          expect(yield* next).toMatchObject({
+            RELAY_CONNECTOR_SEALED: "only",
+            RELAY_CONNECTOR_DIRECT: "ask",
+          });
+          expect(fixture.spawned[0]?.args).toEqual(["connector"]);
+          yield* settings.updateSettings({ sealedConnectionsListen: "[::1]:7443" });
+          expect((yield* next)?.RELAY_CONNECTOR_DIRECT).toBe("[::1]:7443");
+          yield* settings.updateSettings({ sealedConnectionsListen: "" });
+          expect((yield* next)?.RELAY_CONNECTOR_DIRECT).toBeUndefined();
+          yield* settings.updateSettings({
+            sealedConnections: "on",
+            sealedConnectionsListen: "ask",
+          });
+          expect(yield* next).toMatchObject({
+            RELAY_CONNECTOR_SEALED: "on",
+            RELAY_CONNECTOR_DIRECT: "ask",
+          });
+          yield* settings.updateSettings({ sealedConnections: "off" });
+          const off = yield* next;
+          expect(off?.RELAY_CONNECTOR_DIRECT).toBeUndefined();
+          expect(off?.RELAY_CONNECTOR_SEALED).toBeUndefined();
+          expect(off?.RELAY_CONNECTOR_SEALED_ORIGIN).toBeUndefined();
+        }).pipe(
+          Effect.provide(
+            SealedConnections.layerChoice.pipe(
+              Layer.provideMerge(
+                ServerSettings.layerTest({
+                  sealedConnections: "only",
+                  sealedConnectionsListen: "ask",
+                }),
+              ),
+            ),
+          ),
+        ),
+    );
+
     const makeSealedRuntime = Effect.fnUntraced(function* (
       initial: SealedChoice | null,
       failSpawn?: number,

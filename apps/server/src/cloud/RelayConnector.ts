@@ -113,29 +113,31 @@ export const command = (input: {
   readonly env: NodeJS.ProcessEnv;
   readonly forceKillAfter: Duration.Input;
   readonly sealed: SealedStart;
-}) =>
-  ChildProcess.make(input.executablePath, ["connector"], {
+}) => {
+  const env: NodeJS.ProcessEnv = {
+    ...input.env,
+    RELAY_CONNECTOR_TOKEN: input.token,
+    RELAY_CONNECTOR_STATE_DIR: input.stateDir,
+  };
+  // An inherited listener must not survive an opt-out. Windows folds environment key case.
+  for (const key of Object.keys(env)) {
+    if (/^RELAY_CONNECTOR_(?:DIRECT|SEALED|SEALED_ORIGIN)$/i.test(key)) delete env[key];
+  }
+  if (input.sealed.mode !== "off") {
+    env.RELAY_CONNECTOR_SEALED = input.sealed.mode;
+    env.RELAY_CONNECTOR_SEALED_ORIGIN = `127.0.0.1:${input.sealed.port}`;
+    if (input.sealed.listen !== null) env.RELAY_CONNECTOR_DIRECT = input.sealed.listen;
+  }
+  return ChildProcess.make(input.executablePath, ["connector"], {
     detached: false,
     forceKillAfter: input.forceKillAfter,
-    env: {
-      ...input.env,
-      RELAY_CONNECTOR_TOKEN: input.token,
-      RELAY_CONNECTOR_STATE_DIR: input.stateDir,
-      ...(input.sealed.mode === "off"
-        ? {}
-        : {
-            RELAY_CONNECTOR_SEALED: input.sealed.mode,
-            RELAY_CONNECTOR_SEALED_ORIGIN: `127.0.0.1:${input.sealed.port}`,
-            ...(input.sealed.listen === null
-              ? {}
-              : { RELAY_CONNECTOR_DIRECT: input.sealed.listen }),
-          }),
-    },
+    env,
     shell: false,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
+};
 
 /**
  * Keeps `report` current and calls the hooks as the connector reports. Untraced: it lasts as long
