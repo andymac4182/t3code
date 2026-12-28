@@ -65,6 +65,7 @@ import {
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
+import { acquireSettingsFileLock, SettingsFileLockError } from "./settingsFileLock.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
   readSecretFieldValues,
@@ -633,9 +634,11 @@ const makeSettingsFileReader = Effect.gen(function* () {
       }
       const file = decodeSettingsFile(raw, managed);
       rememberSealed(file.failure === undefined ? file.settings : undefined, order);
-      return file.failure === undefined
-        ? file
-        : { ...file, settings: { ...file.settings, ...lastSealed } };
+      return {
+        ...file,
+        raw,
+        settings: file.failure === undefined ? file.settings : { ...file.settings, ...lastSealed },
+      };
     }
     return yield* new ServerSettingsError({ settingsPath, operation: "read-file" });
   });
@@ -1270,6 +1273,12 @@ function foldLegacyProjectSettings(
   };
 }
 
+class SettingsWriteConflict extends ServerSettingsError {
+  override get message() {
+    return this.cause instanceof SettingsFileLockError ? this.cause.message : super.message;
+  }
+}
+
 const make = Effect.gen(function* () {
   const { settingsPath } = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
@@ -1300,77 +1309,63 @@ const make = Effect.gen(function* () {
   const emitChange = (settings: ServerSettings) =>
     PubSub.publish(changesPubSub, settings).pipe(Effect.andThen(notifyConnector));
 
-  const readConfigExists = fs.exists(settingsPath).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "check-exists",
-          cause,
-        }),
-    ),
+  const writeFailure = (cause: unknown) => {
+    const fields = { settingsPath, operation: "write-file" as const, cause };
+    return cause instanceof SettingsFileLockError && cause.reason !== "failed"
+      ? new SettingsWriteConflict(fields)
+      : new ServerSettingsError(fields);
+  };
+  const lockFile = acquireSettingsFileLock(settingsPath).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, pathService),
+    Effect.mapError(writeFailure),
   );
+  type SettingsLock = Effect.Success<typeof lockFile>;
 
-  const readRawConfig = fs.readFileString(settingsPath).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "read-file",
-          cause,
-        }),
-    ),
-  );
-
-  // The file before this write, parsed; only read when policy defaults need it.
-  const readStoredSettings = Effect.gen(function* () {
-    if (!(yield* readConfigExists)) return undefined;
-    const parsed = decodeSettingsFileJsonExit(yield* readRawConfig);
-    return Exit.isSuccess(parsed) ? parsed.value : undefined;
-  });
-
-  const writeSettingsAtomically = Effect.fnUntraced(
-    function* (
-      settings: ServerSettings,
-      skippedProviderInstances: SkippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES,
-    ) {
-      const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
-      const sparseSettings =
-        managed.keepStored === undefined
-          ? stripped
-          : managed.keepStored(stripped, settings, yield* readStoredSettings, (key) =>
-              ATOMIC_SETTINGS_KEYS.has(key),
-            );
-      const sparseSettingsJson =
-        skippedProviderInstances.ids.length === 0
-          ? yield* encodeServerSettingsJson(sparseSettings)
-          : yield* encodeUnknownJson(
-              restoreSkippedProviderInstances(
-                yield* encodeSparseServerSettings(sparseSettings),
-                skippedProviderInstances,
-              ),
-            );
-
-      return yield* writeFileStringAtomically({
-        filePath: settingsPath,
-        contents: `${sparseSettingsJson}\n`,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, pathService),
-      );
-    },
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "write-file",
-          cause,
-        }),
-    ),
-  );
+  const writeSettingsAtomically = Effect.fnUntraced(function* (
+    locked: SettingsLock,
+    raw: string | undefined,
+    settings: ServerSettings,
+    skippedProviderInstances: SkippedProviderInstances,
+  ) {
+    const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
+    const stored =
+      managed.keepStored && raw !== undefined ? decodeSettingsFileJsonExit(raw) : undefined;
+    const sparseSettings =
+      managed.keepStored === undefined
+        ? stripped
+        : managed.keepStored(
+            stripped,
+            settings,
+            stored && Exit.isSuccess(stored) ? stored.value : undefined,
+            (key) => ATOMIC_SETTINGS_KEYS.has(key),
+          );
+    const sparseSettingsJson =
+      skippedProviderInstances.ids.length === 0
+        ? yield* encodeServerSettingsJson(sparseSettings)
+        : yield* encodeUnknownJson(
+            restoreSkippedProviderInstances(
+              yield* encodeSparseServerSettings(sparseSettings),
+              skippedProviderInstances,
+            ),
+          );
+    const contents = `${sparseSettingsJson}\n`;
+    yield* writeFileStringAtomically({
+      filePath: locked.targetPath,
+      contents,
+      beforeRename: locked.assertUnchanged(raw),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, pathService),
+    );
+    return contents;
+  }, Effect.mapError(writeFailure));
 
   const moveInlineSettingsSecrets = Effect.fn("serverSettings.moveInlineSettingsSecrets")(
-    function* (settings: ServerSettings) {
+    function* (
+      settings: ServerSettings,
+      beforeMove: Effect.Effect<void, ServerSettingsError, Scope.Scope>,
+    ) {
       const pending: SettingsSecret[] = [];
       mapSettingsSecrets(settings, (secret) => {
         if (secret.kind === "field" && !secret.redacted && secret.value.length > 0) {
@@ -1378,6 +1373,7 @@ const make = Effect.gen(function* () {
         }
         return secret;
       });
+      if (pending.length > 0) yield* beforeMove;
       const moved = new Set<string>();
       for (const secret of pending) {
         const stored = yield* secretStore
@@ -1417,7 +1413,7 @@ const make = Effect.gen(function* () {
   );
 
   const settingsFile = yield* makeSettingsFileReader;
-  const loadSettingsFromDisk = Effect.gen(function* () {
+  const loadSettingsFromDisk = Effect.fnUntraced(function* (held?: SettingsLock) {
     let settings = managed.defaults;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
@@ -1425,6 +1421,17 @@ const make = Effect.gen(function* () {
     let skippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES;
 
     const file = yield* settingsFile.read();
+    // Cache fills usually only read. If a migration needs to write, claim and verify its snapshot
+    // before changing secrets or replacing the file. A user edit already holds the same lock.
+    const lockForMigration = held
+      ? Effect.succeed(held)
+      : yield* Effect.cached(
+          lockFile.pipe(
+            Effect.tap((locked) =>
+              locked.assertUnchanged(file?.raw).pipe(Effect.mapError(writeFailure)),
+            ),
+          ),
+        );
     if (file !== undefined) {
       if (file.legacy !== undefined) {
         legacyProviders = file.legacy.providers;
@@ -1518,47 +1525,61 @@ const make = Effect.gen(function* () {
       ? foldLegacyProjectSettings(loaded, legacyProjectRows)
       : loaded;
     // Remove retired keys only after copying secrets and writing the new file; failures retry on next load.
-    const legacySecretsCopied = yield* Effect.forEach(
-      settingsFileTrusted
-        ? migrateLegacySourceControlSettings(folded, legacySourceControl).secretMoves
-        : [],
-      (move) =>
-        secretStore.get(move.from).pipe(
-          Effect.flatMap((secret) =>
-            Option.isNone(secret) ? Effect.void : secretStore.set(move.to, secret.value),
-          ),
-          Effect.as(true),
-          Effect.catch(() =>
-            Effect.logWarning("failed to copy a source control secret to its new name", {
-              secretName: move.to,
-            }).pipe(Effect.as(false)),
-          ),
-        ),
-    ).pipe(Effect.map((copied) => copied.every(Boolean)));
-    const hasLegacySourceControl =
+    const sourceControl =
       settingsFileTrusted &&
-      legacySecretsCopied &&
-      (legacySourceControl.bitbucket !== undefined || legacySourceControl.github !== undefined);
-    const sourceControlMigration = hasLegacySourceControl
-      ? migrateLegacySourceControlSettings(folded, legacySourceControl)
-      : { settings: folded, secretMoves: [] };
+      (legacySourceControl.bitbucket !== undefined || legacySourceControl.github !== undefined)
+        ? migrateLegacySourceControlSettings(folded, legacySourceControl)
+        : undefined;
+    if (sourceControl) yield* lockForMigration;
+    const legacySecretsCopied = yield* Effect.forEach(sourceControl?.secretMoves ?? [], (move) =>
+      secretStore.get(move.from).pipe(
+        Effect.flatMap((secret) =>
+          Option.isNone(secret) ? Effect.void : secretStore.set(move.to, secret.value),
+        ),
+        Effect.as(true),
+        Effect.catch(() =>
+          Effect.logWarning("failed to copy a source control secret to its new name", {
+            secretName: move.to,
+          }).pipe(Effect.as(false)),
+        ),
+      ),
+    ).pipe(Effect.map((copied) => copied.every(Boolean)));
+    const sourceControlMigration = legacySecretsCopied ? sourceControl : undefined;
     const migrated = settingsFileTrusted
-      ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
+      ? yield* moveInlineSettingsSecrets(
+          sourceControlMigration?.settings ?? folded,
+          Effect.asVoid(lockForMigration),
+        )
       : folded;
+    let raw = file?.raw;
     if (
       migrated !== loaded ||
       (settingsFileTrusted && legacyProviders !== undefined) ||
-      hasLegacySourceControl
+      sourceControlMigration !== undefined
     ) {
-      yield* writeSettingsAtomically(migrated, skippedProviderInstances);
-      for (const move of sourceControlMigration.secretMoves) {
+      raw = yield* writeSettingsAtomically(
+        yield* lockForMigration,
+        raw,
+        migrated,
+        skippedProviderInstances,
+      );
+      for (const move of sourceControlMigration?.secretMoves ?? []) {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, parseFailure, skippedProviderInstances };
+    return { snapshot: { settings: migrated, parseFailure, skippedProviderInstances }, raw };
   });
 
-  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
+  const readForCache = loadSettingsFromDisk().pipe(
+    Effect.map(({ snapshot }) => snapshot),
+    Effect.scoped,
+    Effect.retry({
+      times: 1,
+      while: (error) =>
+        error.cause instanceof SettingsFileLockError && error.cause.reason === "changed",
+    }),
+  );
+  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => readForCache, {
     capacity: 1,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
   });
@@ -1865,7 +1886,13 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const { settings: current, parseFailure, skippedProviderInstances } = yield* reloadSettings;
+        const locked = yield* lockFile;
+        // A cache fill can itself be waiting to migrate. Read directly under this lock.
+        const { snapshot, raw } = yield* loadSettingsFromDisk(locked).pipe(
+          Effect.tapError(() => Cache.invalidate(settingsCache, cacheKey)),
+        );
+        yield* Cache.set(settingsCache, cacheKey, snapshot);
+        const { settings: current, parseFailure, skippedProviderInstances } = snapshot;
         if (Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1931,7 +1958,7 @@ const make = Effect.gen(function* () {
               return yield* Effect.failCause(materializedExit.cause);
             }
             const writeExit = yield* Effect.exit(
-              writeSettingsAtomically(next, skippedProviderInstances),
+              writeSettingsAtomically(locked, raw, next, skippedProviderInstances),
             );
             if (Exit.isFailure(writeExit)) {
               yield* rollbackSecretChanges;
@@ -1949,7 +1976,14 @@ const make = Effect.gen(function* () {
         );
         yield* emitChange(resolved);
         return resolved;
-      }),
+      }).pipe(
+        Effect.tapError((error) =>
+          error instanceof SettingsWriteConflict
+            ? Cache.invalidate(settingsCache, cacheKey)
+            : Effect.void,
+        ),
+        Effect.scoped,
+      ),
     );
 
   const withSettingsSnapshot: ServerSettingsService["Service"]["withSettingsSnapshot"] = (use) =>

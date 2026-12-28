@@ -4,6 +4,7 @@ import * as NodeHttp from "node:http";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { ServerSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
@@ -11,7 +12,9 @@ import * as RelayClient from "@t3tools/shared/relayClient";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -21,8 +24,13 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestConsole from "effect/testing/TestConsole";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { runCliWith } from "../binCli.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "../cloud/CliState.ts";
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettingsModule from "../serverSettings.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -131,7 +139,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
             ),
           ),
         );
-      return { fs, directory, settingsPath, policyPath, run };
+      return { fs, baseDir, directory, settingsPath, policyPath, run };
     });
 
     it.effect("opts into listen ask only with encryption enabled and can turn it off", () =>
@@ -206,6 +214,104 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
             assert.isTrue(failed);
             assert.equal(yield* fs.readFileString(settingsPath), replacement);
           }
+        }),
+    );
+
+    it.effect.each([
+      { first: "server", operation: "update" },
+      { first: "CLI", operation: "update" },
+      { first: "server", operation: "migration" },
+      { first: "CLI", operation: "migration" },
+      { first: "server", operation: "update with migration" },
+      { first: "CLI", operation: "update with migration" },
+    ] as const)(
+      "preserves both edits through linked paths during a server $operation ($first first)",
+      ({ first, operation }) =>
+        Effect.gen(function* () {
+          const linkFile =
+            operation === "update with migration" && (yield* HostProcess.Platform) !== "win32";
+          const { fs, baseDir, directory, settingsPath, run } = yield* setup(
+            linkFile ? "canonical" : "linked",
+          );
+          const path = yield* Path.Path;
+          const canonical = yield* fs.realPath(directory);
+          const target = path.join(canonical, "settings.json");
+          const serverPath = linkFile ? path.join(baseDir, "linked-settings.json") : target;
+          const lockPath = path.join(canonical, ".settings.json.lock");
+          const config = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+          );
+          yield* fs.writeFileString(
+            target,
+            operation === "update"
+              ? '{"sealedConnections":"on"}'
+              : '{"sealedConnections":"on","projectAutoPullOverrides":{"legacy":true}}',
+          );
+          if (linkFile) yield* fs.symlink(target, serverPath);
+          const paused = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const competing = yield* Deferred.make<boolean>();
+          const racingFs = FileSystem.FileSystem.of({
+            ...fs,
+            rename: (from, to) =>
+              Effect.gen(function* () {
+                if (to === target && (yield* Deferred.succeed(paused, undefined))) {
+                  yield* Deferred.await(resume);
+                }
+                yield* fs.rename(from, to);
+              }),
+            realPath: (file) =>
+              fs.realPath(file).pipe(
+                Effect.tap((resolved) =>
+                  Effect.gen(function* () {
+                    if (resolved === canonical && (yield* Deferred.isDone(paused))) {
+                      yield* Deferred.succeed(competing, yield* fs.exists(lockPath));
+                    }
+                  }),
+                ),
+              ),
+          });
+          const server = ServerSettingsModule.layer.pipe(
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(ManagedPolicy.layerTest()),
+            Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+            Layer.provide(ServerConfig.layer({ ...config, settingsPath: serverPath })),
+          );
+          yield* Effect.gen(function* () {
+            const settings = yield* ServerSettingsModule.ServerSettingsService;
+            const write = Effect.fnUntraced(function* (writer: "server" | "CLI") {
+              if (writer === "CLI") yield* run("set", "only");
+              else if (operation === "migration") yield* settings.getSettings;
+              else yield* settings.updateSettings({ defaultAutoPull: true });
+            });
+            const firstWrite = yield* Effect.forkChild(
+              write(first).pipe(Effect.ensuring(Deferred.succeed(paused, undefined))),
+            );
+            yield* Deferred.await(paused);
+            const secondWrite = yield* Effect.forkChild(
+              write(first === "server" ? "CLI" : "server").pipe(
+                Effect.ensuring(Deferred.succeed(competing, false)),
+              ),
+            );
+            const held = yield* Deferred.await(competing);
+            yield* Deferred.succeed(resume, undefined);
+            yield* Fiber.join(firstWrite);
+            yield* Fiber.join(secondWrite);
+            const saved = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))(
+              yield* fs.readFileString(settingsPath),
+            );
+            assert.equal(saved.sealedConnections, "only");
+            if (operation !== "migration") assert.isTrue(saved.defaultAutoPull);
+            if (operation !== "update") {
+              assert.isTrue(saved.projectSettingsFolded);
+              assert.isTrue(
+                saved.projectSettingsOverrides[ProjectId.make("legacy")]?.defaultAutoPull,
+              );
+            }
+            assert.isTrue(held);
+            assert.isFalse(yield* fs.exists(lockPath));
+            if (linkFile) assert.equal(yield* fs.readLink(serverPath), target);
+          }).pipe(Effect.provide(server), Effect.provideService(FileSystem.FileSystem, racingFs));
         }),
     );
 
