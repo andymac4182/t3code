@@ -1,4 +1,5 @@
 import { msg } from "gt-i18n";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
@@ -258,9 +259,9 @@ const preparePairingRegistration = Effect.fn(
  * Pairs over a connection that the server between cannot read. The link came from the machine by
  * another way, so it is the only thing that says which key the machine has.
  */
-const prepareSealedRegistration = Effect.fn(
-  "clientRuntime.connection.onboarding.prepareSealedRegistration",
-)(function* (input: PairingConnectionInput) {
+const registerSealedConnection = Effect.fn(
+  "clientRuntime.connection.onboarding.registerSealedConnection",
+)(function* (input: PairingConnectionInput, locks: KeyedLock.KeyedLock<string>) {
   const link = readSealedPairingLink(input.pairingUrl ?? "");
   if (link === null) {
     return yield* new ConnectionBlockedError({
@@ -269,7 +270,7 @@ const prepareSealedRegistration = Effect.fn(
     });
   }
   const gateway = yield* ClientCapabilities.SealedMachineGateway;
-  const opened = yield* gateway.open({ machine: link.machine, inviteSecret: link.secret }).pipe(
+  const open = gateway.open({ machine: link.machine, inviteSecret: link.secret }).pipe(
     Effect.catchTags({
       ConnectionTransientError: () =>
         Effect.fail(
@@ -284,46 +285,70 @@ const prepareSealedRegistration = Effect.fn(
         ),
     }),
   );
-  const paired = yield* preparePairingRegistration({
-    host: opened.httpBaseUrl,
-    pairingCode: link.pairingCode,
-    sealed: link.machine,
-    ...(input.expectedEnvironmentId === undefined
-      ? {}
-      : { expectedEnvironmentId: input.expectedEnvironmentId }),
-  }).pipe(
-    // Both halves of the link work once. The machine lets a known app repeat only the first.
-    Effect.catchIf(
-      (error) => error._tag === "ConnectionBlockedError" && error.reason === "authentication",
-      () => Effect.fail(sealedMachineError("link-invalid")),
+  const pair = Effect.fnUntraced(function* (opened: ClientCapabilities.OpenSealedMachine) {
+    const paired = yield* preparePairingRegistration({
+      host: opened.httpBaseUrl,
+      pairingCode: link.pairingCode,
+      sealed: link.machine,
+      ...(input.expectedEnvironmentId === undefined
+        ? {}
+        : { expectedEnvironmentId: input.expectedEnvironmentId }),
+    }).pipe(
+      // Both halves of the link work once. The machine lets a known app repeat only the first.
+      Effect.catchIf(
+        (error) => error._tag === "ConnectionBlockedError" && error.reason === "authentication",
+        () => Effect.fail(sealedMachineError("link-invalid")),
+      ),
+    );
+    const registration = new BearerConnectionRegistration({
+      target: paired.target,
+      profile: paired.profile,
+      credential:
+        paired.credential._tag === "DpopConnectionCredential"
+          ? new DpopConnectionCredential({ ...paired.credential, sealedAppKey: opened.appKey })
+          : new BearerConnectionCredential({ ...paired.credential, sealedAppKey: opened.appKey }),
+    });
+    return yield* savePairing(input, registration).pipe(Effect.uninterruptible);
+  });
+  // Close names a machine. Keep an earlier attempt's cleanup from retiring a later link.
+  return yield* locks.withLock(
+    `${link.machine.hostname}/${link.machine.key}`,
+    Effect.acquireUseRelease(
+      open.pipe(
+        Effect.onInterrupt(() => gateway.close(link.machine)),
+        Effect.interruptible,
+      ),
+      pair,
+      (_, exit) =>
+        Exit.isSuccess(exit) && exit.value.registered ? Effect.void : gateway.close(link.machine),
     ),
   );
-  return new BearerConnectionRegistration({
-    target: paired.target,
-    profile: paired.profile,
-    credential:
-      paired.credential._tag === "DpopConnectionCredential"
-        ? new DpopConnectionCredential({ ...paired.credential, sealedAppKey: opened.appKey })
-        : new BearerConnectionCredential({ ...paired.credential, sealedAppKey: opened.appKey }),
+});
+
+const savePairing = Effect.fn("clientRuntime.connection.onboarding.savePairing")(function* (
+  input: PairingConnectionInput,
+  registration: BearerConnectionRegistration,
+) {
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  const registered = yield* registry.register(registration, {
+    knownAddressOnly: input.expectedEnvironmentId === undefined,
   });
+  return { registered, environmentId: registration.target.environmentId };
 });
 
 const registerPairingConnection = Effect.fn(
   "clientRuntime.connection.onboarding.registerPairingConnection",
-)(function* (input: PairingConnectionInput) {
-  const registration = yield* isSealedPairingLink(input.pairingUrl ?? "")
-    ? prepareSealedRegistration(input)
-    : preparePairingRegistration(input);
+)(function* (input: PairingConnectionInput, locks: KeyedLock.KeyedLock<string>) {
+  const { registered, environmentId } = yield* isSealedPairingLink(input.pairingUrl ?? "")
+    ? registerSealedConnection(input, locks)
+    : savePairing(input, yield* preparePairingRegistration(input));
+  if (!registered) return environmentId;
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-  const knownAddressOnly = input.expectedEnvironmentId === undefined;
-  if (!(yield* registry.register(registration, { knownAddressOnly }))) {
-    return registration.target.environmentId;
-  }
-  yield* registry.setCompatibility(registration.target.environmentId, null);
+  yield* registry.setCompatibility(environmentId, null);
   yield* registry
-    .setEnabled(registration.target.environmentId, true)
+    .setEnabled(environmentId, true)
     .pipe(Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }));
-  return registration.target.environmentId;
+  return environmentId;
 });
 
 const DIRECT_PAIRING_REQUEST_TIMEOUT_MS = 8_000;
@@ -630,6 +655,7 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
   const sealed = yield* ClientCapabilities.SealedMachineGateway;
+  const pairingLocks = yield* KeyedLock.make<string>();
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const pairingDenial = yield* ClientCapabilities.DirectPairingDenial;
   // Checked before a one-time pairing code is spent.
@@ -648,7 +674,7 @@ export const make = Effect.gen(function* () {
     registerPairing: Effect.fnUntraced(
       function* (input) {
         yield* requirePairingAllowed;
-        return yield* registerPairingConnection(input);
+        return yield* registerPairingConnection(input, pairingLocks);
       },
       Effect.provideService(ClientCapabilities.SealedMachineGateway, sealed),
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),

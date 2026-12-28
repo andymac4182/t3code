@@ -1,6 +1,9 @@
+import type { ConnectionCredential } from "@t3tools/client-runtime/connection";
+import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
 import type { OpenSealedMachineInput, OpenSealedMachineResult } from "@t3tools/contracts/ipc";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -15,25 +18,36 @@ interface OpenMachine {
   readonly appKey: string;
   readonly inviteSecret: string | undefined;
   readonly ready: Promise<SealedGateway>;
+  readonly activate: () => void;
   readonly close: (failure?: unknown) => void;
+}
+
+interface Registration {
+  readonly credential: ConnectionCredential;
+  readonly enabled: boolean;
 }
 
 interface Machine {
   current: OpenMachine | undefined;
   pending: OpenMachine | undefined;
+  link: OpenMachine | undefined;
   readonly keysOfLinks: Map<string, string>;
 }
 
-/** One loopback address per machine, kept until the app quits so that its windows can reload. */
+/** A saved gateway survives renderer reloads. A pairing link owns a second one until it is saved. */
 export class SealedMachines extends Context.Service<
   SealedMachines,
   {
     readonly open: (input: OpenSealedMachineInput) => Effect.Effect<OpenSealedMachineResult>;
     readonly close: (machine: OpenSealedMachineInput["machine"]) => Effect.Effect<void>;
+    readonly reconcile: (
+      catalog: ConnectionCatalogDocument,
+      initial?: boolean,
+    ) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/sealed/SealedMachines") {}
 
-const make = Effect.gen(function* () {
+const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSealedGateway) {
   const deviceName = yield* HostProcess.Hostname;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const file = (name: string) => environment.path.join(environment.stateDir, name);
@@ -41,6 +55,7 @@ const make = Effect.gen(function* () {
   const addresses = new MachineLists(file("sealed-addresses.json"), readKeptAddresses);
   const machines = new Map<string, Machine>();
   const id = ({ hostname, key }: OpenSealedMachineInput["machine"]) => `${hostname}/${key}`;
+  let registered: Map<string, Registration> | undefined;
   let stopped = false;
 
   const start = (
@@ -50,31 +65,44 @@ const make = Effect.gen(function* () {
   ) => {
     const key = id(machine);
     const kept = ticketsOf(tickets, key);
-    const known = addressesOf(addresses, key, machine.direct, inviteSecret !== undefined);
+    const slot = inviteSecret === undefined ? "pending" : "link";
+    const directOnly = machine.hostname === "";
+    const known = addressesOf(addresses, key, machine.direct, slot === "link", directOnly);
     const ready = Promise.withResolvers<SealedGateway>();
     let gateway: SealedGateway | undefined;
     let closed = false;
+    let welcomed = false;
+    // Either lane can report a welcome before open resolves. Only a saved gateway may publish it.
+    let received: string[] = [];
+    let direct = directOnly && slot === "link" ? machine.direct : undefined;
     const opening: OpenMachine = {
       appKey,
       inviteSecret,
       ready: ready.promise,
+      activate: () => {
+        if (closed || !welcomed || state[slot] !== opening) return;
+        state.current?.close();
+        state[slot] = undefined;
+        state.current = opening;
+        kept.put(received);
+        received = [];
+        if (direct !== undefined) known.put(direct);
+        direct = undefined;
+      },
       close: (failure) => {
+        if (closed) return;
         closed = true;
-        if (state.pending === opening) {
-          state.pending = undefined;
-          ready.reject(failure ?? new SealedConnectionError("unreachable"));
-        }
+        if (state[slot] === opening) state[slot] = undefined;
+        if (state.current === opening) state.current = undefined;
+        ready.reject(failure ?? new SealedConnectionError("unreachable"));
         gateway?.close();
       },
     };
-    state.pending?.close();
-    state.pending = opening;
+    state[slot]?.close();
+    state[slot] = opening;
 
-    // Either lane can report a welcome before open resolves. Only the winner may save its state.
-    let received: string[] = [];
-    let direct: readonly string[] | undefined;
     const connect = async () => {
-      gateway = await openSealedGateway({
+      gateway = await listen({
         machine,
         appKey,
         tickets: {
@@ -102,13 +130,8 @@ const make = Effect.gen(function* () {
       if (closed) return gateway.close();
       await gateway.open();
       if (closed) return;
-      state.current?.close();
-      state.pending = undefined;
-      state.current = opening;
-      kept.put(received);
-      received.length = 0;
-      if (direct !== undefined) known.put(direct);
-      direct = undefined;
+      welcomed = true;
+      if (slot === "pending") opening.activate();
       ready.resolve(gateway);
     };
     void connect().catch((error) => {
@@ -124,9 +147,15 @@ const make = Effect.gen(function* () {
     if (stopped) return { type: "failed", failure: "unreachable" };
     const { machine, inviteSecret } = input;
     const key = id(machine);
+    if (inviteSecret === undefined && registered !== undefined) {
+      const saved = registered.get(key);
+      if (!saved?.enabled || saved.credential.sealedAppKey !== input.appKey) {
+        return { type: "failed", failure: "unreachable" };
+      }
+    }
     let state = machines.get(key);
     if (state === undefined) {
-      state = { current: undefined, pending: undefined, keysOfLinks: new Map() };
+      state = { current: undefined, pending: undefined, link: undefined, keysOfLinks: new Map() };
       machines.set(key, state);
     }
     // If the machine let this app in but its answer was lost, a retry needs the same key.
@@ -140,16 +169,18 @@ const make = Effect.gen(function* () {
       opening.appKey === appKey &&
       (inviteSecret === undefined || opening.inviteSecret === inviteSecret);
     try {
-      const { current, pending } = state;
-      const existing = matches(current) ? current : matches(pending) ? pending : undefined;
-      // Reconnects from the saved registration can race the link replacing it.
-      if (!existing && inviteSecret === undefined && pending?.inviteSecret !== undefined) {
-        return { type: "failed", failure: "unreachable" };
-      }
-      const selected = existing ?? start(state, input, appKey);
+      const { current } = state;
+      const pending = inviteSecret === undefined ? state.pending : state.link;
+      const selected = matches(current)
+        ? current
+        : matches(pending)
+          ? pending
+          : start(state, input, appKey);
       const gateway = await selected.ready;
       if (selected === current && state.current === selected) await gateway.open();
-      if (state.current !== selected) return { type: "failed", failure: "unreachable" };
+      if (state.current !== selected && state.link !== selected) {
+        return { type: "failed", failure: "unreachable" };
+      }
       const address = `127.0.0.1:${gateway.port}`;
       return {
         type: "open",
@@ -166,18 +197,25 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const close = (state: Machine) => {
+  const suspend = (state: Machine) => {
+    state.link?.close();
     state.pending?.close();
     state.current?.close();
-    state.pending = undefined;
-    state.current = undefined;
-    state.keysOfLinks.clear();
+  };
+
+  const forget = (key: string) => {
+    const state = machines.get(key);
+    if (state !== undefined) suspend(state);
+    machines.delete(key);
+    tickets.forget(key);
+    addresses.forget(key);
   };
 
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       stopped = true;
-      for (const state of machines.values()) close(state);
+      for (const state of machines.values()) suspend(state);
+      registered = undefined;
       machines.clear();
     }),
   );
@@ -196,17 +234,57 @@ const make = Effect.gen(function* () {
       }
       return result;
     }),
+    reconcile: Effect.fn("SealedMachines.reconcile")((catalog, initial) =>
+      Effect.sync(() => {
+        if (stopped || (initial && registered !== undefined)) return;
+        const next = new Map<string, Registration>();
+        for (const profile of catalog.profiles) {
+          if (profile._tag !== "BearerConnectionProfile" || !profile.sealed) continue;
+          const { connectionId, environmentId } = profile;
+          const credential = catalog.credentials.find(
+            (entry) => entry.connectionId === connectionId,
+          )?.credential;
+          if (credential?.sealedAppKey === undefined) continue;
+          const key = id(profile.sealed);
+          const enabled = !catalog.disabledEnvironmentIds.includes(environmentId);
+          if (enabled || !next.has(key)) next.set(key, { credential, enabled });
+        }
+        for (const key of registered?.keys() ?? []) {
+          if (!next.has(key)) forget(key);
+        }
+        for (const [key, saved] of next) {
+          const state = machines.get(key);
+          if (state === undefined) continue;
+          const previous = registered?.get(key);
+          const appKey = saved.credential.sealedAppKey;
+          if (state.pending?.appKey !== appKey) state.pending?.close();
+          if (state.current?.appKey !== appKey) state.current?.close();
+          if (
+            state.link &&
+            state.link.appKey === appKey &&
+            !Equal.equals(previous?.credential, saved.credential)
+          ) {
+            state.pending?.close();
+            state.link.activate();
+          }
+          if (!saved.enabled && (previous?.enabled !== false || state.current)) suspend(state);
+        }
+        registered = next;
+      }),
+    ),
     close: Effect.fn("SealedMachines.close")((machine) =>
       Effect.sync(() => {
         const key = id(machine);
         const state = machines.get(key);
-        if (state !== undefined) close(state);
-        machines.delete(key);
-        tickets.forget(key);
-        addresses.forget(key);
+        // Failed pairing closes just the provisional listener. A retry still needs its app key.
+        if (state?.link) state.link.close();
+        else if (!registered?.has(key)) forget(key);
       }),
     ),
   });
 });
 
-export const layer = Layer.effect(SealedMachines, make);
+export const layerWith = (listen: typeof openSealedGateway) =>
+  Layer.effect(SealedMachines, make(listen));
+
+export const layer = layerWith(openSealedGateway);

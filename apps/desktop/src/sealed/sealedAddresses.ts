@@ -18,16 +18,22 @@ export const addressesOf = (
   machine: string,
   fromLink: readonly string[] = [],
   withInvite = false,
+  directOnly = false,
 ): KnownAddresses => {
   // A fresh link may be the only way back. After the welcome, the machine's answer wins again.
   let useLink = withInvite && fromLink.length > 0;
-  const get = () => (useLink ? fromLink : (lists.get(machine) ?? fromLink));
+  const get = () => {
+    const saved = lists.get(machine);
+    return useLink || saved === undefined || (directOnly && saved.length === 0) ? fromLink : saved;
+  };
   return {
     get,
     put: (addresses) => {
       useLink = false;
-      if (get().join() === addresses.join()) return false;
-      lists.set(machine, [...addresses]);
+      // A direct-only link has no relay to fall back to when a welcome carries no hints.
+      const next = directOnly && addresses.length === 0 ? fromLink : addresses;
+      if ((lists.get(machine) ?? fromLink).join() === next.join()) return false;
+      lists.set(machine, [...next]);
       return true;
     },
   };
