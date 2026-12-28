@@ -1,12 +1,116 @@
-import { Persistence } from "@t3tools/client-runtime/platform";
+import { CredentialStore, DpopConnectionCredential } from "@t3tools/client-runtime/connection";
+import {
+  ConnectionCatalogDocument,
+  EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  Persistence,
+} from "@t3tools/client-runtime/platform";
 import { EnvironmentQueryStore } from "@t3tools/client-runtime/state/query-persistence";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { vi } from "vite-plus/test";
 
 import { makeThreadProjectionFixture } from "../test-fixtures";
 import * as ConnectionStorage from "./storage";
+
+const resultOf = <A>(request: IDBRequest<A>) =>
+  new Promise<A>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+
+it.effect("keeps a new pairing when an older tab tries to pin the environment", () =>
+  Effect.gen(function* () {
+    const name = yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+      Effect.provide(SecureRandom.layerWebCrypto),
+    );
+    const open = indexedDB.open.bind(indexedDB);
+    using redirect = vi
+      .spyOn(indexedDB, "open")
+      .mockImplementation((database, version) =>
+        open(database === "t3code:connection-runtime" ? name : database, version),
+      );
+    const connectionId = "desk";
+    const original = new DpopConnectionCredential({
+      accessToken: "first",
+      expiresAtEpochMs: 3_600_000,
+    });
+    const paired = new DpopConnectionCredential({
+      ...original,
+      accessToken: "second",
+      registrationId: "replacement",
+    });
+    const seed = open(name, 5);
+    seed.onupgradeneeded = () => {
+      seed.result.createObjectStore("catalog").put(
+        JSON.stringify({
+          ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+          credentials: [{ connectionId, credential: original }],
+        }),
+        "document",
+      );
+    };
+    const oldTab = yield* Effect.promise(() => resultOf(seed));
+    oldTab.onversionchange = () => oldTab.close();
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(() => {
+        oldTab.close();
+        return resultOf(indexedDB.deleteDatabase(name));
+      }),
+    );
+    // The previous writer re-encoded the whole document, omitting fields it didn't recognize.
+    const { registrationId: _id, ...fields } = DpopConnectionCredential.fields;
+    const legacy = Schema.fromJsonString(
+      Schema.Struct({
+        ...ConnectionCatalogDocument.fields,
+        credentials: Schema.Array(
+          Schema.Struct({ connectionId: Schema.String, credential: Schema.Struct(fields) }),
+        ),
+      }),
+    );
+    const pin = async () => {
+      const db = await resultOf(open(name, 5));
+      try {
+        const raw: unknown = await resultOf(
+          db.transaction("catalog").objectStore("catalog").get("document"),
+        );
+        const catalog = Schema.decodeUnknownSync(legacy)(raw);
+        const pinned = Schema.encodeSync(legacy)({
+          ...catalog,
+          pinnedEnvironmentIds: [EnvironmentId.make("desk")],
+        });
+        await resultOf(
+          db.transaction("catalog", "readwrite").objectStore("catalog").put(pinned, "document"),
+        );
+      } finally {
+        db.close();
+      }
+    };
+    const read = CredentialStore.ConnectionCredentialStore.use((store) => store.get(connectionId));
+    const next = new DpopConnectionCredential({ ...paired, registrationId: "next" });
+    yield* Effect.gen(function* () {
+      expect(yield* read).toEqual(Option.some(original));
+      yield* (yield* CredentialStore.ConnectionCredentialStore).put(connectionId, paired);
+      const failure = yield* Effect.promise(() => pin().catch((error: unknown) => error));
+      expect(yield* read).toEqual(Option.some(paired));
+      expect(failure).toMatchObject({ name: "VersionError" });
+      expect(() => oldTab.transaction("catalog")).toThrow();
+      yield* CredentialStore.ConnectionCredentialStore.use((store) =>
+        store.put(connectionId, next),
+      ).pipe(Effect.provide(Layer.fresh(ConnectionStorage.layer)));
+      expect(yield* read).toEqual(Option.some(next));
+    }).pipe(Effect.provide(ConnectionStorage.layer));
+    yield* Persistence.ConnectionRegistrationStore.use((store) =>
+      store.setPinned(EnvironmentId.make("desk"), true),
+    ).pipe(Effect.provide(ConnectionStorage.layer));
+    expect(yield* read.pipe(Effect.provide(ConnectionStorage.layer))).toEqual(Option.some(next));
+    expect(redirect).toHaveBeenCalled();
+  }).pipe(Effect.scoped),
+);
 
 describe("IndexedDB query cache", () => {
   it.effect("round trips per environment and clears with the environment", () =>

@@ -45,10 +45,10 @@ import { VcsListRefsResult } from "@t3tools/contracts/git";
 import { ServerConfig } from "@t3tools/contracts/server";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -57,7 +57,8 @@ import { projectFaviconCache } from "../assets/projectFaviconCache";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 
 const DATABASE_NAME = "t3code:connection-runtime";
-const DATABASE_VERSION = 5;
+// Version 5 writers drop pairing IDs when re-encoding the catalog, even on an unrelated pin.
+const DATABASE_VERSION = 6;
 const CATALOG_STORE_NAME = "catalog";
 const SHELL_STORE_NAME = "shell";
 const THREAD_STORE_NAME = "thread";
@@ -75,6 +76,7 @@ const QUERY_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 const QUERY_PRUNE_BATCH_ROWS = 32;
 const QUERY_PRUNE_BATCH_BYTES = 1024 * 1024;
 const CATALOG_KEY = "document";
+const CATALOG_REVISION_KEY = "revision";
 const StoredServerConfig = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   environmentId: EnvironmentId,
@@ -204,6 +206,9 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         if (!request.result.objectStoreNames.contains(CATALOG_STORE_NAME)) {
           request.result.createObjectStore(CATALOG_STORE_NAME);
         }
+        request.transaction
+          ?.objectStore(CATALOG_STORE_NAME)
+          .put(SecureRandom.uuidV4Unsafe(), CATALOG_REVISION_KEY);
         if (!request.result.objectStoreNames.contains(SHELL_STORE_NAME)) {
           request.result.createObjectStore(SHELL_STORE_NAME);
         }
@@ -223,6 +228,11 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         }
       });
       request.addEventListener("error", () => {
+        // Let the user reload when ready. An automatic reload can replay a one-use pairing link.
+        if (request.error?.name === "VersionError") {
+          resume(catalogFailure("open", null, msg("Reload or restart T3 Code on this device.")));
+          return;
+        }
         resume(catalogFailure("open", request.error, msg("Unknown IndexedDB error")));
       });
       request.addEventListener("success", () => {
@@ -348,6 +358,7 @@ function replaceDatabaseValueOnConnection(
   key: IDBValidKey,
   value: unknown,
   replaces: (stored: unknown) => boolean,
+  revision?: string,
 ) {
   return Effect.callback<boolean, ConnectionTransientError>((resume) => {
     try {
@@ -364,6 +375,7 @@ function replaceDatabaseValueOnConnection(
       read.addEventListener("success", () => {
         if (!replaces(read.result)) return;
         store.put(value, key);
+        if (revision !== undefined) store.put(revision, CATALOG_REVISION_KEY);
         wrote = true;
       });
     } catch (cause) {
@@ -581,14 +593,45 @@ const encodeCatalog = Effect.fn("web.connectionStorage.encodeCatalog")(function*
   );
 });
 
+interface CatalogSnapshot {
+  readonly raw: string | null;
+  readonly revision: string | undefined;
+}
+
+// A revision can authorize reuse only for the exact document read in the same transaction.
+function readCatalogSnapshot(database: IDBDatabase) {
+  return Effect.callback<CatalogSnapshot, ConnectionTransientError>((resume) => {
+    try {
+      const transaction = database.transaction(CATALOG_STORE_NAME, "readonly");
+      const store = transaction.objectStore(CATALOG_STORE_NAME);
+      const document = store.get(CATALOG_KEY);
+      const revision = store.get(CATALOG_REVISION_KEY);
+      transaction.addEventListener("abort", () => {
+        resume(catalogFailure("read", transaction.error, msg("Unknown IndexedDB read error")));
+      });
+      transaction.addEventListener("complete", () => {
+        resume(
+          Effect.succeed({
+            raw: typeof document.result === "string" ? document.result : null,
+            revision: typeof revision.result === "string" ? revision.result : undefined,
+          }),
+        );
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("read", cause)));
+    }
+  });
+}
+
 export interface CatalogBackend {
-  readonly read: Effect.Effect<string | null, ConnectionTransientError>;
+  readonly read: Effect.Effect<string | null | CatalogSnapshot, ConnectionTransientError>;
+  readonly revision?: Effect.Effect<unknown, ConnectionTransientError>;
   /** Returns false when another writer committed after the read. */
   readonly write: (
     raw: string,
     previous: string | null,
     sshTunnelClaim?: string,
-  ) => Effect.Effect<boolean, ConnectionTransientError>;
+  ) => Effect.Effect<boolean | { readonly revision: string }, ConnectionTransientError>;
   readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
 }
 
@@ -619,19 +662,20 @@ function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
   }
 
   return {
-    read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY).pipe(
-      Effect.map((value) => (typeof value === "string" ? value : null)),
-    ),
+    read: withDatabase(database, readCatalogSnapshot),
+    revision: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_REVISION_KEY),
     write: (raw, previous) =>
-      withDatabase(database, (opened) =>
-        replaceDatabaseValueOnConnection(
+      withDatabase(database, (opened) => {
+        const revision = SecureRandom.uuidV4Unsafe();
+        return replaceDatabaseValueOnConnection(
           opened,
           CATALOG_STORE_NAME,
           CATALOG_KEY,
           raw,
           (value) => (typeof value === "string" ? value : null) === previous,
-        ),
-      ),
+          revision,
+        ).pipe(Effect.map((written) => (written ? { revision } : false)));
+      }),
     quarantine: (raw) =>
       writeDatabaseValue(database, CATALOG_STORE_NAME, `${CATALOG_KEY}:corrupt:${Date.now()}`, raw),
   };
@@ -640,7 +684,7 @@ function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
 interface CatalogStore {
   readonly credentials: CredentialStore.ConnectionCredentialStore["Service"];
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
-  /** Reads the stored document again, past this tab's cached copy. */
+  /** Confirms the current document with storage, even when this tab has a cached copy. */
   readonly readStored: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   readonly update: (
     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
@@ -651,8 +695,8 @@ interface CatalogStore {
 export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStore")(function* (
   backend: CatalogBackend,
 ) {
-  const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
   const lock = yield* Semaphore.make(1);
+  let cached: { catalog: ConnectionCatalogDocumentType; revision: string | undefined } | undefined;
 
   // A different tab can save between reading and writing. Reapply the change to its document,
   // including the registration check for a renewal. Never retry a stale encoded document.
@@ -662,7 +706,11 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     check?: (catalog: ConnectionCatalogDocumentType) => Conflict | undefined,
   ) {
     for (let attempt = 0; attempt < 5; attempt++) {
-      const raw = yield* backend.read;
+      const storedCatalog = yield* backend.read;
+      const { raw, revision } =
+        storedCatalog !== null && typeof storedCatalog === "object"
+          ? storedCatalog
+          : { raw: storedCatalog, revision: undefined };
       let catalog = EMPTY_CONNECTION_CATALOG_DOCUMENT;
       let corrupt = false;
       if (raw !== null && raw.trim() !== "") {
@@ -688,7 +736,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
       const conflict = check?.(catalog);
       const changed = transform !== undefined && conflict === undefined;
       if (!changed && !corrupt) {
-        yield* Ref.set(state, Option.some(catalog));
+        cached = { catalog, revision };
         return { catalog, conflict };
       }
       const next = changed ? transform(catalog) : catalog;
@@ -706,7 +754,15 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
               true,
             ),
         ),
-        Effect.tap((saved) => (saved ? Ref.set(state, Option.some(next)) : Effect.void)),
+        Effect.tap((saved) =>
+          Effect.sync(() => {
+            if (!saved) return;
+            cached = {
+              catalog: next,
+              revision: typeof saved === "object" ? saved.revision : undefined,
+            };
+          }),
+        ),
         Effect.uninterruptible,
       );
       if (stored) return { catalog: next, conflict };
@@ -715,12 +771,20 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   });
 
   const load = transact().pipe(Effect.map(({ catalog }) => catalog));
-  const readStored = lock.withPermits(1)(load);
-  const read = lock.withPermits(1)(
+  const readStored = lock.withPermits(1)(
     Effect.gen(function* () {
-      const cached = yield* Ref.get(state);
-      return Option.isSome(cached) ? cached.value : yield* load;
+      if (
+        cached?.revision !== undefined &&
+        backend.revision &&
+        (yield* backend.revision) === cached.revision
+      ) {
+        return cached.catalog;
+      }
+      return yield* load;
     }),
+  );
+  const read = lock.withPermits(1)(
+    Effect.suspend(() => (cached ? Effect.succeed(cached.catalog) : load)),
   );
   const update: CatalogStore["update"] = (transform, claim) =>
     lock.withPermits(1)(transact(transform, claim)).pipe(Effect.asVoid);
