@@ -172,6 +172,8 @@ export interface DirectDpopConnection {
   /** The credential store key. */
   readonly connectionId: string;
   readonly httpBaseUrl: string;
+  /** A named machine can be linked again with the same connection ID and a different key. */
+  readonly sealedMachineKey?: string;
 }
 
 export interface PreparedConnection {

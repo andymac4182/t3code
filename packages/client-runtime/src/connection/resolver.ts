@@ -173,7 +173,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       expectedEnvironmentId: target.environmentId,
       httpBaseUrl: endpoint.httpBaseUrl,
       wsBaseUrl: endpoint.wsBaseUrl,
-      ...(profile.sealed === undefined ? {} : { viaSealedGateway: true }),
+      ...(profile.sealed === undefined ? {} : { sealedMachineKey: profile.sealed.key }),
     };
     const authorized =
       credential._tag === "DpopConnectionCredential"

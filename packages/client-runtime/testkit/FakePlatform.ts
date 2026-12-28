@@ -26,6 +26,7 @@ import type {
   PlatformConnectionRegistration,
 } from "../src/connection/catalog.ts";
 import * as ConnectionCredentialStore from "../src/connection/credentialStore.ts";
+import { credentialMissingError } from "../src/connection/errors.ts";
 import {
   type ConnectionAttemptError,
   type ConnectionTarget,
@@ -369,14 +370,31 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
       const credentialStore = Layer.succeed(
         ConnectionCredentialStore.ConnectionCredentialStore,
         ConnectionCredentialStore.make({
-          get: (connectionId) =>
-            Effect.sync(() => Option.fromNullishOr(credentials.get(connectionId))),
-          put: Effect.fn("InMemoryCredentialStore.put")(function* (connectionId, credential) {
-            if (storage.beforeCredentialPut !== undefined) {
-              yield* storage.beforeCredentialPut(connectionId, credential);
-            }
-            credentials.set(connectionId, credential);
-          }),
+          get: (connectionId, key) =>
+            Effect.sync(() =>
+              key !== undefined &&
+              !ConnectionCredentialStore.matchesMachine(profiles.get(connectionId), key)
+                ? Option.none()
+                : Option.fromNullishOr(credentials.get(connectionId)),
+            ),
+          put: Effect.fn("InMemoryCredentialStore.put")(
+            function* (connectionId, credential, expected) {
+              if (storage.beforeCredentialPut !== undefined) {
+                yield* storage.beforeCredentialPut(connectionId, credential);
+              }
+              if (
+                expected !== undefined &&
+                !ConnectionCredentialStore.canRenew(
+                  expected,
+                  credentials.get(connectionId),
+                  profiles.get(connectionId),
+                )
+              ) {
+                return yield* credentialMissingError(connectionId);
+              }
+              credentials.set(connectionId, credential);
+            },
+          ),
           remove: (connectionId) =>
             Effect.sync(() => {
               credentials.delete(connectionId);

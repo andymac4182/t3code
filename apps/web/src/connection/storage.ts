@@ -31,6 +31,7 @@ import { translatableDetail, translatableMessage } from "@t3tools/client-runtime
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
+  credentialMissingError,
   CredentialStore,
   ProfileStore,
   PullRequestRoutingPermissions,
@@ -626,6 +627,7 @@ function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
 }
 
 interface CatalogStore {
+  readonly credentials: CredentialStore.ConnectionCredentialStore["Service"];
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   /** Reads the stored document again, past this tab's cached copy. */
   readonly readStored: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
@@ -685,19 +687,78 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
 
   const read = lock.withPermits(1)(loadUnlocked());
   const readStored = lock.withPermits(1)(loadUnlocked(true));
-  const update: CatalogStore["update"] = Effect.fn("web.connectionStorage.updateCatalog")(
-    function* (transform, sshTunnelClaim) {
-      yield* lock.withPermits(1)(
-        Effect.gen(function* () {
-          const next = transform(yield* loadUnlocked(true));
-          yield* backend.write(yield* encodeCatalog(next), sshTunnelClaim);
-          yield* Ref.set(state, Option.some(next));
+  const updateIf = Effect.fn("web.connectionStorage.updateCatalog")(function* (
+    transform: (
+      catalog: ConnectionCatalogDocumentType,
+    ) => ConnectionCatalogDocumentType | undefined,
+    sshTunnelClaim?: string,
+  ) {
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const next = transform(yield* loadUnlocked(true));
+        if (next === undefined) return false;
+        yield* backend.write(yield* encodeCatalog(next), sshTunnelClaim);
+        yield* Ref.set(state, Option.some(next));
+        return true;
+      }),
+    );
+  });
+  const update: CatalogStore["update"] = (transform, claim) =>
+    Effect.asVoid(updateIf(transform, claim));
+  const credentials = CredentialStore.make({
+    get: (connectionId, key) =>
+      read.pipe(
+        Effect.map((document) => {
+          if (
+            key !== undefined &&
+            !CredentialStore.matchesMachine(
+              document.profiles.find((entry) => entry.connectionId === connectionId),
+              key,
+            )
+          ) {
+            return Option.none();
+          }
+          return Option.fromUndefinedOr(
+            document.credentials.find((entry) => entry.connectionId === connectionId)?.credential,
+          );
         }),
-      );
-    },
-  );
+      ),
+    put: Effect.fn("web.connectionStorage.putCredential")(
+      function* (connectionId, credential, expected) {
+        const written = yield* updateIf((document) => {
+          if (
+            expected !== undefined &&
+            !CredentialStore.canRenew(
+              expected,
+              document.credentials.find((entry) => entry.connectionId === connectionId)?.credential,
+              document.profiles.find((entry) => entry.connectionId === connectionId),
+            )
+          ) {
+            return undefined;
+          }
+          return {
+            ...document,
+            credentials: replaceCatalogValue(document.credentials, (value) => value.connectionId, {
+              connectionId,
+              credential,
+            }),
+          };
+        });
+        if (!written) return yield* credentialMissingError(connectionId);
+      },
+    ),
+    remove: (connectionId) =>
+      update((document) => ({
+        ...document,
+        credentials: removeCatalogValue(
+          document.credentials,
+          (value) => value.connectionId,
+          connectionId,
+        ),
+      })),
+  });
 
-  return { read, readStored, update } satisfies CatalogStore;
+  return { read, readStored, update, credentials } satisfies CatalogStore;
 });
 
 // The stored names predate the rename and stay, so a tab still on an older version and an
@@ -934,33 +995,6 @@ export const layer = Layer.effectContext(
           ...document,
           profiles: removeCatalogValue(
             document.profiles,
-            (value) => value.connectionId,
-            connectionId,
-          ),
-        })),
-    });
-    const credentialStore = CredentialStore.make({
-      get: (connectionId) =>
-        catalog.read.pipe(
-          Effect.map((document) =>
-            Option.fromUndefinedOr(
-              document.credentials.find((entry) => entry.connectionId === connectionId)?.credential,
-            ),
-          ),
-        ),
-      put: (connectionId, credential) =>
-        catalog.update((document) => ({
-          ...document,
-          credentials: replaceCatalogValue(document.credentials, (value) => value.connectionId, {
-            connectionId,
-            credential,
-          }),
-        })),
-      remove: (connectionId) =>
-        catalog.update((document) => ({
-          ...document,
-          credentials: removeCatalogValue(
-            document.credentials,
             (value) => value.connectionId,
             connectionId,
           ),
@@ -1296,7 +1330,7 @@ export const layer = Layer.effectContext(
       Context.add(PullRequestRoutingPermissions, pullRequestRoutingPermissions),
       Context.add(Persistence.ConnectionRegistrationStore, registrationStore),
       Context.add(ProfileStore.ConnectionProfileStore, profileStore),
-      Context.add(CredentialStore.ConnectionCredentialStore, credentialStore),
+      Context.add(CredentialStore.ConnectionCredentialStore, catalog.credentials),
       Context.add(TokenStore.RemoteDpopAccessTokenStore, remoteTokenStore),
       Context.add(Persistence.EnvironmentCacheStore, cacheStore),
       Context.add(ThreadTriageOutboxStore, browserThreadTriageOutboxStore),

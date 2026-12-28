@@ -1,6 +1,9 @@
 import {
+  BearerConnectionProfile,
   ConnectionTransientError,
+  DpopConnectionCredential,
   PrimaryConnectionTarget,
+  sealedConnectionId,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/platform";
@@ -32,6 +35,70 @@ afterEach(() => {
 });
 
 describe("ConnectionStorage.makeCatalogStore", () => {
+  it.effect("checks a sealed renewal against the stored registration past a window's cache", () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const machine = { hostname: "desk.example.test", key: "original" };
+      const connectionId = sealedConnectionId(environmentId, machine);
+      const profile = {
+        connectionId,
+        environmentId,
+        label: "Desk",
+        httpBaseUrl: "https://sealed.invalid",
+        wsBaseUrl: "wss://sealed.invalid",
+      };
+      const original = new DpopConnectionCredential({
+        accessToken: "expired",
+        expiresAtEpochMs: 0,
+        sealedAppKey: "app",
+      });
+      const renewed = new DpopConnectionCredential({
+        ...original,
+        accessToken: "renewed",
+        expiresAtEpochMs: 1000,
+      });
+      const registration = (key = machine.key, credential = original) => ({
+        ...emptyCatalog,
+        profiles: [new BearerConnectionProfile({ ...profile, sealed: { ...machine, key } })],
+        credentials: [{ connectionId, credential }],
+      });
+      const saved = encodeCatalog(registration());
+      let stored = saved;
+      const writes: string[] = [];
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => stored),
+        write: (raw) =>
+          Effect.sync(() => {
+            writes.push(raw);
+            stored = raw;
+          }),
+      });
+      const expected = { credential: original, sealedMachineKey: machine.key };
+      const renew = store.credentials.put(connectionId, renewed, expected);
+      for (const replacement of [
+        registration("different"),
+        registration(
+          machine.key,
+          new DpopConnectionCredential({ ...original, sealedAppKey: "different" }),
+        ),
+        registration(machine.key, renewed),
+        emptyCatalog,
+      ]) {
+        stored = saved;
+        yield* store.readStored;
+        stored = encodeCatalog(replacement);
+        expect((yield* Effect.flip(renew)).reason).toBe("authentication");
+        expect(writes).toHaveLength(0);
+        expect(yield* store.read).toEqual(replacement);
+      }
+      stored = saved;
+      yield* renew;
+      expect(writes).toHaveLength(1);
+      expect(yield* store.credentials.get(connectionId, machine.key)).toEqual(Option.some(renewed));
+      expect(yield* store.credentials.get(connectionId, "different")).toEqual(Option.none());
+    }),
+  );
+
   it.effect("quarantines malformed catalogs and starts from an empty document", () =>
     Effect.gen(function* () {
       const writes: string[] = [];
