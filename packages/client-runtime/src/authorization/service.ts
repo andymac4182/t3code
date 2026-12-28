@@ -517,11 +517,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       ),
       Effect.withSpan("environment.authorization.dpopKey.resolve"),
     );
-    const readUsableToken = Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      const cached = yield* tokenStore
-        .get(input.expectedEnvironmentId)
-        .pipe(Effect.withSpan("environment.authorization.accessToken.cache"));
+    const usableToken = (cached: Option.Option<TokenStore.RemoteDpopAccessToken>, now: number) => {
       const owner = tokenOwners.get(input.expectedEnvironmentId);
       return Option.filter(
         cached,
@@ -533,6 +529,16 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           token.accessToken !== input.rejectedAccessToken &&
           (owner?.accessToken !== token.accessToken || owner.identity === identity),
       );
+    };
+    const reuse = (token: TokenStore.RemoteDpopAccessToken) => {
+      tokenOwners.set(input.expectedEnvironmentId, { accessToken: token.accessToken, identity });
+      return { issued: Effect.succeed<IssuedDpopToken>({ token }), fromCache: true };
+    };
+    const readUsableToken = Effect.gen(function* () {
+      const cached = yield* tokenStore
+        .get(input.expectedEnvironmentId)
+        .pipe(Effect.withSpan("environment.authorization.accessToken.cache"));
+      return usableToken(cached, yield* Clock.currentTimeMillis);
     });
     const selected = yield* tokenLock.withPermits(1)(
       Effect.gen(function* () {
@@ -542,22 +548,20 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           yield* removeRejectedToken(input.expectedEnvironmentId, input.rejectedAccessToken);
         }
         const cached = yield* readUsableToken;
-        if (Option.isSome(cached)) {
-          tokenOwners.set(input.expectedEnvironmentId, {
-            accessToken: cached.value.accessToken,
-            identity,
-          });
-          return {
-            issued: Effect.succeed<IssuedDpopToken>({ token: cached.value }),
-            fromCache: true,
-          };
-        }
+        if (Option.isSome(cached)) return reuse(cached.value);
         const key = pendingTokenKey(input.expectedEnvironmentId, input.directHttpBaseUrl);
         const pending = pendingTokens.get(key);
         if (pending?.identity === identity && pending.thumbprint === thumbprint) {
           return { issued: pending.issued, fromCache: false };
         }
-
+        const lan =
+          input.directHttpBaseUrl !== undefined && tokenStore.prepareLanMint
+            ? yield* tokenStore.prepareLanMint(input.expectedEnvironmentId)
+            : undefined;
+        if (lan) {
+          const latest = usableToken(lan.current, yield* Clock.currentTimeMillis);
+          if (Option.isSome(latest)) return reuse(latest.value);
+        }
         const startVersion = tokenCacheVersions.get(input.expectedEnvironmentId) ?? 0;
         const id = {};
         const fiber = yield* exchangeDpopToken(
@@ -578,13 +582,17 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
                 if (
                   input.directHttpBaseUrl !== undefined &&
                   ((tokenCacheVersions.get(token.environmentId) ?? 0) !== startVersion ||
-                    Option.isSome(yield* readUsableToken))
+                    (!lan && Option.isSome(yield* readUsableToken)))
                 ) {
                   return issued;
                 }
-                yield* tokenStore
-                  .put(token)
-                  .pipe(Effect.withSpan("environment.authorization.accessToken.persist"));
+                const persist: Effect.Effect<void | boolean, ConnectionAttemptError> = lan
+                  ? lan.save(token)
+                  : tokenStore.put(token);
+                const saved = yield* persist.pipe(
+                  Effect.withSpan("environment.authorization.accessToken.persist"),
+                );
+                if (saved === false) return issued;
                 const current = yield* cloudSession.identity;
                 if (Option.isNone(current) || current.value !== identity) {
                   yield* removeRejectedToken(input.expectedEnvironmentId, token.accessToken);

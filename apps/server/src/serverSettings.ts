@@ -2165,6 +2165,14 @@ const make = Effect.gen(function* () {
     );
     yield* checkOriginal;
   });
+  const readAnchoredSecret = Effect.fnUntraced(function* (target: SecretTarget, name: string) {
+    const first = yield* target.store.get(name);
+    yield* target.checkOriginal;
+    if (Option.isSome(first) || target.store.directory === undefined) return first;
+    const second = yield* target.store.get(name);
+    yield* target.checkOriginal;
+    return second;
+  });
   // An edit may have landed even before the first attempt to undo the save.
   const restoreSecret = Effect.fnUntraced(function* (
     session: PinnedSecrets,
@@ -2172,8 +2180,7 @@ const make = Effect.gen(function* () {
     write: StagedSecret,
   ) {
     yield* target.checkOriginal;
-    const current = yield* target.store.get(write.secretName);
-    yield* target.checkOriginal;
+    const current = yield* readAnchoredSecret(target, write.secretName);
     const unchanged = Option.isSome(current)
       ? write.stagedValue !== undefined && Buffer.compare(current.value, write.stagedValue) === 0
       : write.stagedValue === undefined;
@@ -2222,25 +2229,22 @@ const make = Effect.gen(function* () {
     const { store, checkOriginal } = session;
     const applied: StagedSecret[] = [];
     const rollback = Effect.suspend(() => rollbackSettingsSecretWrites(session, applied));
-    const readSecret = (change: SecretChange, secretName: string) =>
-      store.get(secretName).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ServerSettingsError({
-              settingsPath,
-              operation: "read-secret",
-              providerInstanceId: change.providerInstanceId,
-              environmentVariable: change.environmentVariable,
-              cause,
-            }),
-        ),
-      );
+    const readError = (change: SecretChange) => (cause: unknown) =>
+      isWriteConflict(cause) || isServerSettingsError(cause)
+        ? writeFailure(cause)
+        : new ServerSettingsError({
+            settingsPath,
+            operation: "read-secret",
+            providerInstanceId: change.providerInstanceId,
+            environmentVariable: change.environmentVariable,
+            cause,
+          });
     // Resolve the whole batch before its first mutation. A missing source might
     // only be a directory in transit, and a rename may also remove the old name.
     const resolveCopy = Effect.fnUntraced(function* (change: SecretChange) {
       if (change.kind !== "copy") return change;
       const value = yield* Effect.fromOption(
-        yield* readSecret(change, change.from),
+        yield* store.get(change.from).pipe(Effect.mapError(readError(change))),
         () => new ServerSettingsError({ settingsPath, operation: "read-secret" }),
       );
       return { kind: "write", secretName: change.secretName, value } as const;
@@ -2251,7 +2255,9 @@ const make = Effect.gen(function* () {
         (change) =>
           Effect.gen(function* () {
             const value = change.kind === "write" ? change.value : undefined;
-            const previousValue = yield* readSecret(change, change.secretName);
+            const previousValue = yield* readAnchoredSecret(session, change.secretName).pipe(
+              Effect.mapError(readError(change)),
+            );
             yield* checkOriginal.pipe(Effect.mapError(writeFailure));
             if (value === undefined && Option.isNone(previousValue)) return;
             // A store operation may mutate before reporting an error.

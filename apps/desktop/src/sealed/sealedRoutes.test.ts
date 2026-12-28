@@ -470,6 +470,33 @@ it.each([false, true])(
   },
 );
 
+it("an HTTP relay expanding the fixed list keeps the original probe without redialling it", async () => {
+  setup();
+  const relay = await peer("relay");
+  const fixed = await peer("direct");
+  const added = await peer("direct");
+  const app = await client(relay.address, true, [fixed.address]);
+  const opening = app.open();
+  const original = await fixed.connect();
+  original.welcome();
+  vi.advanceTimersByTime(250);
+  const requests = await relay.connect();
+  requests.welcome({ direct: [fixed.address, added.address] });
+  requests.admit();
+  await opening;
+  const next = await added.connect();
+  next.welcome();
+  original.admit();
+  await Promise.all([requests.closed, next.closed]);
+  NodeAssert.equal(await app.ask(), "direct/read");
+  NodeAssert.deepEqual(app.addresses.get(), [fixed.address, added.address]);
+  NodeAssert.equal(fixed.attempts(), 1);
+  NodeAssert.equal(added.attempts(), 1);
+  NodeAssert.deepEqual(fixed.submitted, ["GET /read"]);
+  NodeAssert.deepEqual(added.submitted, []);
+  NodeAssert.deepEqual(relay.submitted, []);
+});
+
 it("a withdrawn fixed address cannot promote or publish its earlier welcome", async () => {
   setup();
   const relay = await peer("relay");
@@ -1840,8 +1867,11 @@ it("cancelled DELETE and WebSocket never submit during a shared redial", async (
   const abandoned = upgrade(app.port, "/abandoned");
   const [, connection] = await upgraded;
   const cancelledSocket = NodeEvents.EventEmitter.once(connection, "end");
+  const liveReceived = NodeEvents.EventEmitter.once(app.listener, "request");
   const liveRead = app.ask();
+  const liveUpgraded = NodeEvents.EventEmitter.once(app.listener, "upgrade");
   const liveSocket = upgrade(app.port);
+  await Promise.all([liveReceived, liveUpgraded]);
   mutation.cancel();
   abandoned.cancel();
   await Promise.all([cancelledRequest, cancelledSocket]);
@@ -1921,6 +1951,107 @@ it.each(["sockets", "requests"])(
   },
 );
 
+it("a fixed upgrade gets a fresh probe on a new network with discovery off", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const fixed = await peer("direct");
+  const app = await client(relay.address, true, [fixed.address]);
+  await app.pair(fixed);
+  const socket = upgrade(app.port);
+  const original = await fixed.connect();
+  original.welcome();
+  vi.advanceTimersByTime(250);
+  const stalled = await relay.connect();
+  const disconnected = app.closed.at(-1);
+  NodeAssert.ok(disconnected);
+  NodeAssert.equal("here" in stalled.hello, false);
+  stalled.welcome();
+  network.addresses = [B];
+  vi.advanceTimersByTime(1_750);
+  const fresh = fixed.next();
+  stalled.drop();
+  await disconnected;
+  vi.advanceTimersByTime(2_000);
+  await original.closed;
+  const dial = await Promise.race([fresh, socket.message]);
+  NodeAssert.ok(typeof dial !== "string", "the old visit suppressed the new dial");
+  const next = await dial.accept();
+  next.welcome();
+  next.admit();
+  NodeAssert.equal(await socket.message, "direct");
+  NodeAssert.equal(fixed.attempts(), 3);
+  NodeAssert.equal(relay.attempts(), 1);
+  NodeAssert.deepEqual(fixed.submitted, ["CONNECT /socket"]);
+  NodeAssert.deepEqual(relay.submitted, []);
+});
+
+// Disconnecting HTTP releases its probe, whichever order the two connections arrived in.
+async function remainingProbe<T extends { readonly closed: Promise<void> }>(probes: readonly T[]) {
+  const unused = await Promise.race(probes.map((probe) => probe.closed.then(() => probe)));
+  const kept = probes.find((probe) => probe !== unused);
+  NodeAssert.ok(kept);
+  return kept;
+}
+
+it.each(["admission", "cancellation", "expiry"])(
+  "a temporary offer joins a disconnected upgrade through %s",
+  async (outcome) => {
+    setup("1");
+    const relay = await peer("relay");
+    const fixed = await peer("direct");
+    const temporary = await peer("direct");
+    const app = await client(relay.address, true, [fixed.address]);
+    const original = await app.pair(fixed);
+    const socket = upgrade(app.port);
+    const retained = await fixed.connect();
+    retained.welcome();
+    vi.advanceTimersByTime(250);
+    const stalled = await relay.connect();
+    const disconnected = app.closed.at(-1);
+    NodeAssert.ok(disconnected);
+    stalled.welcome();
+    stalled.drop();
+    await disconnected;
+    original.drop();
+    await app.closed[0];
+
+    const opening = app.open();
+    const sibling = await fixed.connect();
+    sibling.welcome();
+    vi.advanceTimersByTime(750);
+    const requests = await relay.connect();
+    NodeAssert.deepEqual(requests.hello.here, [A]);
+    requests.welcome({ passing: true, direct: [temporary.address] });
+    requests.admit();
+    await opening;
+    const first = await temporary.connect();
+    const second = temporary.connect();
+    // The retained dial expires a second before the offer's own admission window ends.
+    vi.advanceTimersByTime(3_000);
+    await retained.closed;
+    const next = await Promise.race([second, socket.message]);
+    NodeAssert.ok(typeof next !== "string", "the upgrade lost the new offer");
+    for (const probe of [first, next]) probe.welcome({ tickets: ["t".repeat(22)] });
+    requests.drop();
+    await sibling.closed;
+    const kept = await remainingProbe([first, next]);
+    if (outcome === "admission") kept.admit();
+    else if (outcome === "cancellation") socket.cancel();
+    else vi.advanceTimersByTime(1_000);
+    const admitted = outcome === "admission";
+    if (!admitted) await kept.closed;
+    NodeAssert.equal(await socket.message, admitted ? "direct" : "lost");
+    NodeAssert.equal(temporary.attempts(), 2);
+    NodeAssert.equal(fixed.attempts(), 3);
+    NodeAssert.equal(relay.attempts(), 2);
+    NodeAssert.deepEqual(app.addresses.get(), [fixed.address]);
+    NodeAssert.deepEqual(app.tickets, admitted ? ["t".repeat(22)] : []);
+    NodeAssert.deepEqual(temporary.submitted, admitted ? ["CONNECT /socket"] : []);
+    NodeAssert.deepEqual(fixed.submitted, []);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
+
 it.each(["one waiter", "first cancelled", "last cancelled", "probe expired"])(
   "an idle socket prewarm shares its first fixed probe after relay loss with %s",
   async (outcome) => {
@@ -1952,10 +2083,7 @@ it.each(["one waiter", "first cancelled", "last cancelled", "probe expired"])(
     await abandoned?.cancel();
     for (const lane of lanes) lane.drop();
     await Promise.all(app.closed.slice(0, 2));
-    // Only the socket probe has a waiter. Identify it without relying on connection order.
-    const unused = await Promise.race(probes.map((probe) => probe.closed.then(() => probe)));
-    const kept = probes.find((probe) => probe !== unused);
-    NodeAssert.ok(kept);
+    const kept = await remainingProbe(probes);
     vi.advanceTimersByTime(1_900);
     const cancelled = outcome === "last cancelled";
     const expired = outcome === "probe expired";

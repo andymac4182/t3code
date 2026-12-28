@@ -40,6 +40,10 @@ export const ConnectionCatalogDocument = Schema.Struct({
   profiles: Schema.Array(ConnectionProfile),
   credentials: Schema.Array(StoredConnectionCredential),
   remoteDpopTokens: Schema.Array(TokenStore.RemoteDpopAccessToken),
+  // A token saved and then evicted while a LAN mint is pending leaves an empty slot again.
+  remoteDpopEvictions: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ environmentId: EnvironmentId, generation: Schema.Number })),
+  ),
   // Pull request routing grants. The field name predates the rename and stays, so older and
   // newer clients sharing this document keep reading and revoking the same grants.
   githubRoutingPermissions: Schema.optionalKey(Schema.Array(StoredPullRequestRoutingPermission)),
@@ -99,20 +103,32 @@ function routeKey(target: ConnectionTarget): string {
   return connectionIdOf(target) ?? target._tag;
 }
 
+export function remoteDpopGeneration(document: ConnectionCatalogDocument, id: EnvironmentId) {
+  return document.remoteDpopEvictions?.find((item) => item.environmentId === id)?.generation ?? 0;
+}
+
+export function evictRemoteDpopToken(document: ConnectionCatalogDocument, id: EnvironmentId) {
+  return {
+    ...document,
+    remoteDpopTokens: document.remoteDpopTokens.filter((token) => token.environmentId !== id),
+    remoteDpopEvictions: replaceCatalogValue(
+      document.remoteDpopEvictions ?? [],
+      (value) => value.environmentId,
+      { environmentId: id, generation: remoteDpopGeneration(document, id) + 1 },
+    ),
+  };
+}
+
 function removeRouteMetadata(
   document: ConnectionCatalogDocument,
   removed: ReadonlyArray<ConnectionTarget>,
 ): ConnectionCatalogDocument {
   const connectionIds = new Set(removed.flatMap((target) => connectionIdOf(target) ?? []));
-  const relayRemoved = removed.some((target) => target._tag === "RelayConnectionTarget");
-  const environmentIds = new Set(removed.map((target) => target.environmentId));
+  const relay = removed.find((target) => target._tag === "RelayConnectionTarget");
   return {
-    ...document,
+    ...(relay ? evictRemoteDpopToken(document, relay.environmentId) : document),
     profiles: document.profiles.filter((value) => !connectionIds.has(value.connectionId)),
     credentials: document.credentials.filter((value) => !connectionIds.has(value.connectionId)),
-    remoteDpopTokens: relayRemoved
-      ? document.remoteDpopTokens.filter((value) => !environmentIds.has(value.environmentId))
-      : document.remoteDpopTokens,
   };
 }
 
@@ -364,6 +380,7 @@ export function signOutOfCatalog(document: ConnectionCatalogDocument) {
     catalog: {
       ...forgetRemovedConnectionsInCatalog(next),
       relayGeneration: (document.relayGeneration ?? 0) + 1,
+      remoteDpopEvictions: [],
     },
   };
 }

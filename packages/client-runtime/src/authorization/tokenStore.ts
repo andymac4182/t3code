@@ -26,6 +26,16 @@ export class RemoteDpopAccessTokenStore extends Context.Service<
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<RemoteDpopAccessToken>, ConnectionAttemptError>;
     readonly put: (token: RemoteDpopAccessToken) => Effect.Effect<void, ConnectionAttemptError>;
+    /** Only on a LAN cache miss. The save belongs to the relay state observed before exchange. */
+    readonly prepareLanMint?: (environmentId: EnvironmentId) => Effect.Effect<
+      {
+        readonly current: Option.Option<RemoteDpopAccessToken>;
+        readonly save: (
+          token: RemoteDpopAccessToken,
+        ) => Effect.Effect<boolean, ConnectionAttemptError>;
+      },
+      ConnectionAttemptError
+    >;
     readonly remove: (environmentId: EnvironmentId) => Effect.Effect<void, ConnectionAttemptError>;
     /** Check and remove atomically. On mismatch the next read must see the saved replacement. */
     readonly removeIfCurrent?: (

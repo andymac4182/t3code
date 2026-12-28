@@ -2409,6 +2409,71 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
   );
 
+  it.effect.each(["capture", "rollback"] as const)(
+    "keeps an existing value after a rejected save and a transient miss during %s",
+    (phase) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-miss-" }));
+        const directory = path.join(base, "userdata", "secrets");
+        const file = path.join(base, "userdata", "settings.json");
+        const parked = directory + ".parked";
+        const denied = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "rename",
+        });
+        let armed = false;
+        let rejected = false;
+        let missed = false;
+        const racingFs = FileSystem.FileSystem.of({
+          ...fs,
+          readFile: (entry) =>
+            Effect.gen(function* () {
+              if (
+                armed &&
+                !missed &&
+                rejected === (phase === "rollback") &&
+                path.dirname(entry) === directory &&
+                entry.endsWith(".bin")
+              ) {
+                missed = true;
+                yield* fs.rename(directory, parked);
+                return yield* fs
+                  .readFile(entry)
+                  .pipe(Effect.ensuring(fs.rename(parked, directory).pipe(Effect.orDie)));
+              }
+              return yield* fs.readFile(entry);
+            }),
+          rename: (from, to) =>
+            Effect.suspend(() => {
+              if (!armed || to !== file) return fs.rename(from, to);
+              rejected = true;
+              return Effect.fail(denied);
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const edit = (accessToken: string) =>
+            service.updateSettings({ sourceControlHosts: { bitbucket: { accessToken } } });
+          yield* edit("previous");
+          const original = yield* fs.readFileString(file);
+          const [name] = yield* fs.readDirectory(directory);
+          armed = true;
+          assert.isTrue(yield* Effect.isFailure(edit("rejected")));
+          assert.isTrue(missed);
+          assert.isTrue(rejected);
+          assert.equal(yield* fs.readFileString(file), original);
+          assert.equal(yield* fs.readFileString(path.join(directory, name!)), "previous");
+          assert.deepEqual(yield* fs.readDirectory(directory), [name]);
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets(base)),
+          Effect.provideService(FileSystem.FileSystem, racingFs),
+        );
+      }),
+  );
+
   it.effect.each(["write", "publish", "remove"] as const)(
     "leaves a replacement store untouched during a secret %s",
     (operation) =>

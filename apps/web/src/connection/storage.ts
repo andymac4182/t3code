@@ -7,9 +7,11 @@ import {
   catalogEntry,
   catalogMatchesRoutes,
   decodeOrDiscardOrchestrationCache,
+  evictRemoteDpopToken,
   lastConnectedRoutesFromCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
+  remoteDpopGeneration,
   removeCatalogValue,
   forgetRemovedConnectionsInCatalog,
   removeConnectionFromCatalog,
@@ -51,6 +53,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -1027,28 +1030,50 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
       })),
   });
 
+  const remoteToken = (document: ConnectionCatalogDocumentType, id: EnvironmentId) =>
+    document.remoteDpopTokens.find((token) => token.environmentId === id);
   const removeRemoteToken = (environmentId: EnvironmentId, expected?: string) =>
     lock
       .withPermits(1)(
         transact((document) => {
-          const remoteDpopTokens = document.remoteDpopTokens.filter(
-            (token) =>
-              token.environmentId !== environmentId ||
-              (expected !== undefined && token.accessToken !== expected),
-          );
-          if (remoteDpopTokens.length === document.remoteDpopTokens.length) return undefined;
-          return { ...document, remoteDpopTokens };
+          const current = remoteToken(document, environmentId);
+          if (!current || (expected !== undefined && current.accessToken !== expected)) {
+            return undefined;
+          }
+          return evictRemoteDpopToken(document, environmentId);
         }),
       )
       .pipe(Effect.map(({ changed }) => changed));
   const remoteTokens = TokenStore.make({
-    get: (environmentId) =>
-      read.pipe(
-        Effect.map((document) =>
-          Option.fromUndefinedOr(
-            document.remoteDpopTokens.find((token) => token.environmentId === environmentId),
-          ),
-        ),
+    get: (id) =>
+      read.pipe(Effect.map((document) => Option.fromUndefinedOr(remoteToken(document, id)))),
+    prepareLanMint: (id) =>
+      readStored.pipe(
+        Effect.map((before) => {
+          const current = remoteToken(before, id);
+          const generation = remoteDpopGeneration(before, id);
+          const relayGeneration = before.relayGeneration ?? 0;
+          return {
+            current: Option.fromUndefinedOr(current),
+            save: (token: TokenStore.RemoteDpopAccessToken) =>
+              lock
+                .withPermits(1)(
+                  transact((document) => {
+                    if (
+                      token.environmentId !== id ||
+                      (document.relayGeneration ?? 0) !== relayGeneration ||
+                      remoteDpopGeneration(document, id) !== generation ||
+                      !Equal.equals(remoteToken(document, id), current)
+                    ) {
+                      return undefined;
+                    }
+                    const saved = putRemoteDpopTokenInCatalog(document, token);
+                    return saved === document ? undefined : saved;
+                  }),
+                )
+                .pipe(Effect.map(({ changed }) => changed)),
+          };
+        }),
       ),
     put: (token) => update((document) => putRemoteDpopTokenInCatalog(document, token)),
     remove: (environmentId) => removeRemoteToken(environmentId).pipe(Effect.asVoid),

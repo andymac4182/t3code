@@ -779,6 +779,43 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
     ),
   );
 
+  it.effect("reuses a relay rotation committed by another runtime during a LAN save", () => {
+    let winner: string | undefined;
+    return learnedLan("learned-lan-concurrent-relay-rotation")(
+      ...uncachedRelay(),
+      Auth.rememberCounts(lanBox),
+      Story.HttpAuth.setTokenExchange(lanBox, { stall: true }),
+      Auth.startAttempt(lanBox, { as: "lan", kind: "dpop", directEndpoint: lanEndpoint }),
+      Story.HttpAuth.awaitRequest(lanBox, "token"),
+      Story.Relay.linkHost(lanBox, { httpBaseUrl: rotatedRelay }),
+      Story.do("rotate in another runtime between the local check and save", (state) => {
+        state.storage.beforeRemoteTokenPut = Effect.gen(function* () {
+          state.storage.beforeRemoteTokenPut = undefined;
+          const other = yield* Authorization.RemoteEnvironmentAuthorization;
+          const result = yield* other.authorizeDpopHttp({
+            expectedEnvironmentId: lanBox.environmentId,
+          });
+          winner = result.httpAuthorization.accessToken;
+        }).pipe(
+          Effect.provide(
+            Authorization.layerWithOptions().pipe(
+              Layer.provide([state.runtimeLayer(), state.platform.makeLayer()]),
+            ),
+          ),
+        );
+      }),
+      Story.HttpAuth.setTokenExchange(lanBox, null),
+      Auth.expectAttempt("lan", { sharedToken: { count: 1, saveAs: "lan-only" } }),
+      Auth.authorize(lanBox, { mode: "dpop-http", expectDifferentTokenFrom: "lan-only" }),
+      Story.do("keep the saved relay credential and endpoint together", (state) => {
+        const saved = state.storage.dpopTokens.get(lanBox.environmentId);
+        expect(saved?.endpoint.httpBaseUrl).toBe(rotatedRelay);
+        expect(winner !== undefined && saved?.accessToken === winner).toBe(true);
+      }),
+      Auth.expectCounts(lanBox, { relayConnectsDelta: 2, tokenExchangesDelta: 2 }),
+    );
+  });
+
   const connectLan = () => [
     ...connectRelay(),
     Auth.setRelayDpop(lanBox, { expiresInMs: 120_000 }),

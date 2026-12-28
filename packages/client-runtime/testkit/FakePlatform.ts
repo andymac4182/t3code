@@ -123,6 +123,7 @@ export interface InMemoryStorage {
         credential: ConnectionCredential,
       ) => Effect.Effect<void, ConnectionAttemptError>)
     | undefined;
+  beforeRemoteTokenPut?: Effect.Effect<void, ConnectionAttemptError> | undefined;
   beforePrPermissionWrite?:
     | ((
         next: ReadonlyArray<StoredPullRequestRoutingPermission>,
@@ -401,14 +402,30 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
         }),
       );
 
+      const putRemoteToken = Effect.fn("InMemoryStorage.putRemoteToken")(function* (
+        token: TokenStore.RemoteDpopAccessToken,
+        expected?: Option.Option<TokenStore.RemoteDpopAccessToken>,
+      ) {
+        if (storage.beforeRemoteTokenPut) yield* storage.beforeRemoteTokenPut;
+        if (expected && dpopTokens.get(token.environmentId) !== Option.getOrUndefined(expected)) {
+          return false;
+        }
+        dpopTokens.set(token.environmentId, token);
+        return true;
+      });
       const tokenStore = Layer.succeed(
         TokenStore.RemoteDpopAccessTokenStore,
         TokenStore.make({
           get: (environmentId) =>
             Effect.sync(() => Option.fromNullishOr(dpopTokens.get(environmentId))),
-          put: (token) =>
+          put: (token) => putRemoteToken(token).pipe(Effect.asVoid),
+          prepareLanMint: (id) =>
             Effect.sync(() => {
-              dpopTokens.set(token.environmentId, token);
+              const current = Option.fromUndefinedOr(dpopTokens.get(id));
+              return {
+                current,
+                save: (token: TokenStore.RemoteDpopAccessToken) => putRemoteToken(token, current),
+              };
             }),
           remove: (environmentId) =>
             Effect.sync(() => {
