@@ -288,7 +288,7 @@ export const updateSettingsFile = Effect.fn(function* <E extends { readonly _tag
       beforeRename: fs.readFileString(lockTargetPath).pipe(
         Effect.catchIf(
           (error) => error.reason._tag === "NotFound",
-          () => Effect.succeed(undefined),
+          () => Effect.undefined,
         ),
         Effect.flatMap((current) =>
           current === raw
