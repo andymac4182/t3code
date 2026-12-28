@@ -11,10 +11,9 @@ import { requestConfirmDialog } from "./confirmDialog";
 import { dismissContextMenu, showContextMenuFallback } from "./contextMenuFallback";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "./clientPersistenceStorage";
 
-type RendererApi = ReturnType<typeof createLocalApi>;
-let cachedApi: RendererApi | undefined;
+let cachedApi: LocalApi | undefined;
 
-export function createLocalApi() {
+export function createLocalApi(): LocalApi {
   return {
     dialogs: {
       pickFolder: async (options) => {
@@ -26,8 +25,7 @@ export function createLocalApi() {
       },
     },
     shell: {
-      openExternal: async (url: string | null) => {
-        if (url === null) return;
+      openExternal: async (url) => {
         const m = await getMessages();
         if (window.desktopBridge) {
           const opened = await window.desktopBridge.openExternal(url);
@@ -91,10 +89,10 @@ export function createLocalApi() {
         writeBrowserClientSettings(settings);
       },
     },
-  } satisfies LocalApi;
+  };
 }
 
-export function readLocalApi(): RendererApi | undefined {
+export function readLocalApi(): LocalApi | undefined {
   if (typeof window === "undefined") return undefined;
   if (cachedApi) return cachedApi;
 
@@ -102,7 +100,7 @@ export function readLocalApi(): RendererApi | undefined {
   return cachedApi;
 }
 
-export function ensureLocalApi(): RendererApi {
+export function ensureLocalApi(): LocalApi {
   const api = readLocalApi();
   if (!api) {
     throw new Error("Local API not found");
