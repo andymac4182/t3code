@@ -10,6 +10,9 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 export const SETTINGS_LOCK_RETRIES = 20;
+export const settingsMarkerRecovery = (markerPath: string) =>
+  `Cannot verify the owner of ${markerPath}. Close all T3 servers and CLIs using this folder. Only after confirming no active or paused writer remains, move this lock file aside and retry. Leave the .sqlite file in place.`;
+
 const retryDelay = Schedule.exponential("20 millis", 1.5).pipe(
   Schedule.modifyDelay(({ duration }) =>
     Effect.succeed(Duration.min(duration, Duration.millis(200))),
@@ -21,10 +24,12 @@ export class SettingsFileLockError extends Schema.TaggedError<SettingsFileLockEr
   {
     settingsPath: Schema.String,
     reason: Schema.Literals(["busy", "changed", "failed"]),
+    markerPath: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message() {
+    if (this.markerPath !== undefined) return settingsMarkerRecovery(this.markerPath);
     return this.reason === "failed"
       ? `Could not lock ${this.settingsPath} for writing.`
       : `Another writer changed or is updating ${this.settingsPath}. Try again.`;
@@ -145,13 +150,19 @@ export const acquireSettingsFileLock = Effect.fn("SettingsFile.acquireLock")(fun
   );
   const claim = Effect.gen(function* () {
     if (existing) {
-      if (
-        existing.size !== BigInt(markerText.length) ||
-        (yield* fs.readFileString(legacyPath)) !== markerText
-      ) {
+      // The old unversioned marker and markers from a replaced database may still
+      // have live owners. An exclusive lock on today's database cannot prove otherwise.
+      if (existing.size > 128n) return yield* busy();
+      const text = yield* fs.readFileString(legacyPath);
+      if (text === markerText) return existing;
+      if (text !== "t3-settings-sqlite\n" && !/^t3-settings-sqlite(?::-?\d+){4}\n$/.test(text)) {
         return yield* busy();
       }
-      return existing;
+      return yield* new SettingsFileLockError({
+        settingsPath,
+        reason: "busy",
+        markerPath: legacyPath,
+      });
     }
     // Publish without replacement only after the marker is complete. A crash before
     // link leaves no lock, and a crash after it leaves a recoverable marker.

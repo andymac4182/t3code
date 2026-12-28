@@ -466,6 +466,43 @@ describe("t3 theme", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each(["older writer", "replaced database"] as const)(
+    "requires offline recovery for an unverifiable settings lock (%s)",
+    (source) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-recover-" });
+        writeSettings(base, { existing: true });
+        const target = yield* fs.realPath(settingsPathFor(base));
+        const { legacyPath, markerText } = yield* Effect.scoped(tryLockSettingsTarget(target));
+        const database = legacyPath + ".sqlite";
+        const text = source === "older writer" ? "t3-settings-sqlite\n" : markerText;
+        yield* fs.writeFileString(legacyPath, text);
+        if (source === "replaced database") yield* fs.rename(database, database + ".old");
+
+        const save = updateSettingsFile(target, (settings) => ({
+          ...settings,
+          defaultTheme: "ocean",
+        }));
+        const error = yield* Effect.flip(save);
+        assert.equal(error._tag, "ThemeSettingsBusyError");
+        assert.include(error.message, legacyPath);
+        assert.include(error.message, "no active or paused writer");
+        assert.include(error.message, "move this lock file aside");
+        assert.equal(yield* fs.readFileString(legacyPath), text);
+        assert.deepEqual(readSettings(base), { existing: true });
+
+        // The fixture has no other writer. Follow the recovery guidance without replacing SQLite.
+        const preserved = legacyPath + ".old";
+        const before = yield* fs.stat(database);
+        yield* fs.rename(legacyPath, preserved);
+        yield* save;
+        assert.equal((yield* fs.stat(database)).ino.valueOrUndefined, before.ino.valueOrUndefined);
+        assert.equal(yield* fs.readFileString(preserved), text);
+        assert.deepEqual(readSettings(base), { existing: true, defaultTheme: "ocean" });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("holds one lock through the rename for every path to the same settings file", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
