@@ -40,19 +40,36 @@ afterEach(() => {
 });
 
 describe("the user's own T3 Connect server", () => {
-  it("replaces every part of the build's config, and a broken record none of it", async () => {
+  it("keeps the build's hosted config alongside saved v1 and v2 custom servers, and ignores a broken record", async () => {
     vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA");
     vi.stubEnv("VITE_CLERK_JWT_TEMPLATE", "t3-relay");
     vi.stubEnv("VITE_T3CODE_RELAY_URL", "https://relay.example.test");
 
     openPage({ server: SERVER, account: null, replacedServer: false });
     const chosen = (await import("./publicConfig")).resolveCloudPublicConfig();
-    expect(chosen).toMatchObject({ clerkPublishableKey: null, relayUrl: SERVER.url });
+    const { launchConnectServerRecords } = await import("./connectServerRecord");
+    expect(chosen.clerkPublishableKey).not.toBeNull();
+    expect(new URL(chosen.relayUrl ?? "").origin).toBe("https://relay.example.test");
+    expect(launchConnectServerRecords.map((entry) => entry.server.url)).toEqual([SERVER.url]);
+
+    const secondServer = {
+      ...SERVER,
+      url: "https://work.t3.example.test",
+      name: "Work",
+    };
+    openPage({
+      version: 2,
+      servers: [
+        { server: SERVER, account: null },
+        { server: secondServer, account: null },
+      ],
+    });
+    const multi = (await import("./connectServerRecord")).launchConnectServerRecords;
+    expect(multi.map((entry) => entry.server.url)).toEqual([SERVER.url, secondServer.url]);
 
     openPage({ server: { ...SERVER, url: 1 } });
-    const built = (await import("./publicConfig")).resolveCloudPublicConfig();
-    expect(new URL(built.relayUrl ?? "").origin).toBe("https://relay.example.test");
-    expect(built.clerkPublishableKey).not.toBeNull();
+    const broken = (await import("./connectServerRecord")).launchConnectServerRecords;
+    expect(broken).toEqual([]);
   });
 
   it("refuses an answer this tab did not ask for and takes its code out of the address", async () => {

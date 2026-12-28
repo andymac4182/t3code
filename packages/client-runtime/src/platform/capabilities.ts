@@ -66,6 +66,13 @@ export const SealedMachineGateway = Context.Reference<SealedMachineGatewayShape>
 /** Stable for one signed-in session, including same-account token refreshes. */
 export interface CloudSessionIdentity {
   readonly accountId: string;
+  /** Origin of the custom T3 Connect server, or undefined for the default hosted relay. */
+  readonly relayUrl?: string;
+}
+
+export interface CloudSessionHandle {
+  readonly identity: CloudSessionIdentity;
+  readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
 }
 
 export class CloudSession extends Context.Service<
@@ -73,6 +80,12 @@ export class CloudSession extends Context.Service<
   {
     readonly identity: Effect.Effect<Option.Option<CloudSessionIdentity>>;
     readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
+    /** All signed-in relay sessions (hosted + custom servers). Absent in single-session tests. */
+    readonly sessions?: Effect.Effect<ReadonlyArray<CloudSessionHandle>>;
+    /** Look up the signed-in session for a specific relay origin (undefined = default hosted). */
+    readonly forRelay?: (
+      relayUrl: string | undefined,
+    ) => Effect.Effect<Option.Option<CloudSessionHandle>>;
   }
 >()("@t3tools/client-runtime/platform/capabilities/CloudSession") {}
 

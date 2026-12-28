@@ -8,7 +8,7 @@ import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 import { isHostedStaticApp } from "../hostedPairing";
-import { launchConnectServerRecord, supportsConnectServers } from "./connectServerRecord";
+import { launchConnectServerRecords, supportsConnectServers } from "./connectServerRecord";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
@@ -58,16 +58,8 @@ function resolveConnectConfig() {
   return { clerkPublishableKey, clerkJwtTemplate, relayUrl };
 }
 
-/** The build's own config, or the server the user chose instead of it, which has no Clerk. */
+/** The build's own hosted T3 Connect config. Custom servers run alongside it without replacing it. */
 export function resolveCloudPublicConfig(): CloudPublicConfig {
-  if (launchConnectServerRecord !== null) {
-    return {
-      clerkPublishableKey: null,
-      clerkJwtTemplate: null,
-      relayUrl: launchConnectServerRecord.server.url,
-      relayTracing: { tracesUrl: null, tracesDataset: null, tracesToken: null },
-    };
-  }
   const { clerkPublishableKey, clerkJwtTemplate, relayUrl } = resolveConnectConfig();
   return {
     clerkPublishableKey,
@@ -145,7 +137,7 @@ export function resolveRelayTracingConfig() {
 
 /** Whether an account can sign in here: at the build's server, or at one the user names. */
 export function hasCloudPublicConfig(): boolean {
-  return launchConnectServerRecord !== null || hasClerkConfig() || supportsConnectServers();
+  return launchConnectServerRecords.length > 0 || hasClerkConfig() || supportsConnectServers();
 }
 
 /** Whether this page signs in with Clerk: the build came with a server, it works here and is in use. */

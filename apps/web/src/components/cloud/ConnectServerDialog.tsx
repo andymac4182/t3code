@@ -1,6 +1,7 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   type ConnectServer,
+  connectServerAccountId,
   connectServerHost,
   type ConnectServerSession,
   parseConnectServerAddress,
@@ -16,11 +17,11 @@ import type * as Exit from "effect/Exit";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { useId, useRef, useState } from "react";
 
-import { useConnectServerAccount } from "../../cloud/cloudAccount";
+import { useConnectServerAccount, useConnectServerSessions } from "../../cloud/cloudAccount";
 import {
-  connectServerSession,
+  connectServerRegistry,
   findConnectServer,
-  leaveConnectServer,
+  removeConnectServer,
   signInToConnectServer,
 } from "../../cloud/connectServerSession";
 import { isElectron } from "../../env";
@@ -47,6 +48,20 @@ import {
 /** Sign-in to a T3 Connect server the user names, and their account there once signed in. */
 export function ConnectServerDialog({ view }: { readonly view: ConnectServerDialogView }) {
   const [open, setOpen] = useState(true);
+  const sessions = useConnectServerSessions();
+  const isAccountView = view === "account" || (typeof view === "object" && view.kind === "account");
+  const accountSession = isAccountView
+    ? typeof view === "object"
+      ? (sessions.find((session) => session.server.url === view.serverUrl) ?? null)
+      : (sessions.find((session) => session.getAccount() !== null) ?? sessions[0] ?? null)
+    : null;
+  const initialServerUrl =
+    typeof view === "object" && view.kind === "sign-in" ? view.serverUrl : undefined;
+  const initialServer =
+    initialServerUrl !== undefined
+      ? (connectServerRegistry.getSession(initialServerUrl)?.server ?? null)
+      : null;
+
   return (
     <Dialog
       open={open}
@@ -55,13 +70,13 @@ export function ConnectServerDialog({ view }: { readonly view: ConnectServerDial
         if (!nextOpen) closeConnectServerDialog();
       }}
     >
-      <DialogPopup className={view === "account" ? "max-w-2xl" : "max-w-md"}>
+      <DialogPopup className={isAccountView ? "max-w-2xl" : "max-w-md"}>
         {view === "choose" ? (
           <ChooseView />
-        ) : view === "account" && connectServerSession ? (
-          <AccountView session={connectServerSession} onClose={() => setOpen(false)} />
+        ) : isAccountView && accountSession ? (
+          <AccountView session={accountSession} onClose={() => setOpen(false)} />
         ) : (
-          <SignInView onClose={() => setOpen(false)} />
+          <SignInView initialServer={initialServer} onClose={() => setOpen(false)} />
         )}
       </DialogPopup>
     </Dialog>
@@ -99,11 +114,17 @@ function ChooseView() {
   );
 }
 
-function SignInView({ onClose }: { readonly onClose: () => void }) {
+function SignInView({
+  initialServer,
+  onClose,
+}: {
+  readonly initialServer: ConnectServer | null;
+  readonly onClose: () => void;
+}) {
   const gt = useGT();
   const m = useMessages();
   const formId = useId();
-  const [server, setServer] = useState<ConnectServer | null>(connectServerSession?.server ?? null);
+  const [server, setServer] = useState<ConnectServer | null>(initialServer);
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -145,6 +166,16 @@ function SignInView({ onClose }: { readonly onClose: () => void }) {
     setBusy(false);
     setProblem(null);
     setServer(null);
+  };
+
+  const removeSavedServer = async () => {
+    if (!initialServer) return;
+    setBusy(true);
+    reportAtomCommandResult(await settlePromise(() => removeConnectServer(initialServer.url)), {
+      label: "connect server remove",
+    });
+    setBusy(false);
+    onClose();
   };
 
   const host = server === null ? null : connectServerHost(server);
@@ -221,13 +252,17 @@ function SignInView({ onClose }: { readonly onClose: () => void }) {
       </DialogPanel>
       <DialogFooter>
         {server !== null ? (
-          <Button variant="outline" onClick={chooseAnother}>
-            <T>Use another address</T>
-          </Button>
-        ) : connectServerSession ? (
-          <Button variant="outline" disabled={busy} onClick={() => void leaveConnectServer()}>
-            <T>Stop using your own server</T>
-          </Button>
+          <>
+            {initialServer !== null && initialServer.url === server.url ? (
+              <Button variant="outline" disabled={busy} onClick={() => void removeSavedServer()}>
+                <T>Remove</T>
+              </Button>
+            ) : (
+              <Button variant="outline" onClick={chooseAnother}>
+                <T>Use another address</T>
+              </Button>
+            )}
+          </>
         ) : (
           <Button variant="outline" onClick={onClose}>
             <T>Cancel</T>
@@ -252,10 +287,17 @@ function AccountView({
   readonly session: ConnectServerSession;
   readonly onClose: () => void;
 }) {
-  const account = useConnectServerAccount();
+  const account = useConnectServerAccount(session.server.url);
+  const accountId = account !== null ? connectServerAccountId(session.server, account) : null;
   const signOut = async () => {
     reportAtomCommandResult(await settlePromise(session.signOut), {
       label: "connect server sign-out",
+    });
+    onClose();
+  };
+  const remove = async () => {
+    reportAtomCommandResult(await settlePromise(() => removeConnectServer(session.server.url)), {
+      label: "connect server remove",
     });
     onClose();
   };
@@ -268,7 +310,7 @@ function AccountView({
       </DialogHeader>
       <DialogPanel>
         {/* No page for mobile clients: they are listed for push notifications, which only T3 sends. */}
-        <T3ConnectUserProfilePage />
+        <T3ConnectUserProfilePage accountId={accountId} />
       </DialogPanel>
       <DialogFooter>
         <p className="flex-1 self-center text-xs text-muted-foreground">
@@ -277,6 +319,9 @@ function AccountView({
             reach through it from this device. They stay on your account.
           </T>
         </p>
+        <Button variant="outline" onClick={() => void remove()}>
+          <T>Remove</T>
+        </Button>
         <Button variant="outline" onClick={() => void signOut()}>
           <T>Sign out</T>
         </Button>

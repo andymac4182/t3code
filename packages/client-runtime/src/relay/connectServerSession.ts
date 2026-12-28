@@ -194,3 +194,184 @@ export function createConnectServerSession(options: {
     },
   };
 }
+
+/** Version 2 storage format: multiple custom T3 Connect servers saved in one encrypted blob. */
+export const ConnectServerStoreRecord = Schema.Struct({
+  version: Schema.Literal(2),
+  servers: Schema.Array(ConnectServerRecord),
+});
+export type ConnectServerStoreRecord = typeof ConnectServerStoreRecord.Type;
+
+const ConnectServerStoreJson = Schema.fromJsonString(ConnectServerStoreRecord);
+const ConnectServerRecordJson = Schema.fromJsonString(ConnectServerRecord);
+const decodeStoreV2 = Schema.decodeOption(ConnectServerStoreJson);
+const decodeRecordV1 = Schema.decodeOption(ConnectServerRecordJson);
+const encodeStoreV2 = Schema.encodeSync(ConnectServerStoreJson);
+
+/** Decodes either v2 (multiple servers) or legacy v1 (single server), deduplicating by origin. */
+export function decodeConnectServerRecords(raw: string): ReadonlyArray<ConnectServerRecord> | null {
+  const v2 = decodeStoreV2(raw);
+  if (v2._tag === "Some") {
+    const seen = new Set<string>();
+    return v2.value.servers.filter((entry) => {
+      if (seen.has(entry.server.url)) return false;
+      seen.add(entry.server.url);
+      return true;
+    });
+  }
+  const v1 = decodeRecordV1(raw);
+  if (v1._tag === "Some") {
+    return [v1.value];
+  }
+  return null;
+}
+
+/** Encodes a list of custom server records, or null when empty so the store can be cleared. */
+export function encodeConnectServerRecords(
+  records: ReadonlyArray<ConnectServerRecord>,
+): string | null {
+  if (records.length === 0) return null;
+  return encodeStoreV2({ version: 2, servers: records });
+}
+
+export interface ConnectServerRegistry {
+  readonly getSessions: () => ReadonlyArray<ConnectServerSession>;
+  readonly getSession: (serverUrl: string) => ConnectServerSession | null;
+  readonly getRecords: () => ReadonlyArray<ConnectServerRecord>;
+  readonly subscribe: (onChange: () => void) => () => void;
+  /** Signs into an existing or newly added custom server live (no reload required). */
+  readonly signIn: (
+    server: ConnectServer,
+    account: ConnectServerAccount,
+  ) => Promise<ConnectServerSession>;
+  /** Signs out of one custom server while keeping it in the list. */
+  readonly signOut: (serverUrl: string) => Promise<void>;
+  /** Signs out (if needed) and removes one custom server from the saved list. */
+  readonly remove: (serverUrl: string) => Promise<void>;
+  /** Adopts an external update (e.g. from another browser tab) without reloading. */
+  readonly adopt: (records: ReadonlyArray<ConnectServerRecord>) => void;
+}
+
+/**
+ * Manages 0..N custom T3 Connect server sessions live in one store, alongside hosted T3 Connect.
+ * Adding, signing into, signing out of, or removing a custom server updates listeners in place.
+ */
+export function createConnectServerRegistry(options: {
+  readonly initialRecords: ReadonlyArray<ConnectServerRecord>;
+  readonly clientId: string;
+  readonly save: (records: ReadonlyArray<ConnectServerRecord>) => Promise<void>;
+  readonly exclusively?: <A>(
+    refresh: (saved: ReadonlyArray<ConnectServerRecord>) => Promise<A>,
+  ) => Promise<A>;
+  readonly runPromise: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) => Promise<A>;
+}): ConnectServerRegistry {
+  const sessions = new Map<string, ConnectServerSession>();
+  const listeners = new Set<() => void>();
+  let snapshot: ReadonlyArray<ConnectServerSession> = [];
+  let saves: Promise<void> = Promise.resolve();
+
+  const currentRecords = (): ReadonlyArray<ConnectServerRecord> =>
+    [...sessions.values()].map((session) => ({
+      server: session.server,
+      account: session.getAccount(),
+    }));
+
+  const emit = () => {
+    snapshot = [...sessions.values()];
+    for (const listener of listeners) listener();
+  };
+
+  const persistAll = (): Promise<void> => {
+    const records = currentRecords();
+    const run = saves.then(() => options.save(records));
+    saves = run.catch(() => undefined);
+    return run;
+  };
+
+  const attachSession = (record: ConnectServerRecord): ConnectServerSession => {
+    const serverUrl = record.server.url;
+    const session = createConnectServerSession({
+      record,
+      clientId: options.clientId,
+      save: async () => {
+        if (!sessions.has(serverUrl)) return;
+        await persistAll();
+      },
+      ...(options.exclusively === undefined
+        ? {}
+        : {
+            exclusively: (refresh) =>
+              options.exclusively!((all) =>
+                refresh(all.find((entry) => entry.server.url === serverUrl) ?? null),
+              ),
+          }),
+      runPromise: options.runPromise,
+    });
+    session.subscribe(emit);
+    sessions.set(serverUrl, session);
+    return session;
+  };
+
+  for (const record of options.initialRecords) {
+    if (!sessions.has(record.server.url)) {
+      attachSession(record);
+    }
+  }
+  snapshot = [...sessions.values()];
+
+  return {
+    getSessions: () => snapshot,
+    getSession: (serverUrl) => sessions.get(serverUrl) ?? null,
+    getRecords: currentRecords,
+    subscribe: (onChange) => {
+      listeners.add(onChange);
+      return () => listeners.delete(onChange);
+    },
+    signIn: async (server, account) => {
+      const existing = sessions.get(server.url);
+      if (existing) {
+        await existing.signIn(server, account);
+        emit();
+        return existing;
+      }
+      const created = attachSession({ server, account });
+      await persistAll();
+      emit();
+      return created;
+    },
+    signOut: async (serverUrl) => {
+      const existing = sessions.get(serverUrl);
+      if (!existing) return;
+      await existing.signOut();
+      emit();
+    },
+    remove: async (serverUrl) => {
+      const existing = sessions.get(serverUrl);
+      if (!existing) return;
+      if (existing.getAccount() !== null) {
+        await existing.signOut();
+      }
+      sessions.delete(serverUrl);
+      await persistAll();
+      emit();
+    },
+    adopt: (records) => {
+      const incomingUrls = new Set(records.map((entry) => entry.server.url));
+      for (const [url, existing] of sessions) {
+        if (!incomingUrls.has(url)) {
+          existing.adopt(null);
+          sessions.delete(url);
+        }
+      }
+      for (const record of records) {
+        const existing = sessions.get(record.server.url);
+        if (existing) {
+          existing.adopt(record);
+        } else {
+          attachSession(record);
+        }
+      }
+      emit();
+    },
+  };
+}

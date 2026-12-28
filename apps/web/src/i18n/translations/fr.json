@@ -12928,7 +12928,6 @@
   "d30811975cb98e46": "Vous vous connectez sur la page de ce serveur, puis vous revenez ici.",
   "351f29b40b4bf6f9": "Terminez la connexion dans votre navigateur.",
   "08018ff7214d8865": "Utiliser une autre adresse",
-  "d276758460341eef": "Ne plus utiliser votre propre serveur",
   "819d8809df35d349": ["Si vous vous déconnectez de ", { "i": 1, "v": "v" }, ", les ordinateurs accessibles par ce serveur sont retirés de cet appareil. Ils restent sur votre compte."],
   "cd54512f1e4f9f95": "Machines en attente d'ajout",
   "d0f0ffdbc8828415": ["Indiqué : ", { "i": 1, "v": "v" }, " ", { "i": 2, "v": "v" }, ", T3 Code ", { "i": 3, "v": "v" }],

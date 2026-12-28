@@ -4,7 +4,7 @@ import {
   type ConnectServer,
   type ConnectServerAccount,
   ConnectServerSignInRequest,
-  createConnectServerSession,
+  createConnectServerRegistry,
   discoverConnectServer,
   makeConnectServerSignInRequest,
 } from "@t3tools/client-runtime/relay";
@@ -25,17 +25,21 @@ import { msg } from "gt-react";
 import { runtime } from "../lib/runtime";
 import {
   connectServerChanges,
-  launchConnectServerRecord,
-  readConnectServerRecord,
-  saveConnectServerRecord,
+  launchConnectServerRecords,
+  readConnectServerRecords,
+  saveConnectServerRecords,
 } from "./connectServerRecord";
 
 const PENDING_SIGN_IN_STORAGE_KEY = "t3code:connect-server-sign-in:v1";
-const PendingSignIn = Schema.fromJsonString(
-  Schema.Struct({ request: ConnectServerSignInRequest, returnTo: Schema.String }),
-);
-const encodePendingSignIn = Schema.encodeSync(PendingSignIn);
-const decodePendingSignIn = Schema.decodeEffect(PendingSignIn);
+const PendingSignInEntry = Schema.Struct({
+  request: ConnectServerSignInRequest,
+  returnTo: Schema.String,
+});
+const PendingSignInList = Schema.fromJsonString(Schema.Array(PendingSignInEntry));
+const PendingSignInSingle = Schema.fromJsonString(PendingSignInEntry);
+const encodePendingSignIns = Schema.encodeSync(PendingSignInList);
+const decodePendingSignIns = Schema.decodeOption(PendingSignInList);
+const decodePendingSignInSingle = Schema.decodeOption(PendingSignInSingle);
 
 const signInClientId =
   typeof window !== "undefined" && window.desktopBridge
@@ -44,29 +48,19 @@ const signInClientId =
 
 const layerCrypto = Layer.merge(SecureRandom.layerWebCrypto, Digest.layerWebCrypto);
 
-/** The user's own server and its account, or null while the app uses the server it was built with. */
-export const connectServerSession =
-  launchConnectServerRecord === null
-    ? null
-    : createConnectServerSession({
-        record: launchConnectServerRecord,
-        clientId: signInClientId,
-        save: saveConnectServerRecord,
-        // Web Locks need a secure context, which signing in needs too.
-        exclusively: (refresh) =>
-          navigator.locks.request("t3code:connect-server", () =>
-            refresh(readConnectServerRecord()),
-          ),
-        runPromise: runtime.runPromise,
-      });
+/** All custom T3 Connect servers the user has added, managed live alongside hosted T3 Connect. */
+export const connectServerRegistry = createConnectServerRegistry({
+  initialRecords: launchConnectServerRecords,
+  clientId: signInClientId,
+  save: saveConnectServerRecords,
+  // Web Locks need a secure context, which signing in needs too.
+  exclusively: (refresh) =>
+    navigator.locks.request("t3code:connect-server", () => refresh(readConnectServerRecords())),
+  runPromise: runtime.runPromise,
+});
 
 connectServerChanges?.addEventListener("message", () => {
-  const record = readConnectServerRecord();
-  if (record?.server.url !== launchConnectServerRecord?.server.url) {
-    window.location.reload();
-  } else {
-    connectServerSession?.adopt(record);
-  }
+  connectServerRegistry.adopt(readConnectServerRecords());
 });
 
 class ConnectServerBrowserError extends Schema.TaggedError<ConnectServerBrowserError>()(
@@ -102,15 +96,10 @@ const finishSignIn = Effect.fn("web.connectServer.finishSignIn")(function* (
   server: ConnectServer,
   account: ConnectServerAccount,
 ) {
-  const current = connectServerSession?.server.url === server.url ? connectServerSession : null;
   yield* Effect.tryPromise({
-    try: () =>
-      current
-        ? current.signIn(server, account)
-        : saveConnectServerRecord({ server, account, replacedServer: true }),
+    try: () => connectServerRegistry.signIn(server, account),
     catch: (cause) => new ConnectServerSaveError({ cause }),
   });
-  return current !== null;
 });
 
 const signInOnDesktop = Effect.fn("web.connectServer.signInOnDesktop")(function* (
@@ -129,8 +118,17 @@ const signInOnDesktop = Effect.fn("web.connectServer.signInOnDesktop")(function*
     catch: (cause) => new ConnectServerBrowserError({ cause }),
   });
   const account = yield* completeConnectServerSignIn(request, callbackUrl);
-  if (!(yield* finishSignIn(server, account))) window.location.reload();
+  yield* finishSignIn(server, account);
 });
+
+function readPendingSignIns(): ReadonlyArray<typeof PendingSignInEntry.Type> {
+  const encoded = window.sessionStorage.getItem(PENDING_SIGN_IN_STORAGE_KEY);
+  if (encoded === null) return [];
+  const list = decodePendingSignIns(encoded);
+  if (list._tag === "Some") return list.value;
+  const single = decodePendingSignInSingle(encoded);
+  return single._tag === "Some" ? [single.value] : [];
+}
 
 const leaveForSignIn = Effect.fn("web.connectServer.leaveForSignIn")(function* (
   server: ConnectServer,
@@ -142,9 +140,10 @@ const leaveForSignIn = Effect.fn("web.connectServer.leaveForSignIn")(function* (
   });
   const returnTo = window.location.pathname + window.location.search + window.location.hash;
   // This tab's own storage: only the tab that asked can take the answer.
+  const existing = readPendingSignIns().filter((entry) => entry.request.server.url !== server.url);
   window.sessionStorage.setItem(
     PENDING_SIGN_IN_STORAGE_KEY,
-    encodePendingSignIn({ request, returnTo }),
+    encodePendingSignIns([...existing, { request, returnTo }]),
   );
   window.location.assign(authorizationUrl);
   return yield* Effect.never;
@@ -160,12 +159,31 @@ export function signInToConnectServer(server: ConnectServer) {
   );
 }
 
-const takePendingSignIn = Effect.fn("web.connectServer.takePendingSignIn")(function* () {
-  const encoded = window.sessionStorage.getItem(PENDING_SIGN_IN_STORAGE_KEY);
-  window.sessionStorage.removeItem(PENDING_SIGN_IN_STORAGE_KEY);
-  return yield* decodePendingSignIn(encoded ?? "").pipe(
-    Effect.mapError((cause) => new ConnectServerBrowserError({ cause })),
-  );
+const takePendingSignIn = Effect.fn("web.connectServer.takePendingSignIn")(function* (
+  answerUrl: string,
+) {
+  const pending = readPendingSignIns();
+  const state = (() => {
+    try {
+      return new URL(answerUrl).searchParams.get("state");
+    } catch {
+      return null;
+    }
+  })();
+  const matched =
+    (state !== null ? pending.find((entry) => entry.request.state === state) : undefined) ??
+    (pending.length === 1 ? pending[0] : undefined);
+  if (matched === undefined) {
+    window.sessionStorage.removeItem(PENDING_SIGN_IN_STORAGE_KEY);
+    return yield* new ConnectServerBrowserError({ cause: "No matching pending sign-in request." });
+  }
+  const remaining = pending.filter((entry) => entry !== matched);
+  if (remaining.length === 0) {
+    window.sessionStorage.removeItem(PENDING_SIGN_IN_STORAGE_KEY);
+  } else {
+    window.sessionStorage.setItem(PENDING_SIGN_IN_STORAGE_KEY, encodePendingSignIns(remaining));
+  }
+  return matched;
 });
 
 let callback: Promise<Awaited<ReturnType<typeof runCallback>>> | null = null;
@@ -176,7 +194,7 @@ const runCallback = () => {
   window.history.replaceState(window.history.state, "", CONNECT_WEB_SIGN_IN_CALLBACK_PATH);
   return runtime.runPromiseExit(
     Effect.gen(function* () {
-      const { request, returnTo } = yield* takePendingSignIn();
+      const { request, returnTo } = yield* takePendingSignIn(answer);
       const account = yield* completeConnectServerSignIn(request, answer);
       yield* finishSignIn(request.server, account);
       window.location.replace(window.location.origin + returnTo);
@@ -187,8 +205,7 @@ const runCallback = () => {
 /** Takes the server's answer from the address and goes back to where the sign-in began. */
 export const finishConnectServerCallback = () => (callback ??= runCallback());
 
-/** Back to the server the app was built with. Only offered signed out, when nothing is left here. */
-export async function leaveConnectServer(): Promise<void> {
-  await saveConnectServerRecord(null);
-  window.location.reload();
+/** Removes a custom server (signing out first if needed) without reloading the page. */
+export async function removeConnectServer(serverUrl: string): Promise<void> {
+  await connectServerRegistry.remove(serverUrl);
 }

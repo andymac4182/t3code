@@ -143,7 +143,12 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
           const generation = current.relayGeneration;
           if (!current.listed || generation === undefined) return;
           const saved = yield* SubscriptionRef.get(registry.entries);
-          for (const { environment, availability, status } of current.environments.values()) {
+          for (const {
+            environment,
+            availability,
+            status,
+            relayUrl,
+          } of current.environments.values()) {
             const environmentId = environment.environmentId;
             // A machine saved over another route gets no T3 Connect route. An incompatible host
             // is saved when a later health check accepts it.
@@ -161,7 +166,11 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
             yield* registry
               .register(
                 new RelayConnectionRegistration({
-                  target: new RelayConnectionTarget({ environmentId, label: environment.label }),
+                  target: new RelayConnectionTarget({
+                    environmentId,
+                    label: environment.label,
+                    ...(relayUrl !== undefined ? { relayUrl } : {}),
+                  }),
                 }),
                 { adopt: generation },
               )

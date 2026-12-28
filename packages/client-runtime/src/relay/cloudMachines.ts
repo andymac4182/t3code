@@ -21,7 +21,7 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type AtomCommandScheduler, createRuntimeCommand } from "../state/runtime.ts";
 import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import * as ManagedRelay from "./managedRelay.ts";
-import { type ManagedRelaySessionError, requireSessionClerkToken } from "./managedRelayState.ts";
+import { type ManagedRelaySessionError, requireSessionForAccount } from "./managedRelayState.ts";
 
 /** The server answers a wait for changes within 25 seconds. */
 const CHANGES_TIMEOUT_MS = 40_000;
@@ -44,8 +44,15 @@ const call = Effect.fn("clientRuntime.cloudMachines.call")(function* <A>(
   accountId: string,
   request: ManagedRelay.CloudMachinesCall<A>,
 ) {
-  const clerkToken = yield* requireSessionClerkToken(registry, accountId, "use-cloud-machines");
-  const relay = yield* ManagedRelay.ManagedRelayClient;
+  const { session, clerkToken } = yield* requireSessionForAccount(
+    registry,
+    accountId,
+    "use-cloud-machines",
+  );
+  const relay = yield* ManagedRelay.resolveManagedRelayClient(
+    yield* ManagedRelay.ManagedRelayClient,
+    session.relayUrl,
+  );
   return yield* relay.requestCloudMachines({ ...request, clerkToken });
 });
 
@@ -142,8 +149,15 @@ export const followCloudMachines = (registry: AtomRegistry.AtomRegistry, account
  */
 export const waitForCloudMachineLink = Effect.fn("clientRuntime.cloudMachines.waitForLink")(
   function* (registry: AtomRegistry.AtomRegistry, accountId: string, environmentId: EnvironmentId) {
-    const clerkToken = yield* requireSessionClerkToken(registry, accountId, "use-cloud-machines");
-    const relay = yield* ManagedRelay.ManagedRelayClient;
+    const { session, clerkToken } = yield* requireSessionForAccount(
+      registry,
+      accountId,
+      "use-cloud-machines",
+    );
+    const relay = yield* ManagedRelay.resolveManagedRelayClient(
+      yield* ManagedRelay.ManagedRelayClient,
+      session.relayUrl,
+    );
     for (let check = 0; check < LINK_CHECKS; check++) {
       if (check > 0) yield* Effect.sleep(Duration.seconds(1));
       const linked = yield* relay.listEnvironments({ clerkToken });

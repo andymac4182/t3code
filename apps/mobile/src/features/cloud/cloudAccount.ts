@@ -1,8 +1,12 @@
 import { useAuth, useUser } from "@clerk/expo";
-import { connectServerAccountId } from "@t3tools/client-runtime/relay";
+import {
+  connectServerAccountId,
+  type ConnectServerAccount,
+  type ConnectServerSession,
+} from "@t3tools/client-runtime/relay";
 import { useSyncExternalStore } from "react";
 
-import { connectServerSession } from "./connectServerSession";
+import { connectServerRegistry } from "./connectServerSession";
 import {
   hasCloudPublicConfig,
   resolveCloudPublicConfig,
@@ -24,6 +28,23 @@ const NO_ACCOUNT: CloudAccount = {
   getToken: async () => null,
 };
 
+const subscribeRegistry = (onChange: () => void) => connectServerRegistry.subscribe(onChange);
+const readSessions = (): ReadonlyArray<ConnectServerSession> => connectServerRegistry.getSessions();
+
+/** All custom T3 Connect servers saved on this device (signed in or signed out). */
+export const useConnectServerSessions = (): ReadonlyArray<ConnectServerSession> =>
+  useSyncExternalStore(subscribeRegistry, readSessions);
+
+/** Account of one custom server (or the first signed-in/saved custom server when omitted). */
+export function useConnectServerAccount(serverUrl?: string): ConnectServerAccount | null {
+  const sessions = useConnectServerSessions();
+  const target =
+    serverUrl !== undefined
+      ? sessions.find((session) => session.server.url === serverUrl)
+      : (sessions.find((session) => session.getAccount() !== null) ?? sessions[0]);
+  return target?.getAccount() ?? null;
+}
+
 function useClerkAccount(): CloudAccount {
   const { isLoaded, isSignedIn, userId, getToken } = useAuth({ treatPendingAsSignedOut: false });
   return {
@@ -36,26 +57,22 @@ function useClerkAccount(): CloudAccount {
 
 const useClerkEmail = () => useUser().user?.primaryEmailAddress?.emailAddress;
 
-const subscribeToConnectServer = (onChange: () => void) =>
-  connectServerSession?.subscribe(onChange) ?? (() => {});
-const readConnectServerAccount = () => connectServerSession?.getAccount() ?? null;
-
-function useConnectServerAccount(): CloudAccount {
-  const account = useSyncExternalStore(subscribeToConnectServer, readConnectServerAccount);
-  if (connectServerSession === null || account === null) return NO_ACCOUNT;
+function useCustomServerCloudAccount(): CloudAccount {
+  const sessions = useConnectServerSessions();
+  const signedIn = sessions.find((session) => session.getAccount() !== null) ?? null;
+  const account = signedIn?.getAccount() ?? null;
+  if (signedIn === null || account === null) return NO_ACCOUNT;
   return {
     isLoaded: true,
     isSignedIn: true,
-    userId: connectServerAccountId(connectServerSession.server, account),
-    getToken: connectServerSession.readToken,
+    userId: connectServerAccountId(signedIn.server, account),
+    getToken: signedIn.readToken,
   };
 }
 
-const useConnectServerEmail = () =>
-  useSyncExternalStore(subscribeToConnectServer, readConnectServerAccount)?.email ?? undefined;
+const useCustomServerEmail = () => useConnectServerAccount()?.email ?? undefined;
 
-// Clerk's hooks throw without its provider, which only mounts for the server the build came with.
-// That is settled at launch, so a component calls the same hooks for as long as it lives.
+// Clerk's hooks throw without its provider, which mounts whenever hosted config is present.
 const usesClerk = resolveCloudPublicConfig().clerk.publishableKey !== null;
-export const useCloudAccount = usesClerk ? useClerkAccount : useConnectServerAccount;
-export const useCloudAccountEmail = usesClerk ? useClerkEmail : useConnectServerEmail;
+export const useCloudAccount = usesClerk ? useClerkAccount : useCustomServerCloudAccount;
+export const useCloudAccountEmail = usesClerk ? useClerkEmail : useCustomServerEmail;

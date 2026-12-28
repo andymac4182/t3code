@@ -59,7 +59,7 @@ export function connectionRouteId(target: ConnectionTarget): string {
     case "PrimaryConnectionTarget":
       return "primary";
     case "RelayConnectionTarget":
-      return RELAY_ROUTE_ID;
+      return target.relayUrl ? `${RELAY_ROUTE_ID}:${target.relayUrl}` : RELAY_ROUTE_ID;
     case "BearerConnectionTarget":
     case "SshConnectionTarget":
       return target.connectionId;
@@ -634,14 +634,22 @@ export function isPairedOverConnect(route: ConnectionRoute): boolean {
 }
 
 /**
- * What a T3 Connect sign-out leaves: no Connect route, nothing learned through it, and no
- * address paired with a code minted over it, so the next account inherits none of them.
+ * What a T3 Connect sign-out leaves: no Connect route for the server that signed out, nothing
+ * learned through it, and (when signing out of all servers or the hosted server) no address paired
+ * with a code minted over it, so the next account inherits none of them.
  */
 export function routesAfterSignOut(
   routes: ReadonlyArray<ConnectionRoute>,
+  relayUrl?: string | null,
 ): ReadonlyArray<ConnectionRoute> {
   return routes
-    .filter((route) => route.target._tag === "RelayConnectionTarget" || isPairedOverConnect(route))
+    .filter((route) => {
+      if (route.target._tag === "RelayConnectionTarget") {
+        if (relayUrl === undefined) return true;
+        return (route.target.relayUrl ?? null) === relayUrl;
+      }
+      return relayUrl === undefined || relayUrl === null ? isPairedOverConnect(route) : false;
+    })
     .reduce(
       (remaining, route) => routesAfterRemoving(remaining, connectionRouteId(route.target)),
       routes,
@@ -701,8 +709,8 @@ export function pendingRouteOrder(
 }
 
 /** Whether a T3 Connect sign-out removes the whole environment. */
-export function removedWithRelay(entry: ConnectionCatalogEntry): boolean {
-  return routesAfterSignOut(connectionRoutes(entry)).length === 0;
+export function removedWithRelay(entry: ConnectionCatalogEntry, relayUrl?: string | null): boolean {
+  return routesAfterSignOut(connectionRoutes(entry), relayUrl).length === 0;
 }
 
 export function sshTargetKey(target: DesktopSshEnvironmentTarget): string {

@@ -78,10 +78,10 @@ function resolveBuildConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   } satisfies CloudPublicConfig;
 }
 
-/** The build's own config, or the server chosen instead of it, which has no Clerk. */
+/** The build's own hosted config (unless MDM locks the device to a single organization server). */
 export function resolveCloudPublicConfig(): CloudPublicConfig {
   const buildConfig = resolveBuildConfig();
-  if (launchConnectServerRecord === null && managedConnectServerUrl === undefined) {
+  if (managedConnectServerUrl === undefined) {
     return buildHasConnectServer() ? buildConfig : { ...buildConfig, clerk: NO_CLERK };
   }
   return {

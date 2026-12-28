@@ -69,11 +69,11 @@ function confirmDeregister(
   });
 }
 
-export function T3ConnectProfilePage() {
+export function T3ConnectProfilePage(props?: { readonly accountId?: string | null }) {
   const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
-  const environmentsState = useManagedRelayEnvironments();
+  const environmentsState = useManagedRelayEnvironments(props?.accountId);
   const hostRequests = useManagedRelayHostRequests();
   const deregisterEnvironment = useAtomCommand(deregisterManagedRelayEnvironmentCommand, {
     reportFailure: false,

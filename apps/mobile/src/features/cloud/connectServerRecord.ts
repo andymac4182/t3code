@@ -1,7 +1,9 @@
 import { usableConnectServerRecord } from "@t3tools/client-runtime/managed-app-config";
-import { ConnectServerRecord } from "@t3tools/client-runtime/relay";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
+import {
+  type ConnectServerRecord,
+  decodeConnectServerRecords,
+  encodeConnectServerRecords,
+} from "@t3tools/client-runtime/relay";
 import * as SecureStore from "expo-secure-store";
 
 import { managedConnectServerUrl } from "../../lib/managedAppConfig";
@@ -14,36 +16,46 @@ const CONNECT_SERVER_OPTIONS = {
   keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
 };
 
-const ConnectServerRecordJson = Schema.fromJsonString(ConnectServerRecord);
-const decodeRecord = Schema.decodeOption(ConnectServerRecordJson);
-const encodeRecord = Schema.encodeSync(ConnectServerRecordJson);
-
-function readLaunchRecord(): ConnectServerRecord | "unreadable" | null {
+function readLaunchRecords(): ReadonlyArray<ConnectServerRecord> | "unreadable" {
   try {
     const encoded = SecureStore.getItem(CONNECT_SERVER_KEY, CONNECT_SERVER_OPTIONS);
-    const record = encoded === null ? null : Option.getOrNull(decodeRecord(encoded));
-    // The organization's server replaces the one the user chose, which stays saved until they
-    // sign in to it.
-    return usableConnectServerRecord(record, managedConnectServerUrl);
+    const records = encoded === null ? [] : (decodeConnectServerRecords(encoded) ?? []);
+    if (managedConnectServerUrl !== undefined) {
+      // On MDM-managed devices, only the organization's server is usable.
+      const matched = records.find((entry) => entry.server.url === managedConnectServerUrl) ?? null;
+      const usable = usableConnectServerRecord(matched, managedConnectServerUrl);
+      return usable === null ? [] : [usable];
+    }
+    return records;
   } catch (error) {
     // Before the first unlock the choice is unknown, and assuming T3's server would sign out of
     // the user's own.
     if (!isProtectedDataAvailableSync()) return "unreadable";
-    console.warn("[t3-connect] could not read the saved server", error);
-    return null;
+    console.warn("[t3-connect] could not read the saved servers", error);
+    return [];
   }
 }
 
-/**
- * The server this launch uses, or null for the one the build came with. The relay client, Clerk and
- * push registration all take their server at launch, so a change is saved and the app reloads.
- */
-export const launchConnectServerRecord = readLaunchRecord();
+/** Saved custom T3 Connect servers at launch, or "unreadable" before first unlock. */
+export const launchConnectServerRecords = readLaunchRecords();
 
-export async function saveConnectServerRecord(record: ConnectServerRecord | null): Promise<void> {
-  if (record === null) {
+/** First saved custom server at launch, kept for compatibility with single-server helpers. */
+export const launchConnectServerRecord: ConnectServerRecord | "unreadable" | null =
+  launchConnectServerRecords === "unreadable"
+    ? "unreadable"
+    : (launchConnectServerRecords[0] ?? null);
+
+export async function saveConnectServerRecords(
+  records: ReadonlyArray<ConnectServerRecord>,
+): Promise<void> {
+  const encoded = encodeConnectServerRecords(records);
+  if (encoded === null) {
     await SecureStore.deleteItemAsync(CONNECT_SERVER_KEY, CONNECT_SERVER_OPTIONS);
     return;
   }
-  await SecureStore.setItemAsync(CONNECT_SERVER_KEY, encodeRecord(record), CONNECT_SERVER_OPTIONS);
+  await SecureStore.setItemAsync(CONNECT_SERVER_KEY, encoded, CONNECT_SERVER_OPTIONS);
+}
+
+export async function saveConnectServerRecord(record: ConnectServerRecord | null): Promise<void> {
+  await saveConnectServerRecords(record === null ? [] : [record]);
 }

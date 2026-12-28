@@ -13119,7 +13119,6 @@
   "d30811975cb98e46": "Du meldest dich auf der Seite dieses Servers an und kommst hierher zurück.",
   "351f29b40b4bf6f9": "Schließe die Anmeldung in deinem Browser ab.",
   "08018ff7214d8865": "Andere Adresse verwenden",
-  "d276758460341eef": "Eigenen Server nicht mehr verwenden",
   "819d8809df35d349": ["Wenn du dich von ", { "i": 1, "v": "v" }, " abmeldest, werden die Computer, die du darüber erreichst, von diesem Gerät entfernt. In deinem Konto bleiben sie erhalten."],
   "cd54512f1e4f9f95": "Rechner, die beitreten möchten",
   "d0f0ffdbc8828415": ["Gemeldet: ", { "i": 1, "v": "v" }, " ", { "i": 2, "v": "v" }, ", T3 Code ", { "i": 3, "v": "v" }],

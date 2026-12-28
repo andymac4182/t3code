@@ -139,8 +139,11 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       });
     }
     if (profile.authorization === "t3-connect") {
+      const credId = credentialConnectionId(target.connectionId);
+      const relayUrl = credId.startsWith("relay:") ? credId.slice("relay:".length) : undefined;
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
+        ...(relayUrl !== undefined ? { relayUrl } : {}),
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
       });
       return { ...authorized, target } satisfies PreparedConnection;
@@ -208,6 +211,7 @@ const makeRelayBroker = Effect.fn("clientRuntime.connection.broker.makeRelay")(f
     function* (target: RelayConnectionTarget) {
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
+        ...(target.relayUrl !== undefined ? { relayUrl: target.relayUrl } : {}),
       });
       return {
         ...authorized,

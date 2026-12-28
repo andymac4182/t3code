@@ -8,7 +8,7 @@ import { FingerprintPatternIcon, MailIcon, ServerIcon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
 import { supportsConnectServers } from "../../cloud/connectServerRecord";
-import { connectServerSession } from "../../cloud/connectServerSession";
+import { useConnectServerSessions } from "../../cloud/cloudAccount";
 import { hasCloudPublicConfig, usesClerk } from "../../cloud/publicConfig";
 import { isElectron } from "../../env";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
@@ -94,12 +94,13 @@ export function DesktopSignInStep({
   const [skipped, setSkipped] = useLocalStorage(SKIPPED_STORAGE_KEY, false, Schema.Boolean);
   // Skip works even when storage refuses the write; storing it only spares the next launch.
   const [skippedNow, setSkippedNow] = useState(false);
+  const customSessions = useConnectServerSessions();
   if (
     !enabled ||
     !isElectron ||
     !hasCloudPublicConfig() ||
-    // The user already chose where to sign in, and it is not with Clerk.
-    connectServerSession !== null ||
+    // The user already signed into a custom server.
+    customSessions.some((session) => session.getAccount() !== null) ||
     !hydrated ||
     onboardingDone ||
     connectDenied ||

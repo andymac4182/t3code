@@ -89,6 +89,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
+      readonly relayUrl?: string;
       /**
        * The access token is not bound to an origin, and each proof is minted
        * for the URL it signs, so a token from the relay also works on the
@@ -112,6 +113,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
     >;
     readonly authorizeDpopHttp: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
+      readonly relayUrl?: string;
       readonly rejectedAccessToken?: string;
       readonly directHttpBaseUrl?: string;
     }) => Effect.Effect<AuthorizedRemoteHttpEnvironment, ConnectionAttemptError>;
@@ -376,13 +378,25 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       ...translatableDetail(msg("The T3 Connect sign-in did not load.")),
     });
 
+  const resolveSessionHandle = Effect.fnUntraced(function* (relayUrl: string | undefined) {
+    if (cloudSession.forRelay !== undefined) {
+      return yield* cloudSession.forRelay(relayUrl);
+    }
+    const current = yield* cloudSession.identity;
+    return Option.map(current, (identity) => ({
+      identity,
+      clerkToken: cloudSession.clerkToken,
+    }));
+  });
+
   const assertSession = Effect.fnUntraced(function* (
     identity: ClientCapabilities.CloudSessionIdentity,
   ) {
-    const current = yield* cloudSession.identity;
-    if (Option.isNone(current) || current.value !== identity) {
+    const current = yield* resolveSessionHandle(identity.relayUrl);
+    if (Option.isNone(current) || current.value.identity !== identity) {
       return yield* sessionChanged();
     }
+    return current.value;
   });
 
   // The lock covers this runtime. Shared stores must also guard against another tab's renewal.
@@ -407,15 +421,16 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     environmentId: EnvironmentId,
     identity: ClientCapabilities.CloudSessionIdentity,
   ) {
-    yield* assertSession(identity);
-    const clerkToken = yield* cloudSession.clerkToken.pipe(
+    const handle = yield* assertSession(identity);
+    const clerkToken = yield* handle.clerkToken.pipe(
       Effect.withSpan("relay.connection.cloudSessionToken.resolve"),
     );
     const deviceId = yield* deviceIdentity.deviceId.pipe(
       Effect.withSpan("relay.connection.deviceIdentity.resolve"),
     );
     yield* assertSession(identity);
-    const connected = yield* relay
+    const relayClient = yield* ManagedRelay.resolveManagedRelayClient(relay, identity.relayUrl);
+    const connected = yield* relayClient
       .connectEnvironment({
         clerkToken,
         scopes: [RelayEnvironmentConnectScope],
@@ -501,12 +516,12 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
   const getDpopToken = Effect.fn("clientRuntime.connection.remote.getDpopToken")(function* (
     input: Parameters<RemoteEnvironmentAuthorization["Service"]["authorizeDpopHttp"]>[0],
   ) {
-    const session = yield* cloudSession.identity;
+    const session = yield* resolveSessionHandle(input.relayUrl);
     if (Option.isNone(session)) {
       const elapsed = (yield* Clock.monotonicTimeNanos) - startedAt;
       return yield* elapsed < CLOUD_SESSION_LOAD_GRACE_NANOS ? sessionPending() : signInMissing();
     }
-    const identity = session.value;
+    const identity = session.value.identity;
     const thumbprint = yield* signer.thumbprint.pipe(
       Effect.mapError(
         () =>
@@ -593,8 +608,8 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
                   Effect.withSpan("environment.authorization.accessToken.persist"),
                 );
                 if (saved === false) return issued;
-                const current = yield* cloudSession.identity;
-                if (Option.isNone(current) || current.value !== identity) {
+                const current = yield* resolveSessionHandle(identity.relayUrl);
+                if (Option.isNone(current) || current.value.identity !== identity) {
                   yield* removeRejectedToken(input.expectedEnvironmentId, token.accessToken);
                   return yield* sessionChanged();
                 }

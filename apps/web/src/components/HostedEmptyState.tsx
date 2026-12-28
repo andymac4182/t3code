@@ -7,7 +7,7 @@ import { type ReactNode, useState } from "react";
 import { APP_DISPLAY_NAME, DESKTOP_DOWNLOAD_URL } from "~/branding";
 import { useCloudAccount } from "~/cloud/cloudAccount";
 import { supportsConnectServers } from "~/cloud/connectServerRecord";
-import { connectServerSession } from "~/cloud/connectServerSession";
+import { useConnectServerSessions } from "~/cloud/cloudAccount";
 import { usesClerk } from "~/cloud/publicConfig";
 import { isElectron } from "../env";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -24,7 +24,8 @@ import { WorkspacePageHeader } from "./WorkspacePageHeader";
 /** Home screen for the hosted app before any computer is added. */
 export function HostedEmptyState() {
   // Without a server yet, pairing is the shorter way, and naming a server is offered below it.
-  const cloudEnabled = usesClerk || connectServerSession !== null;
+  const customSessions = useConnectServerSessions();
+  const cloudEnabled = usesClerk || customSessions.length > 0;
   const localEnvironmentOff = isLocalEnvironmentDisabled();
 
   return (

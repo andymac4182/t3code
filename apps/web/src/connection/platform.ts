@@ -23,7 +23,13 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  findManagedRelaySessionForRelay,
+  managedRelayAccountChanges,
+  type ManagedRelaySession,
+  managedRelaySessionAtom,
+  managedRelaySessionsAtom,
+} from "@t3tools/client-runtime/relay";
 import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -460,6 +466,33 @@ const layerCapabilities = Layer.effectContext(
     const presentation = ClientCapabilities.ClientPresentation.of({
       metadata: currentClientMetadata(),
     });
+    const readSessionToken = Effect.fn("web.connectionPlatform.cloudSession.readToken")(function* (
+      session: ManagedRelaySession,
+    ) {
+      const m = yield* Effect.promise(() => getMessages());
+      const token = yield* session.readClerkToken().pipe(
+        Effect.mapError(
+          (error) =>
+            new ConnectionTransientError({
+              reason: "network",
+              detail: error.message,
+            }),
+        ),
+      );
+      if (token === null) {
+        return yield* new ConnectionBlockedError({
+          reason: "authentication",
+          detail: m(msg("The T3 Connect session is unavailable.")),
+        });
+      }
+      return token;
+    });
+    const toSessionHandle = (
+      session: ManagedRelaySession,
+    ): ClientCapabilities.CloudSessionHandle => ({
+      identity: session,
+      clerkToken: readSessionToken(session),
+    });
     const cloudSession = ClientCapabilities.CloudSession.of({
       identity: Effect.sync(() =>
         Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
@@ -473,23 +506,22 @@ const layerCapabilities = Layer.effectContext(
             detail: m(msg("Sign in to T3 Connect to connect this environment.")),
           });
         }
-        const token = yield* session.readClerkToken().pipe(
-          Effect.mapError(
-            (error) =>
-              new ConnectionTransientError({
-                reason: "network",
-                detail: error.message,
-              }),
-          ),
-        );
-        if (token === null) {
-          return yield* new ConnectionBlockedError({
-            reason: "authentication",
-            detail: m(msg("The T3 Connect session is unavailable.")),
-          });
-        }
-        return token;
+        return yield* readSessionToken(session);
       }),
+      sessions: Effect.sync(() => {
+        const sessions = appAtomRegistry.get(managedRelaySessionsAtom);
+        if (sessions.length > 0) return sessions.map(toSessionHandle);
+        const primary = appAtomRegistry.get(managedRelaySessionAtom);
+        return primary ? [toSessionHandle(primary)] : [];
+      }),
+      forRelay: Effect.fn("ClientCapabilities.CloudSession.forRelay")((relayUrl) =>
+        Effect.sync(() =>
+          Option.map(
+            Option.fromNullishOr(findManagedRelaySessionForRelay(appAtomRegistry, relayUrl)),
+            toSessionHandle,
+          ),
+        ),
+      ),
     });
     const identity = ClientCapabilities.RelayDeviceIdentity.of({
       deviceId: Effect.succeedNone,

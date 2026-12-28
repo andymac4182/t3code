@@ -176,8 +176,9 @@ const EMPTY_HOST_REQUESTS_ATOM = Atom.make(
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:host-requests:null"));
 
 /** Pending and approved machine requests. Polls while a component reads it. */
-export function useManagedRelayHostRequests() {
-  const accountId = useAtomValue(managedRelaySessionAtom)?.accountId ?? null;
+export function useManagedRelayHostRequests(accountIdOverride?: string | null) {
+  const primaryAccountId = useAtomValue(managedRelaySessionAtom)?.accountId ?? null;
+  const accountId = accountIdOverride !== undefined ? accountIdOverride : primaryAccountId;
   const atom = accountId
     ? managedRelayQueryManager.hostRequestsAtom(accountId)
     : EMPTY_HOST_REQUESTS_ATOM;
@@ -192,9 +193,10 @@ const EMPTY_T3CHAT_LINK_ATOM = Atom.make(
   AsyncResult.success<RelayT3ChatLinkResponse>({ available: false, link: null }),
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:t3chat-link:null"));
 
-export function useManagedRelayT3ChatLink() {
+export function useManagedRelayT3ChatLink(accountIdOverride?: string | null) {
   const session = useAtomValue(managedRelaySessionAtom);
-  const accountId = session?.accountId ?? null;
+  const accountId =
+    accountIdOverride !== undefined ? accountIdOverride : (session?.accountId ?? null);
   const atom = accountId
     ? managedRelayQueryManager.t3ChatLinkAtom(accountId)
     : EMPTY_T3CHAT_LINK_ATOM;
@@ -216,9 +218,10 @@ const EMPTY_DEVICES_ATOM = Atom.make(
   AsyncResult.success<ReadonlyArray<RelayClientDeviceRecord>>([]),
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:devices:null"));
 
-export function useManagedRelayEnvironments() {
+export function useManagedRelayEnvironments(accountIdOverride?: string | null) {
   const session = useAtomValue(managedRelaySessionAtom);
-  const accountId = session?.accountId ?? null;
+  const accountId =
+    accountIdOverride !== undefined ? accountIdOverride : (session?.accountId ?? null);
   const atom = accountId
     ? managedRelayQueryManager.environmentsAtom(accountId)
     : EMPTY_ENVIRONMENTS_ATOM;
@@ -289,9 +292,9 @@ export function refreshManagedTunnelUsage() {
 }
 
 /** Managed tunnels on this account and its cap. Null fields are still loading or failed. */
-export function useManagedTunnelUsage() {
-  const environments = useManagedRelayEnvironments();
-  const t3Chat = useManagedRelayT3ChatLink();
+export function useManagedTunnelUsage(accountIdOverride?: string | null) {
+  const environments = useManagedRelayEnvironments(accountIdOverride);
+  const t3Chat = useManagedRelayT3ChatLink(accountIdOverride);
   const used =
     environments.accountId === null
       ? null

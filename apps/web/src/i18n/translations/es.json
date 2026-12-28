@@ -12865,7 +12865,6 @@
   "d30811975cb98e46": "Inicias sesión en la página de este servidor y vuelves aquí.",
   "351f29b40b4bf6f9": "Completa el inicio de sesión en tu navegador.",
   "08018ff7214d8865": "Usar otra dirección",
-  "d276758460341eef": "Dejar de usar tu propio servidor",
   "819d8809df35d349": ["Al cerrar sesión en ", { "i": 1, "v": "v" }, ", se quitan de este dispositivo los equipos a los que accedes mediante él. Seguirán en tu cuenta."],
   "cd54512f1e4f9f95": "Equipos que esperan unirse",
   "d0f0ffdbc8828415": ["Informado: ", { "i": 1, "v": "v" }, " ", { "i": 2, "v": "v" }, ", T3 Code ", { "i": 3, "v": "v" }],

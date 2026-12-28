@@ -304,7 +304,10 @@ export const unlinkEnvironmentFromCloud = Effect.fn("linkEnvironment.unlinkEnvir
       : local;
 
     if (relayUrl && input.clerkToken) {
-      const relayClient = yield* ManagedRelay.ManagedRelayClient;
+      const relayClient = yield* ManagedRelay.resolveManagedRelayClient(
+        yield* ManagedRelay.ManagedRelayClient,
+        relayUrl,
+      );
       yield* relayClient
         .unlinkEnvironment({
           clerkToken: input.clerkToken,
@@ -348,7 +351,10 @@ const linkEnvironmentToCloud = Effect.fn("linkEnvironment.linkEnvironmentToCloud
   const providerKind = managedTunnelsEnabled
     ? MANAGED_ENDPOINT_PROVIDER_KIND
     : PUBLISH_ONLY_PROVIDER_KIND;
-  const relayClient = yield* ManagedRelay.ManagedRelayClient;
+  const relayClient = yield* ManagedRelay.resolveManagedRelayClient(
+    yield* ManagedRelay.ManagedRelayClient,
+    relayUrl,
+  );
   // The environment only signs a proof for the loopback origin this request reaches it on.
   const endpoint = yield* preparedEndpoint(input.target, m);
   if (managedTunnelsEnabled) {

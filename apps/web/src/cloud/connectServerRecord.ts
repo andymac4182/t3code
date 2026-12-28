@@ -1,35 +1,31 @@
-import { ConnectServerRecord } from "@t3tools/client-runtime/relay";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
+import {
+  type ConnectServerRecord,
+  decodeConnectServerRecords,
+  encodeConnectServerRecords,
+} from "@t3tools/client-runtime/relay";
 
 const CONNECT_SERVER_STORAGE_KEY = "t3code:connect-server:v1";
-const ConnectServerRecordJson = Schema.fromJsonString(ConnectServerRecord);
-const decodeRecord = Schema.decodeOption(ConnectServerRecordJson);
-const encodeRecord = Schema.encodeSync(ConnectServerRecordJson);
 
-/** Tells this browser's other tabs that the record changed. */
+/** Tells this browser's other tabs that the saved custom server list changed. */
 export const connectServerChanges =
   typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CONNECT_SERVER_STORAGE_KEY);
 
-export function readConnectServerRecord(): ConnectServerRecord | null {
-  if (typeof window === "undefined") return null;
+export function readConnectServerRecords(): ReadonlyArray<ConnectServerRecord> {
+  if (typeof window === "undefined") return [];
   try {
     const readDesktopRecord = window.desktopBridge?.getConnectServerRecord;
     const encoded = readDesktopRecord
       ? readDesktopRecord()
       : window.localStorage.getItem(CONNECT_SERVER_STORAGE_KEY);
-    return encoded === null ? null : Option.getOrNull(decodeRecord(encoded));
+    return encoded === null ? [] : (decodeConnectServerRecords(encoded) ?? []);
   } catch (error) {
-    console.warn("[t3-connect] could not read the saved server", error);
-    return null;
+    console.warn("[t3-connect] could not read the saved servers", error);
+    return [];
   }
 }
 
-/**
- * The server this page uses, or null for the one the build came with. The relay client and Clerk
- * take their server at launch, so a change is saved and the page reloads.
- */
-export const launchConnectServerRecord = readConnectServerRecord();
+/** Custom T3 Connect servers already saved when this page loaded. */
+export const launchConnectServerRecords = readConnectServerRecords();
 
 /**
  * Whether signing in to a server the user names can work here. An older desktop app cannot receive
@@ -42,8 +38,10 @@ export function supportsConnectServers(): boolean {
     : window.desktopBridge.receiveConnectServerCallback !== undefined;
 }
 
-export async function saveConnectServerRecord(record: ConnectServerRecord | null): Promise<void> {
-  const encoded = record === null ? null : encodeRecord(record);
+export async function saveConnectServerRecords(
+  records: ReadonlyArray<ConnectServerRecord>,
+): Promise<void> {
+  const encoded = encodeConnectServerRecords(records);
   const saveDesktopRecord = window.desktopBridge?.setConnectServerRecord;
   if (saveDesktopRecord) {
     if (!(await saveDesktopRecord(encoded))) {

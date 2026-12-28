@@ -17,16 +17,26 @@ const accountSheetAtom = Atom.make<"closed" | "open" | "closing">("closed").pipe
 export const accountSheetPresentedAtom = Atom.make((get) => get(accountSheetAtom) !== "closed");
 
 const ownServerFirstAtom = Atom.make(false).pipe(Atom.keepAlive);
+const selectedServerUrlAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
 
 /** Opens sign-in, or the account profile when signed in. */
 export function openAccount() {
   appAtomRegistry.set(ownServerFirstAtom, false);
+  appAtomRegistry.set(selectedServerUrlAtom, null);
   appAtomRegistry.set(accountSheetAtom, "open");
 }
 
 /** Opens sign-in at the user's own T3 Connect server. */
-export function openOwnServerSignIn() {
+export function openOwnServerSignIn(serverUrl?: string) {
   appAtomRegistry.set(ownServerFirstAtom, true);
+  appAtomRegistry.set(selectedServerUrlAtom, serverUrl ?? null);
+  appAtomRegistry.set(accountSheetAtom, "open");
+}
+
+/** Opens one saved custom server's profile (or sign-in if signed out). */
+export function openCustomServerAccount(serverUrl: string) {
+  appAtomRegistry.set(ownServerFirstAtom, true);
+  appAtomRegistry.set(selectedServerUrlAtom, serverUrl);
   appAtomRegistry.set(accountSheetAtom, "open");
 }
 
@@ -52,6 +62,7 @@ export function AccountSheetHost() {
   const ownsSheet = useAtomValue(hostLayersAtom).at(-1) === layer;
   const presentation = useAtomValue(accountSheetAtom);
   const ownServerFirst = useAtomValue(ownServerFirstAtom);
+  const selectedServerUrl = useAtomValue(selectedServerUrlAtom);
   function onDismiss() {
     appAtomRegistry.set(accountSheetAtom, "closed");
   }
@@ -65,7 +76,11 @@ export function AccountSheetHost() {
       onNativeDismiss={onDismiss}
     >
       <View collapsable={false} className="absolute inset-0">
-        <AccountView ownServerFirst={ownServerFirst} onClose={closeAccount} />
+        <AccountView
+          ownServerFirst={ownServerFirst}
+          serverUrl={selectedServerUrl}
+          onClose={closeAccount}
+        />
       </View>
     </FormSheet>
   );

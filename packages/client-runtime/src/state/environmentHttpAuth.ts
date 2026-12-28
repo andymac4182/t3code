@@ -263,6 +263,10 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
           const current = yield* remote.value
             .authorizeDpopHttp({
               expectedEnvironmentId: input.prepared.environmentId,
+              ...(input.prepared.target._tag === "RelayConnectionTarget" &&
+              input.prepared.target.relayUrl !== undefined
+                ? { relayUrl: input.prepared.target.relayUrl }
+                : {}),
               ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
               ...(input.prepared.target._tag === "RelayConnectionTarget"
                 ? {}

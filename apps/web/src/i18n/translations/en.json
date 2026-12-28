@@ -12335,7 +12335,6 @@
   "d30811975cb98e46": "You sign in on this server's own page and come back here.",
   "351f29b40b4bf6f9": "Finish the sign-in in your browser.",
   "08018ff7214d8865": "Use another address",
-  "d276758460341eef": "Stop using your own server",
   "819d8809df35d349": ["Signing out of ", { "i": 1, "v": "v" }, " removes the machines you reach through it from this device. They stay on your account."],
   "cd54512f1e4f9f95": "Machines waiting to join",
   "d0f0ffdbc8828415": ["Reported: ", { "i": 1, "v": "v" }, " ", { "i": 2, "v": "v" }, ", T3 Code", " ", { "i": 3, "v": "v" }],

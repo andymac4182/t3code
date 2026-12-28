@@ -1,7 +1,9 @@
+import { markedTextEnglish, type MarkedText } from "@t3tools/client-runtime/errors";
 import {
   completeConnectServerSignIn,
   type ConnectServer,
-  createConnectServerSession,
+  type ConnectServerSession,
+  createConnectServerRegistry,
   discoverConnectServer,
   makeConnectServerSignInRequest,
 } from "@t3tools/client-runtime/relay";
@@ -9,29 +11,23 @@ import { RelayMobileClientId } from "@t3tools/contracts/relay";
 import { CONNECT_MOBILE_SIGN_IN_REDIRECT_URI } from "@t3tools/shared/connectAuth";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { reloadAppAsync } from "expo";
 import * as WebBrowser from "expo-web-browser";
 import { msg } from "gt-react-native";
-import { Platform } from "react-native";
 
-import { markedTextEnglish, type MarkedText } from "@t3tools/client-runtime/errors";
 import { runtime } from "../../lib/runtime";
-import { launchConnectServerRecord, saveConnectServerRecord } from "./connectServerRecord";
+import { launchConnectServerRecords, saveConnectServerRecords } from "./connectServerRecord";
 
-// iOS answers while its sign-in browser is still sliding away, and says nothing when it is gone.
-// A reload in that time cannot dismiss Welcome, which then stays frozen over the new app.
-const BROWSER_DISMISSAL = "1 second";
+/** All custom T3 Connect servers saved on this device, managed live alongside hosted T3 Connect. */
+export const connectServerRegistry = createConnectServerRegistry({
+  initialRecords: launchConnectServerRecords === "unreadable" ? [] : launchConnectServerRecords,
+  clientId: RelayMobileClientId,
+  save: saveConnectServerRecords,
+  runPromise: runtime.runPromise,
+});
 
-/** The user's own server and its account, or null while the app uses the server it was built with. */
-export const connectServerSession =
-  launchConnectServerRecord === null || launchConnectServerRecord === "unreadable"
-    ? null
-    : createConnectServerSession({
-        record: launchConnectServerRecord,
-        clientId: RelayMobileClientId,
-        save: saveConnectServerRecord,
-        runPromise: runtime.runPromise,
-      });
+/** First saved custom server session, kept for compatibility with single-server helpers. */
+export const connectServerSession: ConnectServerSession | null =
+  connectServerRegistry.getSessions()[0] ?? null;
 
 class SignInBrowserError extends Schema.TaggedError<SignInBrowserError>()("SignInBrowserError", {
   cause: Schema.Defect(),
@@ -65,13 +61,7 @@ const signIn = Effect.fn("mobile.connectServer.signIn")(function* (server: Conne
   });
   if (answer.type !== "success") return false;
   const account = yield* completeConnectServerSignIn(request, answer.url);
-  if (connectServerSession?.server.url === server.url) {
-    yield* Effect.promise(() => connectServerSession.signIn(server, account));
-    return true;
-  }
-  yield* Effect.promise(() => saveConnectServerRecord({ server, account, replacedServer: true }));
-  if (Platform.OS === "ios") yield* Effect.sleep(BROWSER_DISMISSAL);
-  yield* Effect.promise(() => reloadAppAsync("T3 Connect server changed"));
+  yield* Effect.promise(() => connectServerRegistry.signIn(server, account));
   return true;
 });
 
@@ -79,8 +69,14 @@ const signIn = Effect.fn("mobile.connectServer.signIn")(function* (server: Conne
 export const signInToConnectServer = (server: ConnectServer) =>
   runtime.runPromiseExit(signIn(server));
 
-/** Back to the server the app was built with. Only offered signed out, when nothing is left here. */
+/** Removes one custom server (signing out first if needed) without reloading the app. */
+export async function removeConnectServer(serverUrl: string): Promise<void> {
+  await connectServerRegistry.remove(serverUrl);
+}
+
+/** Legacy helper: removes all saved custom servers. */
 export async function leaveConnectServer(): Promise<void> {
-  await saveConnectServerRecord(null);
-  await reloadAppAsync("T3 Connect server changed");
+  for (const session of connectServerRegistry.getSessions()) {
+    await connectServerRegistry.remove(session.server.url);
+  }
 }

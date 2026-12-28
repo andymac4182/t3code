@@ -13633,7 +13633,6 @@
   "d30811975cb98e46": "Logujesz się na stronie tego serwera i wracasz tutaj.",
   "351f29b40b4bf6f9": "Dokończ logowanie w przeglądarce.",
   "08018ff7214d8865": "Użyj innego adresu",
-  "d276758460341eef": "Przestań używać własnego serwera",
   "819d8809df35d349": ["Wylogowanie z ", { "i": 1, "v": "v" }, " usuwa z tego urządzenia komputery, z którymi łączysz się przez ten serwer. Pozostaną na Twoim koncie."],
   "cd54512f1e4f9f95": "Komputery czekające na dołączenie",
   "d0f0ffdbc8828415": ["Zgłoszone: ", { "i": 1, "v": "v" }, " ", { "i": 2, "v": "v" }, ", T3 Code ", { "i": 3, "v": "v" }],

@@ -188,9 +188,9 @@ function T3ConnectTunnelUsage() {
   );
 }
 
-export function T3ConnectUserProfilePage() {
+export function T3ConnectUserProfilePage(props?: { readonly accountId?: string | null }) {
   const m = useMessages();
-  const environmentsState = useManagedRelayEnvironments();
+  const environmentsState = useManagedRelayEnvironments(props?.accountId);
   const gt = useGT();
   const deregisterEnvironment = useAtomCommand(deregisterManagedRelayEnvironmentCommand, {
     reportFailure: false,

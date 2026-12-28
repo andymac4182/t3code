@@ -12609,7 +12609,6 @@
   "d30811975cb98e46": "Du loggar in på serverns egen sida och kommer tillbaka hit.",
   "351f29b40b4bf6f9": "Slutför inloggningen i webbläsaren.",
   "08018ff7214d8865": "Använd en annan adress",
-  "d276758460341eef": "Sluta använda din egen server",
   "819d8809df35d349": ["När du loggar ut från ", { "i": 1, "v": "v" }, " tas datorerna som du når via servern bort från den här enheten. De finns kvar på ditt konto."],
   "cd54512f1e4f9f95": "Datorer som väntar på att ansluta",
   "d0f0ffdbc8828415": ["Rapporterat: ", { "i": 1, "v": "v" }, " ", { "i": 2, "v": "v" }, ", T3 Code ", { "i": 3, "v": "v" }],

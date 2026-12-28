@@ -14,7 +14,13 @@ import {
   makeConnectServerSignInRequest,
   parseConnectServerAddress,
 } from "./connectServer.ts";
-import { type ConnectServerRecord, createConnectServerSession } from "./connectServerSession.ts";
+import {
+  type ConnectServerRecord,
+  createConnectServerRegistry,
+  createConnectServerSession,
+  decodeConnectServerRecords,
+  encodeConnectServerRecords,
+} from "./connectServerSession.ts";
 
 const URL_UNDER_TEST = "https://home.t3.example.test";
 const REDIRECT_URI = "dev.example:/oauth/callback";
@@ -385,4 +391,56 @@ describe("createConnectServerSession", () => {
       expect(saved[0]).not.toHaveProperty("replacedServer");
     }),
   );
+
+  it("decodes legacy v1 and v2 multi-server records and manages multiple servers independently", async () => {
+    const workServer = {
+      ...SERVER,
+      url: "https://work.t3.example.test",
+      name: "Work",
+      authorizationEndpoint: "https://work.t3.example.test/oauth/authorize",
+      tokenEndpoint: "https://work.t3.example.test/oauth/token",
+      revocationEndpoint: "https://work.t3.example.test/oauth/revoke",
+    };
+    const v1 = decodeConnectServerRecords(
+      JSON.stringify({ server: SERVER, account: account(Number.MAX_SAFE_INTEGER) }),
+    );
+    expect(v1?.map((entry) => entry.server.url)).toEqual([SERVER.url]);
+
+    const encodedV2 = encodeConnectServerRecords([
+      { server: SERVER, account: account(Number.MAX_SAFE_INTEGER) },
+      { server: workServer, account: null },
+    ]);
+    expect(encodedV2).not.toBeNull();
+    const v2 = decodeConnectServerRecords(encodedV2!);
+    expect(v2?.map((entry) => entry.server.url)).toEqual([SERVER.url, workServer.url]);
+    expect(encodeConnectServerRecords([])).toBeNull();
+
+    const savedSnapshots: Array<ReadonlyArray<ConnectServerRecord>> = [];
+    const registry = createConnectServerRegistry({
+      initialRecords: [{ server: SERVER, account: account(Number.MAX_SAFE_INTEGER) }],
+      clientId: "t3-web",
+      save: async (records) => {
+        savedSnapshots.push(records);
+      },
+      runPromise: () => Promise.reject(new Error("unexpected network call")),
+    });
+
+    await registry.signIn(workServer, {
+      ...account(Number.MAX_SAFE_INTEGER),
+      subject: "user_work",
+      email: "work@example.test",
+    });
+    expect(registry.getSessions().map((session) => session.server.url)).toEqual([
+      SERVER.url,
+      workServer.url,
+    ]);
+
+    await registry.signOut(SERVER.url);
+    expect(registry.getSession(SERVER.url)?.getAccount()).toBeNull();
+    expect(registry.getSession(workServer.url)?.getAccount()?.subject).toBe("user_work");
+
+    await registry.remove(SERVER.url);
+    expect(registry.getSessions().map((session) => session.server.url)).toEqual([workServer.url]);
+    expect(savedSnapshots.at(-1)?.map((entry) => entry.server.url)).toEqual([workServer.url]);
+  });
 });

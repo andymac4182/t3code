@@ -26,15 +26,16 @@ import { SheetHeader } from "../../components/ui/SheetHeader";
 import { launchManagedAppConfig, managedConnectServerUrl } from "../../lib/managedAppConfig";
 import { canReceiveSealedAlerts } from "../agent-awareness/sealedAlerts";
 import {
-  connectServerSession,
+  connectServerRegistry,
   findConnectServer,
-  leaveConnectServer,
+  removeConnectServer,
   signInToConnectServer,
 } from "./connectServerSession";
 import { buildHasConnectServer } from "./publicConfig";
 
 /** Sign-in to a T3 Connect server the user names: its address, then its own page in the browser. */
 export function ConnectServerSignIn(props: {
+  readonly initialServerUrl?: string | null;
   readonly onClose: () => void;
   /** Back to the server the build came with, when the user had not left it yet. */
   readonly onLeave: () => void;
@@ -42,7 +43,11 @@ export function ConnectServerSignIn(props: {
   const gt = useGT();
   const m = useMessages();
   const insets = useSafeAreaInsets();
-  const [server, setServer] = useState<ConnectServer | null>(connectServerSession?.server ?? null);
+  const initialSession =
+    props.initialServerUrl != null
+      ? connectServerRegistry.getSession(props.initialServerUrl)
+      : null;
+  const [server, setServer] = useState<ConnectServer | null>(initialSession?.server ?? null);
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
@@ -74,12 +79,18 @@ export function ConnectServerSignIn(props: {
 
   const signInToManaged = async () => {
     const found = await find();
-    if (found) await run(() => settleAsyncResult(() => signInToConnectServer(found)));
+    if (found) {
+      const signedIn = await run(() => settleAsyncResult(() => signInToConnectServer(found)));
+      if (signedIn) props.onClose();
+    }
   };
 
   const leave = () => {
-    if (connectServerSession === null) props.onLeave();
-    else void leaveConnectServer();
+    if (initialSession !== null) {
+      void removeConnectServer(initialSession.server.url).then(() => props.onClose());
+    } else {
+      props.onLeave();
+    }
   };
 
   return (
@@ -178,7 +189,13 @@ export function ConnectServerSignIn(props: {
               tone="primary"
               label={gt`Sign in`}
               loading={busy}
-              onPress={() => void run(() => settleAsyncResult(() => signInToConnectServer(server)))}
+              onPress={() =>
+                void run(() => settleAsyncResult(() => signInToConnectServer(server))).then(
+                  (signedIn) => {
+                    if (signedIn) props.onClose();
+                  },
+                )
+              }
             />
             {managedConnectServerUrl === undefined ? (
               <Button
@@ -196,7 +213,7 @@ export function ConnectServerSignIn(props: {
             fullWidth
             tone="text"
             label={
-              connectServerSession === null
+              initialSession === null
                 ? gt`Use ${{ product: "T3 Connect" }} by ${{ company: "T3" }} instead`
                 : gt`Stop using your own server`
             }

@@ -177,7 +177,9 @@ export class EnvironmentRegistry extends Context.Service<
       Option.Option<ConnectionCatalogEntry>,
       Persistence.ConnectionPersistenceError
     >;
-    readonly removeRelayEnvironments: () => Effect.Effect<
+    readonly removeRelayEnvironments: (
+      relayUrl?: string | null,
+    ) => Effect.Effect<
       void,
       | Persistence.ConnectionPersistenceError
       | ConnectionAttemptError
@@ -1324,14 +1326,17 @@ export const make = Effect.gen(function* () {
   });
 
   const removeRelayEnvironments = Effect.fn("EnvironmentRegistry.removeRelayEnvironments")(
-    function* () {
+    function* (relayUrl?: string | null) {
       const previous = yield* Ref.get(relayGeneration);
-      const signedOut = shared ? yield* shared.signOut(previous) : undefined;
+      // Shared store signOut removes all relay routes; for a single custom server sign-out we
+      // remove only matching routes in-place so other signed-in servers stay connected.
+      const signedOut =
+        shared && relayUrl === undefined ? yield* shared.signOut(previous) : undefined;
       yield* Ref.set(relayGeneration, signedOut?.generation ?? previous + 1);
       const relayEnvironmentIds = [...(yield* SubscriptionRef.get(entries)).values()]
         .filter((entry) => {
           const routes = connectionRoutes(entry);
-          return routesAfterSignOut(routes).length !== routes.length;
+          return routesAfterSignOut(routes, relayUrl).length !== routes.length;
         })
         .map((entry) => entry.target.environmentId);
 
@@ -1342,7 +1347,7 @@ export const make = Effect.gen(function* () {
           withLeaseLock(
             environmentId,
             Effect.gen(function* () {
-              if (shared) {
+              if (shared && relayUrl === undefined) {
                 if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
                 const local = (yield* SubscriptionRef.get(entries)).get(environmentId);
                 if (affected.has(environmentId)) {
@@ -1363,7 +1368,7 @@ export const make = Effect.gen(function* () {
                 return yield* retireEntryLocked(environmentId, local, removed);
               }
               const entry = yield* userEntry(environmentId);
-              const remaining = routesAfterSignOut(connectionRoutes(entry));
+              const remaining = routesAfterSignOut(connectionRoutes(entry), relayUrl);
               if (remaining.length === 0) return yield* removeLocked(environmentId);
               yield* replaceRoutesLocked(entry, remaining);
             }),
