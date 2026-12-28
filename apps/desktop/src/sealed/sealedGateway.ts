@@ -11,6 +11,7 @@ import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "
 import type { KnownAddresses } from "./sealedAddresses.ts";
 import { watchNetwork, type Network } from "./networkAddresses.ts";
 import {
+  OPEN_TIMEOUT_MS,
   openSealedConnection,
   SealedConnectionError,
   type MachineAbilities,
@@ -389,46 +390,60 @@ export async function openSealedGateway(
       readonly read?: boolean;
     },
   ) => {
+    // A later caller may share the same dial. Its deadline belongs to it, not to the lane.
+    const deadline = Date.now() + OPEN_TIMEOUT_MS;
     let opening = open(lane);
-    let retried = false;
-    for (;;) {
-      let way: Way;
-      try {
-        way = await opening.way;
-        const { http, welcomed } = way.connection;
-        if (!caller || lane === "sockets") await sessions.get(http)?.ready.promise;
-        if (closed) throw new SealedConnectionError("unreachable");
-        const current = lanes.get(lane);
-        if (current && current !== opening) {
-          opening = current;
+    const timeout = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => timeout.reject(new SealedConnectionError("unreachable")),
+      OPEN_TIMEOUT_MS,
+    );
+    const wait = <T>(pending: Promise<T>) => Promise.race([pending, timeout.promise]);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let way: Way;
+        try {
+          way = await wait(opening.way);
+          const { http, welcomed } = way.connection;
+          const session = sessions.get(http);
+          if (session && (!caller || lane === "sockets")) await wait(session.ready.promise);
+          if (closed || Date.now() >= deadline) throw new SealedConnectionError("unreachable");
+          const current = lanes.get(lane);
+          if (current && current !== opening) {
+            opening = current;
+            continue;
+          }
+          if (!current || !session || session.retired || http.closed || http.destroyed) {
+            forget(lane, opening);
+            // Preserve an authenticated refusal if the machine closed immediately afterwards.
+            if (!caller) await wait(welcomed);
+            throw new SealedConnectionError("unreachable");
+          }
+          if (!caller) return welcomed;
+          if (lane === "sockets" && !http.remoteSettings.enableConnectProtocol)
+            throw new SealedConnectionError("unreachable");
+        } catch (error) {
+          // A sibling can replace the only fixed address while this dial awaits admission.
+          const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
+          if (
+            closed ||
+            attempt !== 0 ||
+            Date.now() >= deadline ||
+            (!changed && !caller?.read) ||
+            !(error instanceof SealedConnectionError) ||
+            error.failure !== "unreachable" ||
+            caller?.cancelled()
+          )
+            throw error;
+          opening = open(lane, changed ? "replacement" : "single");
           continue;
         }
-        if (!caller) return welcomed;
-        if (http.closed || http.destroyed) {
-          forget(lane, opening);
-          throw new SealedConnectionError("unreachable");
-        }
-        if (!current || (lane === "sockets" && !http.remoteSettings.enableConnectProtocol))
-          throw new SealedConnectionError("unreachable");
-      } catch (error) {
-        // A sibling can replace the only fixed address while this dial awaits admission.
-        // Only reads may otherwise try again. Both paths share one attempt before submission.
-        const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
-        if (
-          closed ||
-          retried ||
-          (!changed && !caller?.read) ||
-          !(error instanceof SealedConnectionError) ||
-          error.failure !== "unreachable" ||
-          caller?.cancelled()
-        )
-          throw error;
-        retried = true;
-        opening = open(lane, changed ? "replacement" : "single");
-        continue;
+        if (!caller.cancelled()) caller.submit(way.connection.http);
+        return;
       }
-      if (!caller.cancelled()) caller.submit(way.connection.http);
-      return;
+      throw new SealedConnectionError("unreachable");
+    } finally {
+      clearTimeout(timer);
     }
   };
 

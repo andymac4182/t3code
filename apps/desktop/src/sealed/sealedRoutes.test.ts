@@ -990,6 +990,65 @@ it.each(["GET", "HEAD"])(
   },
 );
 
+it("a retry shares the read's original deadline without expiring a later caller", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  const original = await app.pair(relay);
+  original.drop();
+  await app.closed[0];
+  const earlier = localRequest(app.port, "GET", "/expired");
+  const pending = [await relay.next(), await relay.next()];
+  vi.advanceTimersByTime(12_000);
+  for (const attempt of pending) attempt.drop();
+  const retry = await relay.next();
+  const joined = NodeEvents.EventEmitter.once(app.listener, "request");
+  const later = localRequest(app.port, "HEAD", "/live");
+  await joined;
+  vi.advanceTimersByTime(3_000);
+  const next = await retry.accept();
+  next.welcome();
+  next.admit();
+  NodeAssert.equal(await earlier.status, 502);
+  NodeAssert.equal(await later.status, 200);
+  NodeAssert.deepEqual(relay.submitted, ["HEAD /live"]);
+  NodeAssert.equal(network.relayDials, 4);
+});
+
+it("a waiting upgrade gets one deadline across a relay failure and replacement admission", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const replacement = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const original = await app.pair(direct);
+  const earlier = upgrade(app.port, "/expired");
+  const waiting = await direct.connect();
+  waiting.welcome();
+  original.drop();
+  await app.closed[0];
+  const opening = app.open();
+  const winner = await direct.connect();
+  winner.welcome({ direct: [replacement.address] });
+  winner.admit();
+  await opening;
+  const fallback = await relay.next();
+  vi.advanceTimersByTime(12_000);
+  fallback.drop();
+  const next = await replacement.connect();
+  next.welcome();
+  const joined = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+  const later = upgrade(app.port, "/live");
+  await joined;
+  vi.advanceTimersByTime(3_000);
+  next.admit();
+  NodeAssert.equal(await earlier.message, "lost");
+  NodeAssert.equal(await later.message, "direct");
+  NodeAssert.deepEqual(replacement.submitted, ["CONNECT /live"]);
+  NodeAssert.equal(replacement.attempts(), 1);
+  NodeAssert.equal(network.relayDials, 1);
+});
+
 it("shares one last dial between unsent reads and stops when it fails", async () => {
   setup();
   const relay = await peer("relay");
