@@ -15,9 +15,11 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 
 import * as ConnectionStorage from "./storage";
+import { browserCatalogIssue } from "./browserCatalogIssue";
 
 const emptyCatalog = {
   schemaVersion: 1,
@@ -32,6 +34,7 @@ const decodeCatalog = Schema.decodeUnknownSync(Schema.fromJsonString(ConnectionC
 const encodeCatalog = Schema.encodeSync(Schema.fromJsonString(ConnectionCatalogDocument));
 
 afterEach(() => {
+  browserCatalogIssue.setState(null);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -197,14 +200,24 @@ describe("ConnectionStorage.makeCatalogStore", () => {
         yield* Effect.promise(() => completed.promise);
         yield* Fiber.join(cancel);
         yield* Fiber.join(replacement);
-        expect(yield* credentials.get(connectionId)).toEqual(Option.some(relinked));
+        expect(decodeCatalog(stored)).toEqual(withCredential(relinked));
+        expect(yield* credentials.get(connectionId, machine.key)).toEqual(Option.some(relinked));
+
+        // A different window replaces the machine while this renderer still has a warm catalog.
+        stored = encodeCatalog(withCredential(relinked, "different"));
+        expect(yield* credentials.get(connectionId, machine.key)).toEqual(Option.none());
+        const stale = credentials.put(connectionId, refreshed, {
+          credential: relinked,
+          sealedMachineKey: machine.key,
+        });
+        expect((yield* Effect.flip(stale)).reason).toBe("authentication");
       });
       yield* overlap.pipe(Effect.provide(ConnectionStorage.layer));
       expect(writes.map((raw) => decodeCatalog(raw))).toEqual([
         withCredential(refreshed),
         withCredential(relinked),
       ]);
-      expect(decodeCatalog(stored)).toEqual(withCredential(relinked));
+      expect(decodeCatalog(stored)).toEqual(withCredential(relinked, "different"));
     }),
   );
 
@@ -287,6 +300,89 @@ describe("ConnectionStorage.makeCatalogStore", () => {
     }),
   );
 
+  it.effect("a pin retries the change against a new pairing, never the encoded document", () =>
+    Effect.gen(function* () {
+      const paired = JSON.stringify({
+        ...emptyCatalog,
+        credentials: [
+          {
+            connectionId: "desk",
+            credential: {
+              _tag: "BearerConnectionCredential",
+              token: "fixture",
+              registrationId: "replacement",
+            },
+          },
+        ],
+      });
+      const environmentId = EnvironmentId.make("desk");
+      let raw = encodeCatalog(emptyCatalog);
+      let attempts = 0;
+      let contended = false;
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => raw),
+        write: (next, previous) =>
+          Effect.sync(() => {
+            attempts++;
+            // The other tab commits after this tab reads but before it starts its transaction.
+            if (attempts === 1) raw = paired;
+            if (contended || previous !== raw) return false;
+            raw = next;
+            return true;
+          }),
+      });
+      yield* store.update((document) => ({ ...document, pinnedEnvironmentIds: [environmentId] }));
+      expect(attempts).toBe(2);
+      const saved = raw;
+      expect(decodeCatalog(saved)).toEqual({
+        ...decodeCatalog(paired),
+        pinnedEnvironmentIds: [environmentId],
+      });
+
+      contended = true;
+      const failure = yield* Effect.flip(store.update(() => emptyCatalog));
+      expect(failure.detail).toContain("Concurrent catalog updates");
+      expect(attempts).toBe(7);
+      expect(raw).toBe(saved);
+      expect(yield* store.read).toEqual(decodeCatalog(saved));
+    }),
+  );
+
+  it.effect("a warm read verifies the revision and propagates failed checks", () =>
+    Effect.gen(function* () {
+      let revision = "first";
+      let reads = 0;
+      const unavailable = new ConnectionTransientError({
+        reason: "remote-unavailable",
+        detail: "Storage closed",
+      });
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => {
+          reads++;
+          return {
+            raw: encodeCatalog({
+              ...emptyCatalog,
+              pinnedEnvironmentIds: [EnvironmentId.make(revision)],
+            }),
+            revision,
+          };
+        }),
+        revision: Effect.suspend(() =>
+          revision === "closed" ? Effect.fail(unavailable) : Effect.succeed(revision),
+        ),
+        write: () => Effect.die("Read only"),
+      });
+      yield* store.read;
+      expect((yield* store.readStored).pinnedEnvironmentIds).toEqual(["first"]);
+      expect(reads).toBe(1);
+      revision = "replacement";
+      expect((yield* store.readStored).pinnedEnvironmentIds).toEqual(["replacement"]);
+      expect(reads).toBe(2);
+      revision = "closed";
+      expect(yield* Effect.flip(store.readStored)).toBe(unavailable);
+    }),
+  );
+
   it.effect("a write keeps what another tab stored after this tab last read", () =>
     Effect.gen(function* () {
       let stored = encodeCatalog(emptyCatalog);
@@ -339,8 +435,115 @@ describe("IndexedDB connection recovery", () => {
           detail: expect.stringContaining("Reload or restart"),
         });
         expect(open).toHaveBeenCalledTimes(1);
+        expect(browserCatalogIssue.getState()).toBe("outdated");
         expect(reload).not.toHaveBeenCalled();
       }),
+  );
+
+  it.effect("reports unavailable storage without treating it as an empty catalog", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {});
+      vi.stubGlobal("indexedDB", {
+        open: () => {
+          throw new DOMException("Storage disabled", "SecurityError");
+        },
+      });
+      const failure = yield* Persistence.ConnectionTargetStore.use((store) => store.list).pipe(
+        Effect.provide(ConnectionStorage.layer),
+        Effect.flip,
+      );
+      expect(failure.operation).toBe("list-targets");
+      expect(browserCatalogIssue.getState()).toBe("unavailable");
+    }),
+  );
+
+  it.effect("keeps bridge-backed catalog saves independent of browser storage", () =>
+    Effect.gen(function* () {
+      const setConnectionCatalog = vi.fn(async (_raw: string, _claim?: string) => true);
+      vi.stubGlobal("window", {
+        desktopBridge: {
+          getConnectionCatalog: async () => encodeCatalog(emptyCatalog),
+          setConnectionCatalog,
+        },
+      });
+      const open = vi.fn();
+      vi.stubGlobal("indexedDB", { open });
+      const id = EnvironmentId.make("desk");
+      yield* Persistence.ConnectionRegistrationStore.use((store) => store.setPinned(id, true)).pipe(
+        Effect.provide(ConnectionStorage.layer),
+      );
+      expect(setConnectionCatalog).toHaveBeenCalledWith(
+        encodeCatalog({ ...emptyCatalog, pinnedEnvironmentIds: [id] }),
+        undefined,
+      );
+      expect(open).not.toHaveBeenCalled();
+      expect(browserCatalogIssue.getState()).toBeNull();
+    }),
+  );
+
+  it.effect("bounds a silent upgrade, fails queued reads and closes a late connection", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {});
+      const close = vi.fn();
+      const request = Object.assign(new EventTarget(), { result: { close } });
+      const started = Promise.withResolvers<void>();
+      const open = vi.fn(() => {
+        started.resolve();
+        return request;
+      });
+      vi.stubGlobal("indexedDB", { open });
+      yield* Effect.gen(function* () {
+        const targets = yield* Persistence.ConnectionTargetStore;
+        const pending = yield* Effect.forkChild(
+          Effect.all([Effect.flip(targets.list), Effect.flip(targets.listRemoved)], {
+            concurrency: 2,
+          }),
+        );
+        yield* Effect.promise(() => started.promise);
+        // A frozen tab may not deliver versionchange, so blocked need not have fired.
+        yield* TestClock.adjust("10 seconds");
+        expect(browserCatalogIssue.getState()).toBe("timeout");
+        expect((yield* Fiber.join(pending)).map((error) => error.operation)).toEqual([
+          "list-targets",
+          "list-targets",
+        ]);
+        expect(open).toHaveBeenCalledTimes(1);
+      }).pipe(Effect.provide(ConnectionStorage.layer));
+      request.dispatchEvent(new Event("blocked"));
+      request.dispatchEvent(new Event("success"));
+      expect(close).toHaveBeenCalledOnce();
+      expect(browserCatalogIssue.getState()).toBe("timeout");
+    }),
+  );
+
+  it.effect("interrupting a blocked open clears the notice and cancels a late upgrade", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {});
+      const abort = vi.fn();
+      const request = Object.assign(new EventTarget(), { transaction: { abort } });
+      const started = Promise.withResolvers<void>();
+      vi.stubGlobal("indexedDB", {
+        open: () => {
+          started.resolve();
+          return request;
+        },
+      });
+      const pending = yield* Effect.forkChild(
+        Effect.gen(function* () {
+          return yield* (yield* Persistence.ConnectionTargetStore).list;
+        }).pipe(Effect.provide(ConnectionStorage.layer)),
+      );
+      yield* Effect.promise(() => started.promise);
+      request.dispatchEvent(new Event("blocked"));
+      expect(browserCatalogIssue.getState()).toBe("blocked");
+      yield* Fiber.interrupt(pending);
+      expect(browserCatalogIssue.getState()).toBeNull();
+      request.dispatchEvent(new Event("upgradeneeded"));
+      expect(abort).toHaveBeenCalledOnce();
+      request.dispatchEvent(new Event("error"));
+      yield* TestClock.adjust("10 seconds");
+      expect(browserCatalogIssue.getState()).toBeNull();
+    }),
   );
 
   it.effect("reopens after a forced close and finalizes the current connection", () =>

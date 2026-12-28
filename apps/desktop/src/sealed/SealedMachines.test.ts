@@ -428,6 +428,100 @@ it.effect.each([true, false])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "checks the saved file on every warm read and drops a renderer's snapshot on reload",
+  () =>
+    Effect.gen(function* () {
+      const { machines } = yield* setup;
+      const window = renderer();
+      let stored = encodeCatalog(signed("original", "first"));
+      let file: string | undefined = "first-file";
+      let reads = 0;
+      let checks = 0;
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          fileRevision: Effect.sync(() => {
+            checks++;
+            return file;
+          }),
+          get: Effect.sync(() => {
+            reads++;
+            return file === undefined ? Option.none() : Option.some(stored);
+          }),
+          set: (raw) =>
+            Effect.sync(() => {
+              stored = raw;
+              return true;
+            }),
+        }),
+      );
+      const load = getConnectionCatalog.handler(undefined, window.event).pipe(Effect.provide(ipc));
+      const batch = Effect.all(
+        Array.from({ length: 12 }, () => load),
+        { concurrency: 12 },
+      );
+      expect(yield* batch).toEqual(Array(12).fill(stored));
+      expect([checks, reads]).toEqual([12, 1]);
+      window.emit("did-navigate");
+      expect(yield* load).toBe(stored);
+      expect(reads).toBe(2);
+      const original = stored;
+      file = "replacement-file";
+      stored = encodeCatalog(signed("original", "second"));
+      expect(
+        yield* setConnectionCatalog.handler(original, window.event).pipe(Effect.provide(ipc)),
+      ).toBe(false);
+      expect(yield* load).toBe(stored);
+      expect(stored).not.toBe(original);
+      expect(reads).toBe(3);
+      file = undefined;
+      expect(yield* load).toBeNull();
+      file = "replacement-file";
+      expect(yield* load).toBe(stored);
+      expect(reads).toBe(5);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["read", "save"])(
+  "drops a pending catalog %s when the renderer leaves during its file check",
+  (operation) =>
+    Effect.gen(function* () {
+      const { machines } = yield* setup;
+      const window = renderer();
+      const stored = encodeCatalog(signed("original", "first"));
+      const started = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      let checking = false;
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          fileRevision: Effect.gen(function* () {
+            if (checking) {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(resume);
+            }
+            return "still-current";
+          }),
+          get: Effect.succeedSome(stored),
+          set: () => Effect.die("Detached writer"),
+        }),
+      );
+      const read = getConnectionCatalog.handler(undefined, window.event).pipe(Effect.provide(ipc));
+      expect(yield* read).toBe(stored);
+      checking = true;
+      const pending = yield* Effect.gen(function* () {
+        if (operation === "read") return yield* read;
+        return yield* setConnectionCatalog.handler(stored, window.event).pipe(Effect.provide(ipc));
+      }).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      window.emit("did-navigate");
+      yield* Deferred.succeed(resume, undefined);
+      expect(yield* Fiber.join(pending)).toBe(operation === "read" ? null : false);
+      expect(yield* read).toBe(stored);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("rejects a catalog save from a renderer that read before a replacement", () =>
   Effect.gen(function* () {
     const { machines } = yield* setup;
@@ -439,6 +533,7 @@ it.effect("rejects a catalog save from a renderer that read before a replacement
     const ipc = Layer.merge(
       Layer.succeed(SealedMachines.SealedMachines, machines),
       Layer.succeed(DesktopConnectionCatalogStore, {
+        fileRevision: Effect.succeed("same-file"),
         get: Effect.sync(() => Option.some(stored)),
         set: (raw) =>
           Effect.sync(() => {
@@ -459,6 +554,9 @@ it.effect("rejects a catalog save from a renderer that read before a replacement
       false,
     );
     expect(stored).toBe(replacement);
+    expect(
+      yield* getConnectionCatalog.handler(undefined, old.event).pipe(Effect.provide(ipc)),
+    ).toBe(replacement);
     expect((yield* machines.open(saved)).type).toBe("failed");
     expect((yield* machines.open({ machine, appKey: "new" })).type).toBe("open");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
