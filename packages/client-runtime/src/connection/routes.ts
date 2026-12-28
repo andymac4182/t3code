@@ -131,14 +131,17 @@ export function routeHttpBaseUrl(route: ConnectionRoute): string | null {
   return profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : null;
 }
 
-function routeHostname(route: ConnectionRoute): string | null {
-  const httpBaseUrl = routeHttpBaseUrl(route);
-  if (httpBaseUrl === null) return null;
-  try {
-    return new URL(httpBaseUrl).hostname;
-  } catch {
-    return null;
-  }
+function hostnameFromUrl(url: string | null): string | null {
+  return url === null ? null : (parseUrl(url)?.hostname ?? null);
+}
+
+/** For matching browser URLs, never for dialing the machine. */
+export function connectionHostname(
+  connection: Pick<PreparedConnection, "httpBaseUrl" | "sealedAddress"> | null,
+): string | null {
+  if (connection === null) return null;
+  const address = connection.sealedAddress;
+  return hostnameFromUrl(address === undefined ? connection.httpBaseUrl : `https://${address}`);
 }
 
 export function directAddressKind(hostname: string, tailscale = false) {
@@ -160,7 +163,7 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
     case "PrimaryConnectionTarget":
     case "BearerConnectionTarget": {
       if (isSealedTarget(route.target)) return "sealed";
-      const hostname = routeHostname(route);
+      const hostname = hostnameFromUrl(routeHttpBaseUrl(route));
       if (hostname === null) return "public";
       const profile = Option.getOrNull(route.profile);
       return directAddressKind(
@@ -337,10 +340,7 @@ export function addressLabelText(
     case "vpn":
       return "VPN";
     case "public":
-      return (
-        (httpBaseUrl === null ? null : (parseUrl(httpBaseUrl)?.hostname ?? null)) ??
-        resolve(msg("Remote link"))
-      );
+      return hostnameFromUrl(httpBaseUrl) ?? resolve(msg("Remote link"));
   }
 }
 

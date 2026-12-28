@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SealedMachine } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import { mSource } from "gt-i18n";
@@ -23,6 +24,7 @@ import {
   isDirectUploadConnection,
   routeKeepsItsHost,
   routesAfterRemoving,
+  sealedConnectionId,
   sendsTokenInClear,
   upsertRoute,
   usableRoutes,
@@ -30,7 +32,7 @@ import {
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 
-function direct(id: string, httpBaseUrl: string): ConnectionRoute {
+function direct(id: string, httpBaseUrl: string, sealed?: SealedMachine): ConnectionRoute {
   return {
     target: new BearerConnectionTarget({
       environmentId: ENVIRONMENT_ID,
@@ -44,6 +46,7 @@ function direct(id: string, httpBaseUrl: string): ConnectionRoute {
         label: "Desk",
         httpBaseUrl,
         wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+        ...(sealed === undefined ? {} : { sealed }),
       }),
     ),
   };
@@ -98,6 +101,23 @@ describe("connection routes", () => {
       "Not encrypted",
       null,
     ]);
+  });
+
+  it("binds routing trust to the sealed machine, independent of its direct addresses", () => {
+    const trust = (machine: SealedMachine) =>
+      pullRequestRoutingConnectionKey({
+        ...direct(
+          sealedConnectionId(ENVIRONMENT_ID, machine),
+          "https://direct.sealed.invalid/",
+          machine,
+        ),
+        enabled: true,
+      });
+    const machine = { hostname: "", key: "a".repeat(43), direct: ["192.168.1.10:7443"] };
+    const original = trust(machine);
+    expect(original).not.toBeNull();
+    expect(trust({ ...machine, direct: ["192.168.1.20:7443"] })).toBe(original);
+    expect(trust({ ...machine, key: "b".repeat(43) })).not.toBe(original);
   });
 
   it("takes large uploads on direct loopback, LAN and Tailscale routes", () => {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const metadata = vi.hoisted(() => ({
   projectId: null as string | null,
   httpBaseUrl: null as string | null,
+  sealedAddress: undefined as string | undefined,
 }));
 
 vi.mock("~/state/entities", () => ({
@@ -13,7 +14,9 @@ vi.mock("~/state/entities", () => ({
 vi.mock("~/state/session", () => ({
   usePreparedConnection: () => ({ _tag: "None" }),
   readPreparedConnection: () =>
-    metadata.httpBaseUrl ? { httpBaseUrl: metadata.httpBaseUrl } : null,
+    metadata.httpBaseUrl
+      ? { httpBaseUrl: metadata.httpBaseUrl, sealedAddress: metadata.sealedAddress }
+      : null,
 }));
 
 import { useComposerDraftStore } from "./composerDraftStore";
@@ -37,6 +40,7 @@ describe("browser favicon store", () => {
     resetBrowserFaviconsForTests();
     metadata.projectId = null;
     metadata.httpBaseUrl = null;
+    metadata.sealedAddress = undefined;
     useComposerDraftStore.setState({ draftThreadsByThreadKey: {} });
   });
   afterEach(() => {
@@ -59,5 +63,14 @@ describe("browser favicon store", () => {
       "env-1:project-1 http://localhost:5173",
     ]);
     expect(useBrowserFaviconStore.getState().pendingByThreadKey).toEqual({});
+  });
+
+  it("aliases a direct-only sealed machine's IPv6 address to its preview origin", () => {
+    metadata.projectId = "project-1";
+    metadata.httpBaseUrl = "http://127.0.0.1:43123/";
+    metadata.sealedAddress = "[fd00::1]:7443";
+    recordFaviconForThread(threadRef, favicon("http://[fd00::1]:3000/", 1));
+    const icons = useBrowserFaviconStore.getState().byKey;
+    expect(icons["env-1:project-1 http://localhost:3000"]?.aliases).toEqual(["fd00::1"]);
   });
 });

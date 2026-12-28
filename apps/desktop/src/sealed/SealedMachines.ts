@@ -13,6 +13,7 @@ import { readTickets, ticketsOf } from "./sealedTickets.ts";
 
 interface OpenMachine {
   readonly appKey: string;
+  readonly inviteSecret: string | undefined;
   readonly gateway: Promise<SealedGateway>;
 }
 
@@ -52,14 +53,25 @@ const make = Effect.gen(function* () {
     if (inviteSecret !== undefined) keysOfLinks.set(inviteSecret, appKey);
     const current = machines.get(id(machine));
     let opening = current;
-    if (opening === undefined || opening.appKey !== appKey) {
+    // A new link needs its own welcome even when it admits the same app key.
+    if (
+      opening === undefined ||
+      opening.appKey !== appKey ||
+      (inviteSecret !== undefined && opening.inviteSecret !== inviteSecret)
+    ) {
       opening = {
         appKey,
+        inviteSecret,
         gateway: openSealedGateway({
           machine,
           appKey,
           tickets: ticketsOf(tickets, id(machine)),
-          addresses: addressesOf(addresses, id(machine), machine.direct),
+          addresses: addressesOf(
+            addresses,
+            id(machine),
+            machine.direct,
+            inviteSecret !== undefined,
+          ),
           ...(inviteSecret === undefined
             ? {}
             : { invite: { secret: inviteSecret, name: deviceName } }),

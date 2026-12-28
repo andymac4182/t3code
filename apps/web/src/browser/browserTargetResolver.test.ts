@@ -1,3 +1,4 @@
+import { BearerConnectionTarget } from "@t3tools/client-runtime/connection";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -45,6 +46,49 @@ describe("browser target resolver", () => {
     expect(
       resolveDiscoveredServerUrl(EnvironmentId.make("environment-1"), "localhost:3000/app"),
     ).toBe("http://192.168.1.25:3000/app");
+  });
+
+  it("keeps sealed loopback in the desktop preview and refuses an unforwarded external URL", async () => {
+    const {
+      resolveDiscoveredServerUrl,
+      resolveExternalServerUrl,
+      resolveReachableExternalServerUrl,
+      tunnelsEnvironmentLoopback,
+    } = await import("./browserTargetResolver");
+    const environmentId = EnvironmentId.make("environment-1");
+    const target = new BearerConnectionTarget({
+      environmentId,
+      label: "Desk",
+      connectionId: "sealed:environment-1:desk",
+    });
+    env.isElectron = true;
+    try {
+      readPreparedConnection.mockReturnValue({
+        httpBaseUrl: "http://127.0.0.1:43123/",
+        sealedAddress: "192.168.1.25:7443",
+        target,
+      });
+      expect(tunnelsEnvironmentLoopback(target)).toBe(true);
+      for (const host of [
+        "localhost",
+        "localhost.",
+        "app.localhost",
+        "127.0.0.1",
+        "127.0.0.2",
+        "[::1]",
+        "0.0.0.0",
+        "[::]",
+      ]) {
+        const url = `http://${host}:5173/app?q=1#top`;
+        expect(resolveDiscoveredServerUrl(environmentId, url)).toBe(url);
+        expect(resolveExternalServerUrl(environmentId, url)).toBeNull();
+        expect(() => resolveReachableExternalServerUrl(environmentId, url)).toThrow();
+      }
+      const publicUrl = "https://docs.example.com/path?x#y";
+      expect(resolveExternalServerUrl(environmentId, publicUrl)).toBe(publicUrl);
+    } finally {
+      env.isElectron = false;
+    }
   });
 
   it("keeps an explicit loopback host when the web client reaches the environment on loopback", async () => {

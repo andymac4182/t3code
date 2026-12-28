@@ -11,6 +11,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import { ConnectionBlockedError, type ConnectionAttemptError } from "./model.ts";
+import { isSealedTarget } from "./routes.ts";
 
 export const PullRequestRoutingPermission = Schema.Literals(["off", "read", "read-write"]);
 export type PullRequestRoutingPermission = typeof PullRequestRoutingPermission.Type;
@@ -51,6 +52,12 @@ function routeConnectionKey(
     if (profile?._tag !== "SshConnectionProfile") return null;
     const { alias, hostname, username, port } = profile.target;
     return JSON.stringify([target._tag, target.environmentId, alias, hostname, username, port]);
+  }
+  if (isSealedTarget(target)) {
+    if (profile?._tag !== "BearerConnectionProfile" || profile.sealed === undefined) return null;
+    // The saved base URLs are placeholders shared by unrelated machines.
+    const { hostname, key } = profile.sealed;
+    return JSON.stringify(["sealed", target.environmentId, hostname, key]);
   }
   const baseUrls =
     target._tag === "PrimaryConnectionTarget"

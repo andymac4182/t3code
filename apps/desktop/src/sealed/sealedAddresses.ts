@@ -17,11 +17,15 @@ export const addressesOf = (
   lists: MachineLists,
   machine: string,
   fromLink: readonly string[] = [],
+  withInvite = false,
 ): KnownAddresses => {
-  const get = () => lists.get(machine) ?? fromLink;
+  // A fresh link may be the only way back. After the welcome, the machine's answer wins again.
+  let useLink = withInvite && fromLink.length > 0;
+  const get = () => (useLink ? fromLink : (lists.get(machine) ?? fromLink));
   return {
     get,
     put: (addresses) => {
+      useLink = false;
       if (get().join() === addresses.join()) return false;
       lists.set(machine, [...addresses]);
       return true;
