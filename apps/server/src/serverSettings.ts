@@ -666,7 +666,7 @@ export const openSettingsFileForEdit = makeSettingsFileReader.pipe(
 );
 
 /** Read without the database or migrations. Only a missing file is a first run. */
-export const readVerifiedServerSettingsFromDisk = makeSettingsFileReader.pipe(
+const readVerifiedServerSettingsFromDisk = makeSettingsFileReader.pipe(
   Effect.flatMap((reader) => reader.verify()),
   Effect.withSpan("ServerSettings.readVerifiedServerSettingsFromDisk"),
 );
