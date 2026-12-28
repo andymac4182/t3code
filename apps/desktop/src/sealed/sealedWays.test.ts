@@ -6,10 +6,19 @@ import type * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { afterEach, expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { MachineLists } from "./machineLists.ts";
+import * as SealedMachines from "./SealedMachines.ts";
 import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
 import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
@@ -21,10 +30,14 @@ afterEach(() => {
   for (const end of ends.splice(0)) end();
 });
 
-/** Lets every app in, and answers each request with its path. */
-async function machine(key: TestKey, says: { direct?: string[] } = {}) {
+/** Answers each request with its path. */
+async function machine(
+  key: TestKey,
+  { direct, refusedInvite }: { direct?: string[]; refusedInvite?: string } = {},
+) {
   const server = NodeHttp.createServer();
   const requests: string[] = [];
+  const invites: string[] = [];
   const headers: NodeHttp.IncomingHttpHeaders[] = [];
   let hellos = 0;
   const webSockets = new NodeWS.WebSocketServer({ server, perMessageDeflate: false });
@@ -42,10 +55,18 @@ async function machine(key: TestKey, says: { direct?: string[] } = {}) {
     tls.on("error", () => undefined);
     tls.once("data", (hello: Buffer) => {
       hellos++;
-      const answer = Buffer.from(JSON.stringify({ answer: "welcome", ...says }));
+      const { invite }: { invite?: string } = JSON.parse(
+        hello.subarray(2, 2 + hello.readUInt16BE(0)).toString(),
+      );
+      if (typeof invite === "string") invites.push(invite);
+      const refused = refusedInvite !== undefined && invite === refusedInvite;
+      const answer = Buffer.from(
+        JSON.stringify(refused ? { why: "invite_invalid" } : { answer: "welcome", direct }),
+      );
       const length = Buffer.alloc(2);
       length.writeUInt16BE(answer.length);
       tls.write(Buffer.concat([length, answer]));
+      if (refused) return;
       const inside = new NodeStream.Duplex({
         read: () => undefined,
         write: (chunk, _encoding, done) => void tls.write(chunk, done),
@@ -77,7 +98,7 @@ async function machine(key: TestKey, says: { direct?: string[] } = {}) {
     server.closeAllConnections();
   };
   ends.push(end);
-  return { address, requests, headers, hellos: () => hellos, end };
+  return { address, requests, headers, invites, hellos: () => hellos, end };
 }
 
 const options = (key: TestKey, invite?: string) => ({
@@ -85,6 +106,55 @@ const options = (key: TestKey, invite?: string) => ({
   appKey: generateAppKey(),
   ...(invite === undefined ? {} : { invite: { secret: invite, name: "Test" } }),
 });
+
+it.live(
+  "checks a new invite even with the saved app key and keeps the working gateway on refusal",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const environment = {
+        path: yield* Path.Path,
+        stateDir: yield* fs.makeTempDirectoryScoped(),
+      } as DesktopEnvironment.DesktopEnvironment["Service"];
+      const services = yield* Layer.build(SealedMachines.layer).pipe(
+        Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+        Effect.provideService(HostProcess.Hostname, "Test"),
+      );
+      const machines = Context.get(services, SealedMachines.SealedMachines);
+      const refusedInvite = "a".repeat(43);
+      const fresh = "b".repeat(43);
+      const home = yield* Effect.promise(() => machine(MACHINE, { refusedInvite }));
+      const saved = {
+        machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
+        appKey: generateAppKey(),
+      };
+      const open = Effect.fnUntraced(function* (inviteSecret?: string) {
+        const result = yield* machines.open(
+          inviteSecret === undefined ? saved : { ...saved, inviteSecret },
+        );
+        if (result.type !== "open") throw new Error(result.failure);
+        return result.httpBaseUrl;
+      });
+      const original = yield* open();
+      const refused = yield* machines.open({ ...saved, inviteSecret: refusedInvite });
+      expect(refused.type === "failed" && refused.failure).toBe("link-invalid");
+      expect(yield* open()).toBe(original);
+
+      const replacement = yield* open(fresh);
+      expect(replacement).not.toBe(original);
+      expect(yield* open(fresh)).toBe(replacement);
+      expect(yield* open()).toBe(replacement);
+      const before = home.hellos();
+      for (const path of ["one", "two"]) {
+        const body = yield* Effect.promise(async () =>
+          (await fetch(new URL(path, replacement))).text(),
+        );
+        expect(body).toBe(`answered /${path}`);
+      }
+      expect(home.hellos()).toBe(before);
+      expect(home.invites).toEqual([refusedInvite, fresh]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it("opens the machine's own address, and tells nothing to another machine that has it here", async () => {
   const [home, stranger, gone] = await Promise.all([

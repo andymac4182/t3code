@@ -177,8 +177,11 @@ export interface DirectDpopConnection {
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  /** The transport endpoint, which can be a temporary loopback gateway. */
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
+  /** The sealed machine's address for matching browser URLs, never an endpoint to dial. */
+  readonly sealedAddress?: string;
   readonly socketHeaders?: Readonly<Record<string, string>>;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
   readonly target: ConnectionTarget;

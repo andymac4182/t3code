@@ -2,6 +2,7 @@ import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { sealedMachineAddress } from "@t3tools/shared/remote";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -168,24 +169,29 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       }
       endpoint = yield* sealed.open({ machine: profile.sealed, appKey: credential.sealedAppKey });
     }
+    const direct = {
+      expectedEnvironmentId: target.environmentId,
+      httpBaseUrl: endpoint.httpBaseUrl,
+      wsBaseUrl: endpoint.wsBaseUrl,
+      ...(profile.sealed === undefined ? {} : { viaSealedGateway: true }),
+    };
     const authorized =
       credential._tag === "DpopConnectionCredential"
         ? yield* remote.authorizeDirectDpop({
-            expectedEnvironmentId: target.environmentId,
+            ...direct,
             connectionId: credentialConnectionId(target.connectionId),
-            httpBaseUrl: endpoint.httpBaseUrl,
-            wsBaseUrl: endpoint.wsBaseUrl,
           })
         : yield* remote.authorizeBearer({
-            expectedEnvironmentId: target.environmentId,
-            httpBaseUrl: endpoint.httpBaseUrl,
-            wsBaseUrl: endpoint.wsBaseUrl,
+            ...direct,
             bearerToken: credential.token,
             connectionMethod: "direct",
           });
     return {
       ...authorized,
       target,
+      ...(profile.sealed === undefined
+        ? {}
+        : { sealedAddress: sealedMachineAddress(profile.sealed) }),
     } satisfies PreparedConnection;
   });
 });

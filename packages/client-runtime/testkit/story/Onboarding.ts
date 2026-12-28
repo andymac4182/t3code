@@ -321,10 +321,16 @@ export const Onboarding = {
 
   /** Since the mark, the host heard from `from` and nowhere else; `null` for nothing at all. */
   expectOnlySealedTraffic(ref: HostRef, { from }: { readonly from: string | null }): StoryStep {
-    return expectStep(`${ref.environmentId} was only reached from ${from}`, (state) => {
-      const origins = state.host(ref).httpRequests.map(({ url }) => new URL(url).origin);
-      expect(new Set(origins)).toEqual(new Set(from === null ? [] : [from]));
-    });
+    return expectStep(`${ref.environmentId} was only reached from ${from}`, (state) =>
+      Effect.gen(function* () {
+        const origins = state.host(ref).httpRequests.map(({ url }) => new URL(url).origin);
+        expect(new Set(origins)).toEqual(new Set(from === null ? [] : [from]));
+        if (from === null) return;
+        const prepared = yield* state.currentPrepared(ref.environmentId);
+        expect(prepared?.sealedAddress).toBe(SEALED_MACHINE.hostname);
+        expect(prepared && new URL(prepared.socketUrl).origin).toBe(from.replace(/^http/, "ws"));
+      }),
+    );
   },
 
   expectRelayRefused(ref: HostRef): StoryStep {

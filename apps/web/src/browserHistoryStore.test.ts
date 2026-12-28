@@ -7,7 +7,9 @@ import {
 import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 
 const { readPreparedConnection, entities, settingsHydration } = vi.hoisted(() => ({
-  readPreparedConnection: vi.fn<() => { httpBaseUrl: string } | null>(() => null),
+  readPreparedConnection: vi.fn<() => { httpBaseUrl: string; sealedAddress?: string } | null>(
+    () => null,
+  ),
   entities: {
     projects: [] as Array<Record<string, unknown>>,
     shellProjectId: null as string | null,
@@ -138,6 +140,26 @@ describe("useBrowserHistoryStore", () => {
     recordVisitForThread(threadRef, "http://a.test/#/settings", 1);
     settle("http://a.test/#/settings", "My App");
     expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]?.[0]?.title).toBe("My App");
+  });
+
+  it("matches a sealed machine's visits and titles across gateway changes", () => {
+    useBrowserHistoryStore.getState().registerThreadProject(threadRef, "proj-a");
+    const sealedAddress = "desk.example.test:8443";
+    readPreparedConnection.mockReturnValue({
+      httpBaseUrl: "http://127.0.0.1:43101/",
+      sealedAddress,
+    });
+    recordVisitForThread(threadRef, "http://localhost:5173/docs", 1);
+    readPreparedConnection.mockReturnValue({
+      httpBaseUrl: "http://127.0.0.1:43102/",
+      sealedAddress,
+    });
+    settle("http://desk.example.test:5173/docs", "Docs");
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]?.[0]?.title).toBe("Docs");
+    recordVisitForThread(threadRef, "http://desk.example.test:5173/docs", 2);
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]).toEqual([
+      { url: "http://localhost:5173/docs", lastVisitedAt: 2, title: "Docs" },
+    ]);
   });
 
   it("never titles history from an Incognito page, whichever settles first", () => {
