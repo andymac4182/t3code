@@ -188,11 +188,7 @@ it.live(
       }
       expect(home.hellos()).toBe(before);
       expect(home.invites).toEqual([refusedInvite, fresh]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(NodeServices.layer),
-      Effect.provide(NodeHttpClient.layerUndici),
-    ),
+    }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
 );
 
 it("opens the machine's own address, and tells nothing to another machine that has it here", async () => {
