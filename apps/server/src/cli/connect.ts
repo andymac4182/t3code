@@ -1039,8 +1039,10 @@ const encryptionLinkCommand = Command.make("link", projectLocationFlags).pipe(
     runCloudCommand(
       flags,
       Effect.gen(function* () {
-        const settings = yield* ServerSettings.readVerifiedServerSettingsFromDisk;
-        const made = yield* SealedConnections.createLink({ mode: settings.sealedConnections });
+        const file = yield* ServerSettings.openSettingsFileForEdit;
+        const made = yield* SealedConnections.createLink({
+          readMode: Effect.map(file.read, (settings) => settings.sealedConnections),
+        });
         if (made.type === "unavailable") {
           return yield* new CliError.UserError({
             cause: made.reason,

@@ -5,10 +5,11 @@ import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
-import { ServerSettings } from "@t3tools/contracts/settings";
+import { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
@@ -21,17 +22,24 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { runCliWith } from "../binCli.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "../cloud/CliState.ts";
+import * as SealedConnections from "../cloud/SealedConnections.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import { tryLockSettingsTarget } from "../settingsFileLock.ts";
 import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
@@ -43,6 +51,7 @@ import { acquireRelayClientForLink } from "./connect.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 
 const decodeSettings = Schema.decodeEffect(Schema.fromJsonString(ServerSettings));
+const isSettingsError = Schema.is(ServerSettingsError);
 
 const managedExecutable = {
   status: "available",
@@ -106,11 +115,41 @@ it.effect("asks for no cloudflared download when a relay connector is configured
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, TestConsole.layer))(
   "t3 connect encryption",
   (it) => {
-    const settingsLayer = ServerSettingsModule.layer.pipe(
-      Layer.provide(ServerSecretStore.layer),
-      Layer.provide(ManagedPolicy.layerTest()),
-      Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+    const settingsDependencies = Layer.mergeAll(
+      ServerSecretStore.layer,
+      ManagedPolicy.layerTest(),
+      Layer.fresh(SqlitePersistence.layerMemory),
     );
+    const settingsLayer = ServerSettingsModule.layer.pipe(Layer.provide(settingsDependencies));
+    const invitation = (beforeReply: Effect.Effect<void>) =>
+      Layer.mergeAll(
+        Layer.succeed(SpawnExecutableResolution, () => "test-connector"),
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) return yield* Effect.die("pipeline");
+              assert.deepEqual(command.args.slice(0, 2), ["apps", "invite"]);
+              yield* beforeReply;
+              const code = ChildProcessSpawner.ExitCode(0);
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(code),
+                exitStatus: Effect.succeed({ _tag: "Exited", code }),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.make(new TextEncoder().encode("test-invitation")),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              });
+            }),
+          ),
+        ),
+      );
     const setup = Effect.fnUntraced(function* (
       location: "canonical" | "linked" | "default" = "default",
     ) {
@@ -174,6 +213,87 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
         yield* run("set", "off");
         assert.equal((yield* saved).sealedConnections, "off");
       }),
+    );
+
+    it.effect.each(["off", "deleted"] as const)(
+      "withholds a pending invitation after a settings change (%s)",
+      (state) =>
+        Effect.gen(function* () {
+          const { fs, settingsPath, run } = yield* setup();
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          const started = yield* Deferred.make<boolean>();
+          const resume = yield* Deferred.make<void>();
+          const pending = yield* run("link").pipe(
+            Effect.provide(
+              invitation(
+                Deferred.succeed(started, true).pipe(Effect.andThen(Deferred.await(resume))),
+              ),
+            ),
+            Effect.ensuring(Deferred.succeed(started, false)),
+            Effect.forkChild,
+          );
+          assert.isTrue(yield* Deferred.await(started));
+          const change = state === "off" ? run("set", "off") : fs.remove(settingsPath);
+          yield* change.pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+          const error = yield* Effect.flip(Fiber.join(pending));
+          if (state === "off") assert.include(String(error), "Encrypted connections are off");
+          else assert.isTrue(isSettingsError(error));
+          assert.notInclude((yield* TestConsole.logLines).join("\n"), "test-invitation");
+        }),
+    );
+
+    it.effect.each(["off", "unreadable", "enabled"] as const)(
+      "rechecks pending pairing before publication (%s)",
+      (state) =>
+        Effect.gen(function* () {
+          const { fs, baseDir, settingsPath, run } = yield* setup();
+          yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          const issued = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const server = Layer.mergeAll(
+            settingsLayer,
+            EnvironmentAuth.layer.pipe(
+              Layer.provide(settingsDependencies),
+              Layer.provide(ServerEnvironment.layerIdentity),
+            ),
+            ProcessRunner.layer,
+          ).pipe(
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+            Layer.provideMerge(invitation(Effect.void)),
+          );
+          yield* Effect.gen(function* () {
+            const settings = yield* ServerSettingsModule.ServerSettingsService;
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            const pending = yield* SealedConnections.createLink({
+              readMode: SealedConnections.chosenMode(settings),
+            }).pipe(
+              Effect.provideService(EnvironmentAuth.EnvironmentAuth, {
+                ...auth,
+                createPairingLink: (input) =>
+                  auth.createPairingLink(input).pipe(
+                    Effect.tap(() => Deferred.succeed(issued, undefined)),
+                    Effect.tap(() => Deferred.await(resume)),
+                  ),
+              }),
+              Effect.ensuring(Deferred.succeed(issued, undefined)),
+              Effect.forkChild,
+            );
+            yield* Deferred.await(issued);
+            yield* Effect.gen(function* () {
+              assert.lengthOf(yield* auth.listPairingLinks(), 1);
+              if (state === "off") yield* run("set", "off");
+              if (state === "unreadable") yield* fs.writeFileString(settingsPath, "{");
+            }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+            if (state === "unreadable") {
+              assert.equal((yield* Effect.flip(Fiber.join(pending)))._tag, "ServerSettingsError");
+            } else {
+              const result = yield* Fiber.join(pending);
+              if (state === "off") assert.deepEqual(result, { type: "unavailable", reason: "off" });
+              else assert.equal(result.type, "link");
+            }
+            assert.lengthOf(yield* auth.listPairingLinks(), state === "enabled" ? 1 : 0);
+          }).pipe(Effect.provide(server));
+        }),
     );
 
     it.effect.each(["canonical", "linked"] as const)(
