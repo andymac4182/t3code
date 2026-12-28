@@ -27,7 +27,7 @@ const PASS_LABEL = "agentuplink-sealed-pass-1\0";
 const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
 const ALPN = "agentuplink-sealed/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
-const OPEN_TIMEOUT_MS = 15_000;
+export const OPEN_TIMEOUT_MS = 15_000;
 const PING_INTERVAL_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
 const MAX_ANSWER_BYTES = 4_096;
@@ -454,6 +454,7 @@ async function openOnce(
   way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
     const socket = await openTls(carrier, options.machine);
+    check();
     const relayHello = way.direct === undefined ? options.onRelayHello?.() : undefined;
     check();
     const exported = socket.exportKeyingMaterial(32, EXPORTER, Buffer.alloc(0));
