@@ -44,6 +44,36 @@ interface Machine {
   readonly keysOfLinks: Map<string, string>;
 }
 
+// A saved gateway can have several waiters. Only its admission may try the other list once.
+function withLegacyFallback(gateway: SealedGateway, fallback: () => boolean): SealedGateway {
+  let pending: Promise<unknown> | undefined;
+  const open = async () => {
+    try {
+      return await gateway.open();
+    } catch (error) {
+      if (
+        !(error instanceof SealedConnectionError) ||
+        error.failure !== "unreachable" ||
+        !fallback()
+      )
+        throw error;
+    }
+    try {
+      return await gateway.open();
+    } catch (error) {
+      fallback();
+      throw error;
+    }
+  };
+  return {
+    ...gateway,
+    open: () =>
+      (pending ??= open().finally(() => {
+        pending = undefined;
+      })),
+  };
+}
+
 /** A saved gateway survives renderer reloads. A pairing link owns a second one until it is saved. */
 export class SealedMachines extends Context.Service<
   SealedMachines,
@@ -102,7 +132,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     let welcomed = false;
     // Either lane can report a welcome before open resolves. Only a saved gateway may publish it.
     let received: string[] = [];
-    let direct = directOnly && slot === "link" ? machine.direct : undefined;
+    let direct = directOnly && slot === "link" ? known.get() : undefined;
     const abandon = () => opening.close();
     const opening: OpenMachine = {
       appKey,
@@ -154,7 +184,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
         addresses: {
           get: () => (closed ? [] : (direct ?? known.get())),
           put: (next) => {
-            if (closed) return false;
+            if (closed || (directOnly && next.length === 0)) return false;
             if (state.current === opening) return known.put(next);
             const changed = (direct ?? known.get()).join() !== next.join();
             direct = next;
@@ -166,6 +196,10 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
           : { invite: { secret: inviteSecret, name: deviceName } }),
       });
       if (closed) return gateway.close();
+      const { fallback } = known;
+      if (fallback) {
+        gateway = withLegacyFallback(gateway, () => !closed && direct === undefined && fallback());
+      }
       await gateway.open();
       if (closed) return;
       welcomed = true;

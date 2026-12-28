@@ -35,13 +35,23 @@ export const readKeptAddresses = (kept: unknown): KeptAddresses => {
 export const addressesOf = (
   lists: MachineLists<KeptAddresses>,
   machine: string,
-  fromLink: readonly string[] = [],
+  link: readonly string[] = [],
   withInvite = false,
   directOnly = false,
   registrationId?: () => string | undefined,
-): KnownAddresses => {
+): KnownAddresses & { readonly fallback?: () => boolean } => {
+  const fromLink = directOnly ? (readDirectAddresses(link) ?? []) : link;
+  const legacy =
+    directOnly && !withInvite && registrationId?.() === undefined ? lists.get(machine) : undefined;
+  // Each list has its own limit. Exhaust the old learned list before trying unused link addresses.
+  const learned = legacy && !("fromLink" in legacy) ? [...new Set(legacy)] : [];
+  const unused =
+    learned.length > 0
+      ? [...new Set(fromLink)].filter((address) => !learned.includes(address))
+      : [];
+  let alternate = false;
   // A fresh link may be the only way back. After the welcome, the machine's answer wins again.
-  let useLink = withInvite && fromLink.length > 0;
+  let useLink = withInvite && (directOnly || fromLink.length > 0);
   const get = () => {
     const saved = lists.get(machine);
     if (useLink || saved === undefined) return fromLink;
@@ -54,19 +64,25 @@ export const addressesOf = (
         : fromLink;
     }
     if (!directOnly) return saved;
-    if (registrationId?.() !== undefined) return fromLink;
-    // Old files stored just the list. It may still be the only way back to the machine.
-    return readDirectAddresses([...new Set([...fromLink, ...saved])]) ?? fromLink;
+    if (saved !== legacy || learned.length === 0 || registrationId?.() !== undefined)
+      return fromLink;
+    return alternate ? unused : learned;
+  };
+  const fallback = () => {
+    if (lists.get(machine) !== legacy || registrationId?.() !== undefined) return false;
+    alternate = !alternate;
+    return true;
   };
   return {
     get,
+    ...(unused.length > 0 ? { fallback } : {}),
     put: (addresses) => {
       const replace = directOnly && useLink;
       useLink = false;
       const previous = get();
       // A direct-only link has no relay to fall back to when a welcome carries no hints.
-      const fallback = replace ? fromLink : previous;
-      const next = directOnly && addresses.length === 0 ? fallback : addresses;
+      const retained = replace ? fromLink : previous;
+      const next = directOnly && addresses.length === 0 ? retained : addresses;
       const changed = previous.join() !== next.join();
       if (changed || replace) {
         const id = registrationId?.();
