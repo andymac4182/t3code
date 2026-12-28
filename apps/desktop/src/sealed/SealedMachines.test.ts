@@ -98,15 +98,16 @@ function delayed(port: number) {
   const started = Promise.withResolvers<Parameters<typeof openSealedGateway>[0]>();
   const welcome = Promise.withResolvers<void>();
   const close = vi.fn();
+  const open = vi.fn(() => welcome.promise);
   listen.mockImplementationOnce(async (options) => ({
     port,
     close,
     open: () => {
       started.resolve(options);
-      return welcome.promise;
+      return open();
     },
   }));
-  return { started: Effect.promise(() => started.promise), welcome, close };
+  return { started: Effect.promise(() => started.promise), welcome, open, close };
 }
 
 function renderer() {
@@ -608,7 +609,7 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("keeps matching learned addresses and gives old unscoped hints a fallback", () =>
+it.effect("resumes matching learned addresses from scoped and legacy files", () =>
   Effect.gen(function* () {
     const direct = ["192.168.1.10:7443"];
     const learned = ["192.168.1.11:7443"];
@@ -628,11 +629,90 @@ it.effect("keeps matching learned addresses and gives old unscoped hints a fallb
       const reopened = delayed(41002);
       reopened.welcome.resolve();
       yield* after.open({ machine: old, appKey: "old" });
-      expect((yield* reopened.started).addresses.get()).toEqual(
-        legacy ? [...direct, ...learned] : learned,
-      );
+      expect((yield* reopened.started).addresses.get()).toEqual(learned);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("shares one legacy fallback on reopen and keeps the saved listener on failure", () =>
+  Effect.gen(function* () {
+    const { restart, keepLegacy, stored } = yield* setup;
+    const learned = ["192.168.1.11:7443"];
+    const other = "192.168.1.12:7443";
+    const target = { ...machine, hostname: "", direct: [...learned, other, other] };
+    keepLegacy(target, [...learned, ...learned]);
+    const machines = yield* restart;
+    yield* machines.reconcile(catalog(saved.appKey, target), true);
+    const attempts: Array<readonly string[]> = [];
+    const close = vi.fn();
+    const waiting = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    listen.mockImplementationOnce(async ({ addresses }) => ({
+      port: 41001,
+      close,
+      open: async () => {
+        attempts.push(addresses.get());
+        if (attempts.length === 2) {
+          started.resolve();
+          await waiting.promise;
+        }
+        if (attempts.length === 3) throw new SealedConnectionError("unreachable");
+      },
+    }));
+    const open = machines.open({ machine: target, appKey: saved.appKey });
+    expect(yield* open).toEqual(accepted(41001));
+    const a = yield* open.pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Effect.promise(() => started.promise);
+    const b = yield* open.pipe(Effect.forkChild({ startImmediately: true }));
+    waiting.reject(new SealedConnectionError("unreachable"));
+    for (const caller of [a, b]) {
+      expect(yield* Fiber.join(caller)).toEqual({ type: "failed", failure: "unreachable" });
+    }
+    expect(attempts).toEqual([learned, learned, [other]]);
+    expect(stored(target).addresses).toEqual([...learned, ...learned]);
+    expect(yield* open).toEqual(accepted(41001));
+    expect(attempts.at(-1)).toEqual(learned);
+    expect(listen).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["refused", "disabled", "invite", "paired", "invalid"] as const)(
+  "does not try a second legacy list when %s",
+  (reason) =>
+    Effect.gen(function* () {
+      const { restart, keepLegacy } = yield* setup;
+      const direct = ["192.168.1.10:7443"];
+      const learned = ["192.168.1.11:7443"];
+      const target = { ...machine, hostname: "", direct };
+      keepLegacy(
+        target,
+        reason === "invalid" ? Array<string>(9).fill("192.168.1.11:7443") : learned,
+      );
+      const machines = yield* restart;
+      yield* machines.reconcile(
+        reason === "paired" ? signed("original", "new", target) : catalog(saved.appKey, target),
+        true,
+      );
+      const current = delayed(41001);
+      const opening = yield* machines
+        .open({
+          machine: target,
+          appKey: saved.appKey,
+          ...(reason === "invite" ? { inviteSecret: "new" } : {}),
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const { addresses } = yield* current.started;
+      const usesLegacy = reason === "refused" || reason === "disabled";
+      expect(addresses.get()).toEqual(usesLegacy ? learned : direct);
+      if (reason === "disabled") yield* machines.reconcile(catalog(saved.appKey, target, false));
+      const failure = reason === "refused" ? "not-approved" : "unreachable";
+      current.welcome.reject(new SealedConnectionError(failure));
+      expect(yield* Fiber.join(opening)).toEqual({ type: "failed", failure });
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(current.open).toHaveBeenCalledTimes(1);
+      expect(current.close).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([true, false])(
@@ -659,28 +739,36 @@ it.effect.each([true, false])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("uses the committed direct link when shutdown interrupts the hint write", () =>
-  Effect.gen(function* () {
-    const { machines, stored, restart } = yield* setup;
-    const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
-    const moved = { ...old, direct: ["192.168.1.12:7443"] };
-    const learned = ["192.168.1.11:7443"];
-    yield* machines.reconcile(catalog("old", old), true);
-    const current = delayed(41001);
-    current.welcome.resolve();
-    yield* machines.open({ machine: old, appKey: "old" });
-    (yield* current.started).addresses.put(learned);
-    yield* machines.open({ machine: moved, appKey: "new", inviteSecret: "replace" });
-    expect(stored(old).addresses).toEqual(learned);
+it.effect.each([false, true])(
+  "uses the committed direct link after an interrupted hint write, stale caller=%s",
+  (stale) =>
+    Effect.gen(function* () {
+      const { machines, stored, restart } = yield* setup;
+      const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+      const moved = { ...old, direct: ["192.168.1.12:7443"] };
+      const learned = ["192.168.1.11:7443"];
+      yield* machines.reconcile(catalog("old", old), true);
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open({ machine: old, appKey: "old" });
+      (yield* current.started).addresses.put(learned);
+      const appKey = stale ? "old" : "new";
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      yield* machines.open({ machine: moved, appKey, inviteSecret: "replace" });
+      expect((yield* candidate.started).addresses.get()).toEqual(moved.direct);
+      expect(stored(old).addresses).toEqual(learned);
 
-    // The new catalog reached disk, but the process stopped before updating the hint file.
-    const after = yield* restart;
-    yield* after.reconcile(catalog("new", moved), true);
-    const reopened = delayed(41002);
-    reopened.welcome.resolve();
-    yield* after.open({ machine: moved, appKey: "new" });
-    expect((yield* reopened.started).addresses.get()).toEqual(moved.direct);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      // The new catalog reached disk, but the process stopped before updating the hint file.
+      const after = yield* restart;
+      yield* after.reconcile(catalog(appKey, moved), true);
+      const reopened = delayed(41003);
+      reopened.welcome.resolve();
+      yield* after.open({ machine: stale ? old : moved, appKey });
+      const options = yield* reopened.started;
+      expect(options.addresses.get()).toEqual(moved.direct);
+      expect(options.machine).toEqual(moved);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(

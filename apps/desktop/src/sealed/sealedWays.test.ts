@@ -129,20 +129,73 @@ const options = (key: TestKey, invite?: string) => ({
   ...(invite === undefined ? {} : { invite: { secret: invite, name: "Test" } }),
 });
 
+const savedMachines = Effect.fnUntraced(function* (learned?: string[]) {
+  const fs = yield* FileSystem.FileSystem;
+  const environment = {
+    path: yield* Path.Path,
+    stateDir: yield* fs.makeTempDirectoryScoped(),
+  } as DesktopEnvironment.DesktopEnvironment["Service"];
+  if (learned) {
+    new MachineLists(
+      environment.path.join(environment.stateDir, "sealed-addresses.json"),
+      readKeptAddresses,
+    ).set(`/${MACHINE.digest}`, learned);
+  }
+  const services = yield* Layer.build(SealedMachines.layer).pipe(
+    Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+    Effect.provideService(HostProcess.Hostname, "Test"),
+  );
+  return Context.get(services, SealedMachines.SealedMachines);
+});
+
+it.live.each([true, false])(
+  "resumes a legacy direct machine with nine distinct addresses, reachable learned list=%s",
+  (learned) =>
+    Effect.gen(function* () {
+      const home = yield* Effect.promise(() => machine(MACHINE));
+      const obsolete: string[] = [];
+      let attempts = 0;
+      for (let i = 0; i < 8; i++) {
+        const server = NodeHttp.createServer((_request, response) => {
+          attempts++;
+          response.writeHead(503).end();
+        });
+        yield* Effect.promise(
+          () => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)),
+        );
+        ends.push(() => {
+          server.close();
+          server.closeAllConnections();
+        });
+        obsolete.push(`127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`);
+      }
+      const machines = yield* savedMachines(learned ? [home.address] : obsolete);
+      const saved = {
+        machine: { hostname: "", key: MACHINE.digest, direct: learned ? obsolete : [home.address] },
+        appKey: generateAppKey(),
+      };
+      const first = yield* machines.open(saved);
+      if (first.type !== "open") throw new Error(first.failure);
+      expect(yield* machines.open(saved)).toEqual(first);
+      const body = yield* HttpClient.get(new URL("/once", first.httpBaseUrl)).pipe(
+        Effect.flatMap((response) => response.text),
+      );
+      expect(body).toBe("answered /once");
+      expect(home.requests).toEqual(["/once"]);
+      expect(home.invites).toEqual([]);
+      if (learned) expect(attempts).toBe(0);
+      else {
+        expect(attempts).toBeGreaterThanOrEqual(8);
+        expect(attempts).toBeLessThanOrEqual(16);
+      }
+    }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
+);
+
 it.live(
   "checks a new invite even with the saved app key and keeps the working gateway on refusal",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const environment = {
-        path: yield* Path.Path,
-        stateDir: yield* fs.makeTempDirectoryScoped(),
-      } as DesktopEnvironment.DesktopEnvironment["Service"];
-      const services = yield* Layer.build(SealedMachines.layer).pipe(
-        Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
-        Effect.provideService(HostProcess.Hostname, "Test"),
-      );
-      const machines = Context.get(services, SealedMachines.SealedMachines);
+      const machines = yield* savedMachines();
       const refusedInvite = "a".repeat(43);
       const fresh = "b".repeat(43);
       const home = yield* Effect.promise(() => machine(MACHINE, { refusedInvite }));
@@ -181,7 +234,12 @@ it.live(
         ],
       });
       yield* machines.reconcile(catalog("original"), true);
+      const resumed = yield* machines.open({
+        ...saved,
+        machine: { ...saved.machine, direct: [] },
+      });
       const original = yield* open();
+      expect(resumed).toMatchObject({ type: "open", httpBaseUrl: original });
       const refused = yield* machines.open({ ...saved, inviteSecret: refusedInvite });
       expect(refused.type === "failed" && refused.failure).toBe("link-invalid");
       expect(yield* open()).toBe(original);

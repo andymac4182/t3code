@@ -71,6 +71,47 @@ describe("ConnectionStorage.makeCatalogStore", () => {
   });
   const renewal = { credential: expired, sealedMachineKey: machine.key };
 
+  it.effect(
+    "checks every warm credential against storage and reloads only a changed revision",
+    () =>
+      Effect.gen(function* () {
+        let revision = "first";
+        let raw = encodeCatalog(withCredential(refreshed));
+        let reads = 0;
+        let checks = 0;
+        const unavailable = new ConnectionTransientError({
+          reason: "remote-unavailable",
+          detail: "Storage closed",
+        });
+        const store = yield* ConnectionStorage.makeCatalogStore({
+          read: Effect.sync(() => {
+            reads++;
+            return { raw, revision };
+          }),
+          revision: Effect.suspend(() => {
+            checks++;
+            return revision === "closed" ? Effect.fail(unavailable) : Effect.succeed(revision);
+          }),
+          write: () => Effect.die("Read only"),
+        });
+        const read = store.credentials.get(connectionId, machine.key);
+        expect(yield* read).toEqual(Option.some(refreshed));
+        const batch = Effect.all(
+          Array.from({ length: 12 }, () => read),
+          { concurrency: 12 },
+        );
+        expect(yield* batch).toEqual(Array(12).fill(Option.some(refreshed)));
+        expect([checks, reads]).toEqual([12, 1]);
+        revision = "replacement";
+        const replacement = new DpopConnectionCredential({ ...refreshed, registrationId: "new" });
+        raw = encodeCatalog(withCredential(replacement));
+        expect(yield* batch).toEqual(Array(12).fill(Option.some(replacement)));
+        expect([checks, reads]).toEqual([24, 2]);
+        revision = "closed";
+        expect(yield* Effect.flip(read)).toBe(unavailable);
+      }),
+  );
+
   it.effect("keeps another tab's relink or removal between a renewal read and commit", () =>
     Effect.gen(function* () {
       const pairedAgain = new DpopConnectionCredential({
@@ -276,6 +317,32 @@ describe("ConnectionStorage.makeCatalogStore", () => {
 });
 
 describe("IndexedDB connection recovery", () => {
+  it.effect(
+    "requests a reload without restarting the tab when a newer writer owns the database",
+    () =>
+      Effect.gen(function* () {
+        const reload = vi.fn();
+        vi.stubGlobal("window", { location: { reload } });
+        const open = vi.fn(() => {
+          const request = Object.assign(new EventTarget(), {
+            error: new DOMException("Newer database", "VersionError"),
+          });
+          queueMicrotask(() => request.dispatchEvent(new Event("error")));
+          return request;
+        });
+        vi.stubGlobal("indexedDB", { open });
+        const failure = yield* CredentialStore.ConnectionCredentialStore.use((credentials) =>
+          credentials.get("desk"),
+        ).pipe(Effect.provide(ConnectionStorage.layer), Effect.flip);
+        expect(failure).toMatchObject({
+          _tag: "ConnectionTransientError",
+          detail: expect.stringContaining("Reload or restart"),
+        });
+        expect(open).toHaveBeenCalledTimes(1);
+        expect(reload).not.toHaveBeenCalled();
+      }),
+  );
+
   it.effect("reopens after a forced close and finalizes the current connection", () =>
     Effect.gen(function* () {
       vi.stubGlobal("window", {});
