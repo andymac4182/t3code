@@ -2804,7 +2804,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
-it.effect("publishes edits made before the restored settings watch is registered", () =>
+const checkRestoredSettingsWatch = (settingsEvent: "none" | "early") =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -2812,17 +2812,30 @@ it.effect("publishes edits made before the restored settings watch is registered
     const active = path.join(dotfiles, "active");
     const restored = path.join(dotfiles, "restored");
     const target = path.join(active, "settings.json");
+    const beforeEdit = { responseStreamingMode: "turn", environmentName: "Restored directory" };
+    const afterEdit = {
+      responseStreamingMode: "paragraph",
+      environmentName: "Edited during registration",
+    };
     yield* fs.makeDirectory(active);
     yield* fs.makeDirectory(restored);
     yield* fs.writeFileString(target, `{ "responseStreamingMode": "turn" }`);
-    yield* fs.writeFileString(
-      path.join(restored, "settings.json"),
-      `{ "responseStreamingMode": "turn" }`,
-    );
+    yield* fs.writeFileString(path.join(restored, "settings.json"), JSON.stringify(beforeEdit));
 
     const replaced = yield* Deferred.make<void>();
     const registering = yield* Deferred.make<void>();
+    const settingsUpdated = yield* Deferred.make<void>();
     const allowRegistration = yield* Deferred.make<void>();
+    const eventWhen = (signal: Deferred.Deferred<void>, event: FileSystem.WatchEvent) =>
+      Stream.fromEffect(Deferred.await(signal)).pipe(Stream.as(event), Stream.concat(Stream.never));
+    // Deliver on the test clock so it drains the watcher and any eager debounce.
+    const deliver = Effect.fnUntraced(function* (signal: Deferred.Deferred<void>) {
+      yield* Deferred.succeed(signal, undefined).pipe(
+        Effect.delay(1),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("1 second");
+    });
     const settingsLayer = layerServerSettings().pipe(
       Layer.provide(
         Layer.succeed(
@@ -2832,19 +2845,18 @@ it.effect("publishes edits made before the restored settings watch is registered
             watch: (directory, options) =>
               Stream.unwrap(
                 Effect.gen(function* () {
-                  if (directory === dotfiles) {
-                    options?.onReady?.();
-                    return Stream.fromEffect(Deferred.await(replaced)).pipe(
-                      Stream.as({ _tag: "Create", path: "active" } as const),
-                      Stream.concat(Stream.never),
-                    );
-                  }
-                  if (directory !== active) return fs.watch(directory, options);
-                  if (yield* Deferred.isDone(replaced)) {
+                  if (directory === active && (yield* Deferred.isDone(replaced))) {
                     yield* Deferred.succeed(registering, undefined);
                     yield* Deferred.await(allowRegistration);
                   }
                   options?.onReady?.();
+                  if (directory === dotfiles) {
+                    return eventWhen(replaced, { _tag: "Create", path: "active" });
+                  }
+                  // A native event for the settings symlink can otherwise race the target reload.
+                  if (directory !== active && settingsEvent === "early") {
+                    return eventWhen(settingsUpdated, { _tag: "Update", path: "settings.json" });
+                  }
                   return Stream.never;
                 }),
               ),
@@ -2862,25 +2874,28 @@ it.effect("publishes edits made before the restored settings watch is registered
 
       yield* fs.rename(active, path.join(dotfiles, "previous"));
       yield* fs.rename(restored, active);
-      // Deliver the event on the test clock so it drains the watcher and any eager debounce.
-      yield* Deferred.succeed(replaced, undefined).pipe(
-        Effect.delay(1),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 second");
+      yield* deliver(replaced);
       yield* Deferred.await(registering);
       yield* service.withSettingsSnapshot(() => Effect.void);
-      yield* fs.writeFileString(target, `{ "responseStreamingMode": "paragraph" }`);
-      yield* Deferred.succeed(allowRegistration, undefined).pipe(
-        Effect.delay(1),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 second");
+      if (settingsEvent === "early") {
+        yield* deliver(settingsUpdated);
+        assert.deepInclude(Option.getOrThrow(yield* Stream.runHead(changes)), beforeEdit);
+      }
+      yield* fs.writeFileString(target, JSON.stringify(afterEdit));
+      yield* deliver(allowRegistration);
 
-      const published = yield* changes.pipe(Stream.runHead);
-      assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
+      assert.deepInclude(Option.getOrThrow(yield* Stream.runHead(changes)), afterEdit);
+      assert.deepInclude(yield* service.getSettings, afterEdit);
     }).pipe(Effect.provide(settingsLayer));
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+it.effect("publishes edits made before the restored settings watch is registered", () =>
+  checkRestoredSettingsWatch("none"),
+);
+
+it.effect(
+  "publishes an early settings event then the edit made during restored watch registration",
+  () => checkRestoredSettingsWatch("early"),
 );
 
 it.effect(
