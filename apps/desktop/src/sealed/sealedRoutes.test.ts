@@ -1092,10 +1092,10 @@ it("a retry shares the read's original deadline without expiring a later caller"
   const later = localRequest(app.port, "HEAD", "/live");
   await joined;
   vi.advanceTimersByTime(3_000);
+  NodeAssert.equal(await earlier.status, 502);
   const next = await retry.accept();
   next.welcome();
   next.admit();
-  NodeAssert.equal(await earlier.status, 502);
   NodeAssert.equal(await later.status, 200);
   NodeAssert.deepEqual(relay.submitted, ["HEAD /live"]);
   NodeAssert.equal(network.relayDials, 4);
@@ -1127,12 +1127,35 @@ it("a waiting upgrade gets one deadline across a relay failure and replacement a
   const later = upgrade(app.port, "/live");
   await joined;
   vi.advanceTimersByTime(3_000);
-  next.admit();
   NodeAssert.equal(await earlier.message, "lost");
+  next.admit();
   NodeAssert.equal(await later.message, "direct");
   NodeAssert.deepEqual(replacement.submitted, ["CONNECT /live"]);
   NodeAssert.equal(replacement.attempts(), 1);
   NodeAssert.equal(network.relayDials, 1);
+});
+
+it("an upgrade waiting for relay SETTINGS expires without closing a later upgrade", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address);
+  await app.pair(relay);
+  const earlier = upgrade(app.port, "/expired");
+  const sockets = await relay.connect();
+  sockets.welcome({ direct: [direct.address] });
+  // The direct attempts prove the welcome has arrived and only SETTINGS are outstanding.
+  for (const dial of [await direct.next(), await direct.next()]) dial.drop();
+  vi.advanceTimersByTime(12_000);
+  const joined = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+  const later = upgrade(app.port, "/live");
+  await joined;
+  vi.advanceTimersByTime(3_000);
+  NodeAssert.equal(await earlier.message, "lost");
+  sockets.admit();
+  NodeAssert.equal(await later.message, "relay");
+  NodeAssert.deepEqual(relay.submitted, ["CONNECT /live"]);
+  NodeAssert.equal(network.relayDials, 2);
 });
 
 it("shares one last dial between unsent reads and stops when it fails", async () => {

@@ -390,14 +390,16 @@ export async function openSealedGateway(
       readonly read?: boolean;
     },
   ) => {
-    // A later caller may share the same dial. Its deadline belongs to it, not to the lane.
+    // Callers sharing a dial keep their own deadlines across retries.
     const deadline = Date.now() + OPEN_TIMEOUT_MS;
     let opening = open(lane);
     const timeout = Promise.withResolvers<never>();
-    const timer = setTimeout(
-      () => timeout.reject(new SealedConnectionError("unreachable")),
-      OPEN_TIMEOUT_MS,
-    );
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      timeout.reject(new SealedConnectionError("unreachable"));
+    }, deadline - Date.now());
+    const expired = () => closed || timedOut || Date.now() >= deadline;
     const wait = <T>(pending: Promise<T>) => Promise.race([pending, timeout.promise]);
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -407,7 +409,7 @@ export async function openSealedGateway(
           const { http, welcomed } = way.connection;
           const session = sessions.get(http);
           if (session && (!caller || lane === "sockets")) await wait(session.ready.promise);
-          if (closed || Date.now() >= deadline) throw new SealedConnectionError("unreachable");
+          if (expired()) throw new SealedConnectionError("unreachable");
           const current = lanes.get(lane);
           if (current && current !== opening) {
             opening = current;
@@ -423,18 +425,17 @@ export async function openSealedGateway(
           if (lane === "sockets" && !http.remoteSettings.enableConnectProtocol)
             throw new SealedConnectionError("unreachable");
         } catch (error) {
-          // A sibling can replace the only fixed address while this dial awaits admission.
-          const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
           if (
-            closed ||
+            expired() ||
             attempt !== 0 ||
-            Date.now() >= deadline ||
-            (!changed && !caller?.read) ||
             !(error instanceof SealedConnectionError) ||
             error.failure !== "unreachable" ||
             caller?.cancelled()
           )
             throw error;
+          // A sibling can replace the only fixed address while this dial awaits admission.
+          const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
+          if (!changed && !caller?.read) throw error;
           opening = open(lane, changed ? "replacement" : "single");
           continue;
         }
