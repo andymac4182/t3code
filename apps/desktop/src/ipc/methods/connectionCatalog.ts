@@ -29,9 +29,9 @@ export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.connectionCatalog.get")(function* (_, event) {
     const document = ConnectionDocument.forEvent(event);
     const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
-    const catalog = Option.getOrNull(yield* ConnectionDocument.read(store, document));
-    if (catalog !== null) yield* reconcileMachines(catalog, true);
-    return catalog;
+    return Option.getOrNull(
+      yield* ConnectionDocument.read(store, document, (raw) => reconcileMachines(raw, true)),
+    );
   }),
 });
 

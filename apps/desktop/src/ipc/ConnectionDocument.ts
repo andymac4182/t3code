@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
 import type { DesktopConnectionCatalogStore } from "../app/DesktopConnectionCatalogStore.ts";
@@ -16,9 +17,11 @@ class ConnectionDocument {
   detached = false;
   saving = false;
   revision: symbol | undefined;
+  cachedIn: Catalog | undefined;
 
   abandon() {
     this.detached = true;
+    this.cachedIn?.reads.delete(this);
     if (!this.saving) this.lifetime.abort();
   }
 }
@@ -52,31 +55,57 @@ export function forEvent(event: DesktopIpcInvokeEvent | undefined) {
   return document;
 }
 
-// A renderer's lock ends with its document. Serialize the disk operations here as well,
-// remembering which revision each document saw without keeping a second copy of its secrets.
-const catalogs = new WeakMap<Store, { lock: Semaphore.Semaphore; revision: symbol }>();
+// A renderer's lock ends with its document. No other document can reuse its decrypted read.
+interface Catalog {
+  readonly lock: Semaphore.Semaphore;
+  revision: symbol;
+  reads: WeakMap<ConnectionDocument, { file: string; raw: string }>;
+}
+
+const catalogs = new WeakMap<Store, Catalog>();
 
 function catalogFor(store: Store) {
   const existing = catalogs.get(store);
   if (existing) return existing;
-  const catalog = { lock: Semaphore.makeUnsafe(1), revision: Symbol() };
+  const catalog: Catalog = {
+    lock: Semaphore.makeUnsafe(1),
+    revision: Symbol(),
+    reads: new WeakMap(),
+  };
   catalogs.set(store, catalog);
   return catalog;
 }
 
-export const read = Effect.fn("desktop.connectionDocument.read")(function (
+export const read = Effect.fn("desktop.connectionDocument.read")(function <R>(
   store: Store,
   document: ConnectionDocument | undefined,
+  reconcile: (raw: string) => Effect.Effect<void, never, R>,
 ) {
   const catalog = catalogFor(store);
   return catalog.lock.withPermits(1)(
-    store.get.pipe(
-      Effect.tap(() =>
-        Effect.sync(() => {
-          if (document) document.revision = catalog.revision;
-        }),
-      ),
-    ),
+    Effect.gen(function* () {
+      const file = document && store.fileRevision ? yield* store.fileRevision : undefined;
+      if (document) {
+        if (document.detached) return Option.none<string>();
+        const cached = catalog.reads.get(document);
+        if (cached && cached.file === file && document.revision === catalog.revision) {
+          return Option.some(cached.raw);
+        }
+        catalog.reads.delete(document);
+        document.revision = undefined;
+      }
+      const value = yield* store.get;
+      if (Option.isSome(value)) yield* reconcile(value.value);
+      if (document) {
+        if (document.detached) return Option.none<string>();
+        document.revision = catalog.revision;
+        if (file !== undefined && Option.isSome(value)) {
+          document.cachedIn = catalog;
+          catalog.reads.set(document, { file, raw: value.value });
+        }
+      }
+      return value;
+    }),
   );
 });
 
@@ -88,16 +117,19 @@ export const save = Effect.fn("desktop.connectionDocument.save")(function <E, R>
   const catalog = catalogFor(store);
   const expected = document?.revision;
   return catalog.lock.withPermits(1)(
-    Effect.suspend(() => {
-      if (document && (document.detached || expected !== catalog.revision))
-        return Effect.succeed(false);
+    Effect.gen(function* () {
+      if (document && expected !== catalog.revision) return false;
+      const cached = document && catalog.reads.get(document);
+      if (cached && store.fileRevision && cached.file !== (yield* store.fileRevision)) return false;
+      if (document?.detached) return false;
       if (document) document.saving = true;
       // Reconciliation adopts the listener before a detached renderer releases its invitations.
-      return write.pipe(
+      return yield* write.pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
             if (Exit.isSuccess(exit) && exit.value) {
               catalog.revision = Symbol();
+              catalog.reads = new WeakMap();
               if (document) document.revision = catalog.revision;
             }
             if (document) {

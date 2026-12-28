@@ -121,6 +121,29 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
+  it.effect("changes the file revision on an equal-size replacement and drops it on removal", () =>
+    withStore(
+      Effect.gen(function* () {
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const revision = store.fileRevision!;
+        assert.isUndefined(yield* revision);
+        assert.isTrue(yield* store.set(emptyCatalog));
+        const first = yield* revision;
+        assert.isString(first);
+        assert.equal(yield* revision, first);
+        assert.isTrue(yield* store.set(emptyCatalog));
+        const next = yield* revision;
+        assert.isString(next);
+        assert.notEqual(next, first);
+        yield* fs.remove(path.join(environment.stateDir, "connection-catalog.json"));
+        assert.isUndefined(yield* revision);
+      }),
+    ),
+  );
+
   it.effect("does not persist when secure storage is unavailable", () =>
     withStore(
       Effect.gen(function* () {
