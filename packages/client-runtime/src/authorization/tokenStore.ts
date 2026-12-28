@@ -27,6 +27,11 @@ export class RemoteDpopAccessTokenStore extends Context.Service<
     ) => Effect.Effect<Option.Option<RemoteDpopAccessToken>, ConnectionAttemptError>;
     readonly put: (token: RemoteDpopAccessToken) => Effect.Effect<void, ConnectionAttemptError>;
     readonly remove: (environmentId: EnvironmentId) => Effect.Effect<void, ConnectionAttemptError>;
+    /** Check and remove atomically. On mismatch the next read must see the saved replacement. */
+    readonly removeIfCurrent?: (
+      environmentId: EnvironmentId,
+      rejectedAccessToken: string,
+    ) => Effect.Effect<boolean, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/authorization/tokenStore/RemoteDpopAccessTokenStore") {}
 

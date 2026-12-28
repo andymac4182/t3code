@@ -747,6 +747,7 @@ function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
 
 interface CatalogStore {
   readonly credentials: CredentialStore.ConnectionCredentialStore["Service"];
+  readonly remoteTokens: TokenStore.RemoteDpopAccessTokenStore["Service"];
   readonly applyServerUpdate: NonNullable<
     Persistence.ConnectionRegistrationStore["Service"]["applyServerUpdate"]
   >;
@@ -925,7 +926,40 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
       })),
   });
 
-  return { read, readStored, update, credentials, applyServerUpdate } satisfies CatalogStore;
+  const removeRemoteToken = (environmentId: EnvironmentId, expected?: string) =>
+    lock.withPermits(1)(
+      transact((document) => {
+        const remoteDpopTokens = document.remoteDpopTokens.filter(
+          (token) =>
+            token.environmentId !== environmentId ||
+            (expected !== undefined && token.accessToken !== expected),
+        );
+        if (remoteDpopTokens.length === document.remoteDpopTokens.length) return undefined;
+        return { ...document, remoteDpopTokens };
+      }),
+    ).pipe(Effect.map(({ changed }) => changed));
+  const remoteTokens = TokenStore.make({
+    get: (environmentId) =>
+      read.pipe(
+        Effect.map((document) =>
+          Option.fromUndefinedOr(
+            document.remoteDpopTokens.find((token) => token.environmentId === environmentId),
+          ),
+        ),
+      ),
+    put: (token) => update((document) => putRemoteDpopTokenInCatalog(document, token)),
+    remove: (environmentId) => removeRemoteToken(environmentId).pipe(Effect.asVoid),
+    removeIfCurrent: removeRemoteToken,
+  });
+
+  return {
+    read,
+    readStored,
+    update,
+    credentials,
+    remoteTokens,
+    applyServerUpdate,
+  } satisfies CatalogStore;
 });
 
 // The stored names predate the rename and stay, so a tab still on an older version and an
@@ -1165,26 +1199,6 @@ export const layer = Layer.effectContext(
             document.profiles,
             (value) => value.connectionId,
             connectionId,
-          ),
-        })),
-    });
-    const remoteTokenStore = TokenStore.make({
-      get: (environmentId) =>
-        catalog.read.pipe(
-          Effect.map((document) =>
-            Option.fromUndefinedOr(
-              document.remoteDpopTokens.find((token) => token.environmentId === environmentId),
-            ),
-          ),
-        ),
-      put: (token) => catalog.update((document) => putRemoteDpopTokenInCatalog(document, token)),
-      remove: (environmentId) =>
-        catalog.update((document) => ({
-          ...document,
-          remoteDpopTokens: removeCatalogValue(
-            document.remoteDpopTokens,
-            (value) => value.environmentId,
-            environmentId,
           ),
         })),
     });
@@ -1499,7 +1513,7 @@ export const layer = Layer.effectContext(
       Context.add(Persistence.ConnectionRegistrationStore, registrationStore),
       Context.add(ProfileStore.ConnectionProfileStore, profileStore),
       Context.add(CredentialStore.ConnectionCredentialStore, catalog.credentials),
-      Context.add(TokenStore.RemoteDpopAccessTokenStore, remoteTokenStore),
+      Context.add(TokenStore.RemoteDpopAccessTokenStore, catalog.remoteTokens),
       Context.add(Persistence.EnvironmentCacheStore, cacheStore),
       Context.add(ThreadTriageOutboxStore, browserThreadTriageOutboxStore),
       Context.add(EnvironmentQueryStore, queryStore),

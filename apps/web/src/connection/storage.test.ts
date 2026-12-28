@@ -1,3 +1,4 @@
+import { TokenStore } from "@t3tools/client-runtime/authorization";
 import {
   BearerConnectionProfile,
   BearerConnectionRegistration,
@@ -6,6 +7,7 @@ import {
   CredentialStore,
   DpopConnectionCredential,
   PrimaryConnectionTarget,
+  RelayConnectionTarget,
   sealedConnectionId,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -188,6 +190,51 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       expect(updated.profiles).toEqual([a.profile, ...report.profiles]);
       expect(updated.targets).toEqual(report.routes);
     }),
+  );
+
+  it.effect.each(["before rejection", "between read and commit"])(
+    "keeps another tab's relay renewal saved %s",
+    (when) =>
+      Effect.gen(function* () {
+        const target = new RelayConnectionTarget({ environmentId, label: "Desk" });
+        const original = new TokenStore.RemoteDpopAccessToken({
+          environmentId,
+          label: target.label,
+          endpoint: {
+            httpBaseUrl: "https://desk.example.test",
+            wsBaseUrl: "wss://desk.example.test",
+            providerKind: "cloudflare_tunnel",
+          },
+          accessToken: expired.accessToken,
+          expiresAtEpochMs: 100,
+          dpopThumbprint: "fixture",
+        });
+        const replacement = new TokenStore.RemoteDpopAccessToken({
+          ...original,
+          accessToken: refreshed.accessToken,
+          expiresAtEpochMs: 200,
+        });
+        const open = sharedCatalog({
+          ...emptyCatalog,
+          targets: [target],
+          remoteDpopTokens: [original],
+        });
+        const second = yield* open();
+        const renew = second.remoteTokens.put(replacement).pipe(Effect.orDie);
+        const first = yield* open(when === "before rejection" ? Effect.void : renew);
+        const read = first.remoteTokens.get(environmentId);
+        expect(Option.getOrThrow(yield* read).expiresAtEpochMs).toBe(100);
+        if (when === "before rejection") yield* renew;
+
+        const reject = first.remoteTokens.removeIfCurrent!;
+        expect(yield* reject(environmentId, original.accessToken)).toBe(false);
+        expect(Option.getOrThrow(yield* read).expiresAtEpochMs).toBe(200);
+        const reopened = yield* open();
+        const saved = yield* reopened.remoteTokens.get(environmentId);
+        expect(Option.getOrThrow(saved).expiresAtEpochMs).toBe(200);
+        expect(yield* reject(environmentId, replacement.accessToken)).toBe(true);
+        expect((yield* reopened.readStored).remoteDpopTokens).toHaveLength(0);
+      }),
   );
 
   it.effect(
