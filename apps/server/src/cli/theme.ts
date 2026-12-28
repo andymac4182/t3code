@@ -37,7 +37,11 @@ import {
 } from "../environmentTheme.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import { acquireSettingsFileLock, SETTINGS_LOCK_RETRIES } from "../settingsFileLock.ts";
+import {
+  acquireSettingsFileLock,
+  SETTINGS_LOCK_RETRIES,
+  settingsMarkerRecovery,
+} from "../settingsFileLock.ts";
 import { baseDirFlag } from "./config.ts";
 import { resolveHostCliHint } from "./invocation.ts";
 
@@ -70,9 +74,14 @@ export class ThemeSettingsMalformedError extends Schema.TaggedError<ThemeSetting
 
 export class ThemeSettingsBusyError extends Schema.TaggedError<ThemeSettingsBusyError>()(
   "ThemeSettingsBusyError",
-  { settingsPath: Schema.String, attempts: Schema.Number },
+  {
+    settingsPath: Schema.String,
+    attempts: Schema.Number,
+    markerPath: Schema.optional(Schema.String),
+  },
 ) {
   override get message(): string {
+    if (this.markerPath !== undefined) return settingsMarkerRecovery(this.markerPath);
     return `${this.settingsPath} kept changing while writing (gave up after ${this.attempts} attempts). Try again.`;
   }
 }
@@ -253,7 +262,11 @@ export const updateSettingsFile = Effect.fn(function* <E extends { readonly _tag
   const locked = yield* acquireSettingsFileLock(settingsPath).pipe(
     Effect.mapError((cause) =>
       cause._tag === "SettingsFileLockError" && cause.reason === "busy"
-        ? new ThemeSettingsBusyError({ settingsPath, attempts: SETTINGS_LOCK_RETRIES })
+        ? new ThemeSettingsBusyError({
+            settingsPath,
+            attempts: cause.markerPath === undefined ? SETTINGS_LOCK_RETRIES : 1,
+            markerPath: cause.markerPath,
+          })
         : new ThemeSettingsWriteError({ settingsPath, cause }),
     ),
   );
