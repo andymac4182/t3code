@@ -1,5 +1,15 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { beforeEach, expect, it } from "@effect/vitest";
+import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+} from "@t3tools/client-runtime/connection";
+import {
+  ConnectionCatalogDocument,
+  EMPTY_CONNECTION_CATALOG_DOCUMENT,
+} from "@t3tools/client-runtime/platform";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SealedMachine } from "@t3tools/contracts/ipc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -8,18 +18,19 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { vi } from "vite-plus/test";
 
+import { DesktopConnectionCatalogStore } from "../app/DesktopConnectionCatalogStore.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { getConnectionCatalog, setConnectionCatalog } from "../ipc/methods/connectionCatalog.ts";
 import { MachineLists } from "./machineLists.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { readKeptAddresses } from "./sealedAddresses.ts";
 import { SealedConnectionError } from "./sealedConnection.ts";
-import { openSealedGateway } from "./sealedGateway.ts";
+import type { openSealedGateway } from "./sealedGateway.ts";
 import { readTickets } from "./sealedTickets.ts";
-
-vi.mock("./sealedGateway.ts", () => ({ openSealedGateway: vi.fn() }));
 
 const machine = { hostname: "desk.example.test", key: "k".repeat(43) };
 const saved = { machine, appKey: "saved" };
@@ -31,7 +42,34 @@ const accepted = (port: number, appKey = saved.appKey) => ({
   wsBaseUrl: `ws://127.0.0.1:${port}/`,
 });
 
-const listen = vi.mocked(openSealedGateway);
+const encodeCatalog = Schema.encodeSync(Schema.fromJsonString(ConnectionCatalogDocument));
+
+function catalog(appKey: string, target: SealedMachine = machine, enabled = true) {
+  const connectionId = "sealed:desk";
+  const environmentId = EnvironmentId.make("desk");
+  return {
+    ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+    profiles: [
+      new BearerConnectionProfile({
+        connectionId,
+        environmentId,
+        label: "Desk",
+        httpBaseUrl: "https://sealed.invalid/",
+        wsBaseUrl: "wss://sealed.invalid/",
+        sealed: target,
+      }),
+    ],
+    credentials: [
+      {
+        connectionId,
+        credential: new BearerConnectionCredential({ token: "session", sealedAppKey: appKey }),
+      },
+    ],
+    disabledEnvironmentIds: enabled ? [] : [environmentId],
+  };
+}
+
+const listen = vi.fn<typeof openSealedGateway>();
 beforeEach(() => {
   listen.mockReset().mockResolvedValue({ port: 49999, open: async () => {}, close: vi.fn() });
 });
@@ -55,27 +93,39 @@ const setup = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const stateDir = yield* fs.makeTempDirectoryScoped();
-  const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-    Scope.close(scope, Exit.void),
-  );
-  const services = yield* Layer.buildWithScope(SealedMachines.layer, scope).pipe(
-    Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
-      path,
-      stateDir,
-    } as DesktopEnvironment.DesktopEnvironment["Service"]),
-    Effect.provideService(HostProcess.Hostname, "Test"),
-  );
-  const id = `${machine.hostname}/${machine.key}`;
+  const start = Effect.gen(function* () {
+    const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+      Scope.close(scope, Exit.void),
+    );
+    const services = yield* Layer.buildWithScope(SealedMachines.layerWith(listen), scope).pipe(
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
+        path,
+        stateDir,
+      } as DesktopEnvironment.DesktopEnvironment["Service"]),
+      Effect.provideService(HostProcess.Hostname, "Test"),
+    );
+    return {
+      shutdown: Scope.close(scope, Exit.void),
+      machines: Context.get(services, SealedMachines.SealedMachines),
+    };
+  });
+  const active = yield* start;
   return {
-    shutdown: Scope.close(scope, Exit.void),
-    machines: Context.get(services, SealedMachines.SealedMachines),
-    stored: () => ({
-      addresses: new MachineLists(
-        path.join(stateDir, "sealed-addresses.json"),
-        readKeptAddresses,
-      ).get(id),
-      tickets: new MachineLists(path.join(stateDir, "sealed-tickets.json"), readTickets).get(id),
-    }),
+    ...active,
+    restart: active.shutdown.pipe(
+      Effect.andThen(start),
+      Effect.map((next) => next.machines),
+    ),
+    stored: (target: SealedMachine = machine) => {
+      const id = `${target.hostname}/${target.key}`;
+      return {
+        addresses: new MachineLists(
+          path.join(stateDir, "sealed-addresses.json"),
+          readKeptAddresses,
+        ).get(id),
+        tickets: new MachineLists(path.join(stateDir, "sealed-tickets.json"), readTickets).get(id),
+      };
+    },
   };
 });
 
@@ -114,6 +164,7 @@ it.effect("a superseded welcome cannot replace the working gateway or its saved 
     current.tickets?.put(tickets);
     next.welcome.resolve();
     expect(yield* Fiber.join(latest)).toEqual(accepted(41002));
+    yield* machines.reconcile(catalog(saved.appKey));
     stale.addresses.put(["192.168.1.11:7443"]);
     stale.tickets?.put(["o".repeat(22)]);
     old.welcome.resolve();
@@ -203,10 +254,192 @@ it.effect("an old saved key cannot interrupt an invitation already replacing it"
     yield* next.started;
     const retry = yield* machines.open(saved).pipe(Effect.forkChild({ startImmediately: true }));
     next.welcome.resolve();
-    previous.welcome.resolve();
     expect(yield* Fiber.join(link)).toEqual(accepted(41002, relink.appKey));
+    yield* machines.reconcile(catalog(relink.appKey));
+    previous.welcome.resolve();
     expect((yield* Fiber.join(retry)).type).toBe("failed");
     expect((yield* Fiber.join(savedOpen)).type).toBe("failed");
+    expect(listen).toHaveBeenCalledTimes(2);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps the incumbent through the pairing exchange and rejects its key after the save",
+  () =>
+    Effect.gen(function* () {
+      const { machines, stored } = yield* setup;
+      const original = encodeCatalog(catalog(saved.appKey));
+      let allowSave = false;
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          get: Effect.succeedSome(original),
+          set: () => Effect.sync(() => allowSave),
+        }),
+      );
+      const read = getConnectionCatalog.handler(undefined).pipe(Effect.provide(ipc));
+      yield* read;
+      const current = delayed(41001);
+      current.welcome.resolve();
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      const candidate = delayed(41002);
+      const relink = { ...fresh, appKey: "replacement" };
+      const pending = yield* machines.open(relink).pipe(Effect.forkChild);
+      const options = yield* candidate.started;
+      const direct = ["192.168.1.11:7443"];
+      options.addresses.put(direct);
+      candidate.welcome.resolve();
+      expect(yield* Fiber.join(pending)).toEqual(accepted(41002, relink.appKey));
+      const write = setConnectionCatalog
+        .handler(encodeCatalog(catalog(relink.appKey)))
+        .pipe(Effect.provide(ipc));
+      expect(yield* write).toBe(false);
+      allowSave = true;
+      expect(yield* setConnectionCatalog.handler(original).pipe(Effect.provide(ipc))).toBe(true);
+      expect(current.close).not.toHaveBeenCalled();
+      expect(stored().addresses).toBeUndefined();
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      expect(candidate.close).not.toHaveBeenCalled();
+      expect(yield* write).toBe(true);
+      expect(current.close).toHaveBeenCalledTimes(1);
+      yield* read;
+      expect(stored().addresses).toEqual(direct);
+      expect((yield* machines.open(saved)).type).toBe("failed");
+      expect(yield* machines.open({ machine, appKey: relink.appKey })).toEqual(
+        accepted(41002, relink.appKey),
+      );
+      expect(listen).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("abandons an unregistered welcome without losing the incumbent or retry key", () =>
+  Effect.gen(function* () {
+    const { machines, stored } = yield* setup;
+    const current = delayed(41001);
+    current.welcome.resolve();
+    yield* machines.open(saved);
+    const candidate = delayed(41002);
+    candidate.welcome.resolve();
+    const link = { machine, inviteSecret: "retry" };
+    const opened = yield* machines.open(link);
+    const options = yield* candidate.started;
+    expect(opened.type).toBe("open");
+    yield* machines.close(machine);
+    expect(candidate.close).toHaveBeenCalledTimes(1);
+    expect(current.close).not.toHaveBeenCalled();
+    expect(yield* machines.open(saved)).toEqual(accepted(41001));
+    options.addresses.put(["192.168.1.15:7443"]);
+    expect(stored().addresses).toBeUndefined();
+    expect(yield* machines.open(link)).toEqual(accepted(49999, options.appKey));
+    expect(listen).toHaveBeenCalledTimes(3);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a successful direct-only invite replaces stale cached addresses even without new hints",
+  () =>
+    Effect.gen(function* () {
+      const { machines, stored, restart } = yield* setup;
+      const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+      const next = { ...old, direct: ["192.168.1.12:7443"] };
+      const existing = delayed(41001);
+      existing.welcome.resolve();
+      yield* machines.open({ machine: old, appKey: "old" });
+      const cached = ["192.168.1.11:7443"];
+      (yield* existing.started).addresses.put(cached);
+      const link = { machine: next, appKey: "new", inviteSecret: "invite" };
+      const rejected = delayed(41002);
+      rejected.welcome.resolve();
+      yield* machines.open(link);
+      (yield* rejected.started).addresses.put(["192.168.1.13:7443"]);
+      yield* machines.close(next);
+      expect(stored(old).addresses).toEqual(cached);
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      yield* machines.open(link);
+      expect((yield* candidate.started).addresses.get()).toEqual(next.direct);
+      expect(stored(old).addresses).toEqual(cached);
+      yield* machines.reconcile(catalog("new", next));
+      expect(stored(next).addresses).toEqual(next.direct);
+      const after = yield* restart;
+      const resumed = delayed(41003);
+      resumed.welcome.resolve();
+      yield* after.open({ machine: next, appKey: "new" });
+      const options = yield* resumed.started;
+      expect(options.addresses.get()).toEqual(next.direct);
+      const moved = ["192.168.1.14:7443"];
+      options.addresses.put(moved);
+      expect(stored(next).addresses).toEqual(moved);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "suspends discovery on disable, reopens from saved hints and forgets them on removal",
+  () =>
+    Effect.gen(function* () {
+      const { machines, stored } = yield* setup;
+      const watchers = new Set<() => void>();
+      let discoveries = 0;
+      const changeNetwork = () => {
+        for (const discover of watchers) discover();
+      };
+      const direct = ["192.168.1.12:7443"];
+      listen.mockImplementation(async (options) => {
+        const discover = () => {
+          discoveries++;
+        };
+        watchers.add(discover);
+        return {
+          port: 41001,
+          open: async () => {
+            options.addresses.put(direct);
+          },
+          close: () => {
+            watchers.delete(discover);
+          },
+        };
+      });
+      yield* machines.reconcile(catalog(saved.appKey), true);
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      changeNetwork();
+      expect(discoveries).toBe(1);
+      yield* machines.reconcile(catalog(saved.appKey, machine, false));
+      yield* machines.close(machine);
+      changeNetwork();
+      expect(discoveries).toBe(1);
+      expect(watchers.size).toBe(0);
+      expect((yield* machines.open(saved)).type).toBe("failed");
+      expect(stored().addresses).toEqual(direct);
+      yield* machines.reconcile(catalog(saved.appKey));
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      changeNetwork();
+      expect(discoveries).toBe(2);
+      yield* machines.reconcile(EMPTY_CONNECTION_CATALOG_DOCUMENT);
+      yield* machines.close(machine);
+      expect(stored().addresses).toBeUndefined();
+      expect(watchers.size).toBe(0);
+      expect((yield* machines.open(saved)).type).toBe("failed");
+      expect(listen).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("abandons a first link without leaving a watcher and keeps its retry identity", () =>
+  Effect.gen(function* () {
+    const { machines } = yield* setup;
+    yield* machines.reconcile(EMPTY_CONNECTION_CATALOG_DOCUMENT, true);
+    const candidate = delayed(41001);
+    candidate.welcome.resolve();
+    const input = { machine, inviteSecret: "fresh" };
+    expect((yield* machines.open(input)).type).toBe("open");
+    const options = yield* candidate.started;
+    yield* machines.close(machine);
+    expect(candidate.close).toHaveBeenCalledTimes(1);
+    expect(options.addresses.put(["192.168.1.12:7443"])).toBe(false);
+    expect(yield* machines.open(input)).toEqual(accepted(49999, options.appKey));
+    yield* machines.reconcile(catalog(options.appKey));
+    expect(yield* machines.open({ machine, appKey: options.appKey })).toEqual(
+      accepted(49999, options.appKey),
+    );
     expect(listen).toHaveBeenCalledTimes(2);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

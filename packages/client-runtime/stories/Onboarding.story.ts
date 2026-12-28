@@ -1,7 +1,11 @@
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Layer from "effect/Layer";
 
 import {
@@ -511,6 +515,84 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
     },
   );
 
+  it.effect(
+    "retires an admitted sealed link on identity, route, code and persistence failures",
+    () => {
+      const desk = Story.Host.define("desk", {
+        label: "Desk",
+        httpBaseUrl: "https://desk.example.test",
+        aliasOrigins: ["http://127.0.0.1:5123"],
+        dpopEnabled: true,
+        capabilities: { repositoryIdentity: true, connectionProbe: true, accessTokenRenewal: true },
+      });
+      const machine = { hostname: "desk.example.test", key: "k".repeat(43) };
+      const pairingUrl = `agentuplink-sealed-0://${machine.hostname}/${machine.key}.${"s".repeat(43)}#token=code`;
+      return Story.make({ name: "abandon-sealed-link", hosts: [desk] })(
+        Story.Client.pair(desk, { pairingCode: "ordinary" }),
+        Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+        Onboarding.configureSealed({
+          httpBaseUrl: "http://127.0.0.1:5123/",
+          wsBaseUrl: "ws://127.0.0.1:5123/",
+        }),
+        Story.do(
+          "reject an unknown route and a mismatched environment before spending the code",
+          (state) =>
+            Effect.gen(function* () {
+              const onboarding = state.onboarding();
+              expect((yield* Effect.flip(onboarding.registerPairing({ pairingUrl })))._tag).toBe(
+                "ConnectionBlockedError",
+              );
+              yield* Effect.flip(
+                onboarding.registerPairing({
+                  pairingUrl,
+                  expectedEnvironmentId: EnvironmentId.make("other"),
+                }),
+              );
+              expect(state.platform.sealed.closed).toEqual([machine, machine]);
+            }),
+        ),
+        Story.do(
+          "abandon the listener after a failed code, canceled exchange or failed save",
+          (state) =>
+            Effect.gen(function* () {
+              const host = state.host(desk);
+              const pair = state
+                .onboarding()
+                .registerPairing({ pairingUrl, expectedEnvironmentId: desk.environmentId });
+              host.setTokenExchangeBehavior({ status: 401, once: true });
+              expect((yield* Effect.flip(pair))._tag).toBe("ConnectionBlockedError");
+              const gate = yield* Deferred.make<void>();
+              const requests = yield* Queue.unbounded<number>();
+              host.setTokenExchangeBehavior({ gate, requests });
+              const pending = yield* pair.pipe(Effect.forkChild);
+              yield* Queue.take(requests);
+              yield* Fiber.interrupt(pending);
+              yield* Deferred.succeed(gate, undefined);
+              host.setTokenExchangeBehavior(null);
+              const failed = new Persistence.ConnectionPersistenceError({
+                operation: "register-connection",
+                message: "write failed",
+              });
+              state.storage.beforeRegister = () => Effect.fail(failed);
+              expect(yield* Effect.flip(pair)).toBe(failed);
+              state.storage.beforeRegister = undefined;
+              expect(state.platform.sealed.closed).toEqual([
+                machine,
+                machine,
+                machine,
+                machine,
+                machine,
+              ]);
+              expect(
+                state.storage.credentials.has(sealedConnectionId(desk.environmentId, machine)),
+              ).toBe(false);
+            }),
+        ),
+        Connection.expectEntry(desk, { enabled: true }),
+      );
+    },
+  );
+
   it.effect("closes only the sealed machines retired by a relink or route removal", () => {
     const desk = Story.Host.define("env-relink", {
       label: "Desk",
@@ -608,6 +690,22 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
       Onboarding.expectSealedOnly(desk),
       Story.Client.awaitConnected(desk, { minGeneration: 1 }),
       Onboarding.expectOnlySealedTraffic(desk, { from: "http://127.0.0.1:5123" }),
+
+      Story.Client.setEnabled(desk, false),
+      Story.do("suspend the sealed listener while keeping the saved key", (state) => {
+        expect(state.platform.sealed.closed).toEqual([state.platform.sealed.opened[0]?.machine]);
+        expect([...state.storage.credentials.values()]).toMatchObject([
+          { sealedAppKey: "app-key-1" },
+        ]);
+      }),
+      Story.Client.setEnabled(desk, true),
+      Story.Client.awaitConnected(desk, { minGeneration: 2 }),
+      Story.do("open the saved key again without consuming a link", (state) => {
+        expect(state.platform.sealed.opened.at(-1)).toEqual({
+          machine: state.platform.sealed.opened[0]?.machine,
+          appKey: "app-key-1",
+        });
+      }),
 
       // Whatever is offered to it since, it stays.
       Connection.pushDiscovery(desk, {

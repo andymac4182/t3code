@@ -605,7 +605,7 @@ export const make = Effect.gen(function* () {
   const closeRetiredSealedMachines = Effect.fn("EnvironmentRegistry.closeRetiredSealedMachines")(
     function* (previous: ConnectionCatalogEntry) {
       const remaining = [...(yield* SubscriptionRef.get(entries)).values()]
-        .filter(isSealedEntry)
+        .filter((entry) => entry.enabled && isSealedEntry(entry))
         .flatMap(connectionRoutes);
       for (const route of connectionRoutes(previous)) {
         const profile = Option.getOrNull(route.profile);
@@ -1359,9 +1359,9 @@ export const make = Effect.gen(function* () {
         } else if (enabled) {
           yield* createServiceScope(next);
         }
-        // The supervisor only owns the RPC session. A managed SSH backend and
-        // its tunnel outlive it, so switching off tears those down as well.
+        // The supervisor only owns the RPC session. Tunnels and local gateways outlive it.
         if (!enabled) {
+          if (isSealedEntry(entry)) yield* closeRetiredSealedMachines(entry);
           for (const route of connectionRoutes(entry)) {
             const profile = Option.getOrNull(route.profile);
             if (profile !== null && isSshConnectionProfile(profile)) {

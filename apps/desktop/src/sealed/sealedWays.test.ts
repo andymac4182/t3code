@@ -6,13 +6,21 @@ import type * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { afterEach, expect, it } from "@effect/vitest";
+import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+} from "@t3tools/client-runtime/connection";
+import { EMPTY_CONNECTION_CATALOG_DOCUMENT } from "@t3tools/client-runtime/platform";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
@@ -135,6 +143,30 @@ it.live(
         if (result.type !== "open") throw new Error(result.failure);
         return result.httpBaseUrl;
       });
+      const connectionId = "sealed:desk";
+      const catalog = (token: string) => ({
+        ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+        profiles: [
+          new BearerConnectionProfile({
+            connectionId,
+            environmentId: EnvironmentId.make("desk"),
+            label: "Desk",
+            httpBaseUrl: "https://sealed.invalid/",
+            wsBaseUrl: "wss://sealed.invalid/",
+            sealed: saved.machine,
+          }),
+        ],
+        credentials: [
+          {
+            connectionId,
+            credential: new BearerConnectionCredential({
+              token,
+              sealedAppKey: saved.appKey,
+            }),
+          },
+        ],
+      });
+      yield* machines.reconcile(catalog("original"), true);
       const original = yield* open();
       const refused = yield* machines.open({ ...saved, inviteSecret: refusedInvite });
       expect(refused.type === "failed" && refused.failure).toBe("link-invalid");
@@ -143,17 +175,24 @@ it.live(
       const replacement = yield* open(fresh);
       expect(replacement).not.toBe(original);
       expect(yield* open(fresh)).toBe(replacement);
+      yield* machines.reconcile(catalog("original"));
+      expect(yield* open()).toBe(original);
+      yield* machines.reconcile(catalog("paired"));
       expect(yield* open()).toBe(replacement);
       const before = home.hellos();
       for (const path of ["one", "two"]) {
-        const body = yield* Effect.promise(async () =>
-          (await fetch(new URL(path, replacement))).text(),
+        const body = yield* HttpClient.get(new URL(path, replacement)).pipe(
+          Effect.flatMap((response) => response.text),
         );
         expect(body).toBe(`answered /${path}`);
       }
       expect(home.hellos()).toBe(before);
       expect(home.invites).toEqual([refusedInvite, fresh]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+      Effect.provide(NodeHttpClient.layerUndici),
+    ),
 );
 
 it("opens the machine's own address, and tells nothing to another machine that has it here", async () => {
