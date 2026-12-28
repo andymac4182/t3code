@@ -78,7 +78,7 @@ export interface SealedConnectionOptions {
   /** A direct connection that was open answered no more, without a word. */
   readonly onSilence?: () => void;
   readonly signal?: AbortSignal;
-  readonly requestDirect?: () => DirectRequest;
+  readonly requestDirect?: () => DirectRequest | undefined;
   readonly needsWebSockets?: boolean;
 }
 
@@ -491,18 +491,17 @@ async function openOnce(
 function admitted(http: NodeHttp2.ClientHttp2Session, needsWebSockets = false) {
   return new Promise<void>((resolve, reject) => {
     const fail = () => reject(new SealedConnectionError("unreachable"));
+    const ready = () =>
+      !http.closed &&
+      !http.destroyed &&
+      http.remoteSettings.maxConcurrentStreams !== 0 &&
+      (!needsWebSockets || http.remoteSettings.enableConnectProtocol === true);
     http.once("close", fail);
     http.once("goaway", fail);
-    http.once("remoteSettings", (settings) => {
-      if (
-        http.closed ||
-        http.destroyed ||
-        settings.maxConcurrentStreams === 0 ||
-        (needsWebSockets && !settings.enableConnectProtocol)
-      )
-        return fail();
+    http.once("remoteSettings", () => {
+      if (!ready()) return fail();
       http.ping((error) => {
-        if (error || http.closed || http.destroyed) return fail();
+        if (error || !ready()) return fail();
         http.off("close", fail);
         http.off("goaway", fail);
         resolve();

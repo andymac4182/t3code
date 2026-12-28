@@ -12,7 +12,14 @@ export interface Network {
 }
 
 function snapshot() {
-  const entries = Object.entries(NodeOS.networkInterfaces()).flatMap(([name, all]) =>
+  let interfaces;
+  try {
+    interfaces = NodeOS.networkInterfaces();
+  } catch {
+    // Losing sight of the interfaces invalidates offers but must not stop the relay.
+    interfaces = {};
+  }
+  const entries = Object.entries(interfaces).flatMap(([name, all]) =>
     (all ?? [])
       .filter((entry) => !entry.internal)
       .map(({ address, netmask }) => ({
@@ -36,6 +43,7 @@ export function watchNetwork(onChange: (network: Network) => void) {
   let network: Network = { here: last.here, signal: visit.signal };
   let looked = Date.now();
   const read = () => {
+    if (visit.signal.aborted) return network;
     const now = Date.now();
     const slept = now - looked > LOOK_AT_NETWORK_MS * 3 || now < looked;
     looked = now;
