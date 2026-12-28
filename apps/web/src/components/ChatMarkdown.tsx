@@ -208,7 +208,8 @@ import {
 } from "~/lib/openPullRequestLink";
 import { textDirection } from "~/textDirection";
 import { useOpenLink } from "../browser/useOpenLink";
-import { loopbackWebPort, useOpenInSystemBrowser } from "../browser/useOpenInSystemBrowser";
+import { loopbackWebPort } from "../browser/browserTargetResolver";
+import { useOpenInSystemBrowser } from "../browser/useOpenInSystemBrowser";
 import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import { isPreviewSupportedInRuntime } from "../previewStateStore";
@@ -1863,7 +1864,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
               // Localhost links too, on every client: the environment's loopback may be another machine's.
               if (
                 (isElectron && (event.altKey || isLocalEditorFileHref(href))) ||
-                loopbackWebPort(href) !== null
+                loopbackWebPort(href, environmentId) !== null
               ) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1888,7 +1889,10 @@ const CHAT_MARKDOWN_COMPONENTS = {
             if (
               event.button !== 1 ||
               !href ||
-              !((isElectron && isLocalEditorFileHref(href)) || loopbackWebPort(href) !== null)
+              !(
+                (isElectron && isLocalEditorFileHref(href)) ||
+                loopbackWebPort(href, environmentId) !== null
+              )
             )
               return;
             event.preventDefault();

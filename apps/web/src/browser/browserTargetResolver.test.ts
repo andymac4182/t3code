@@ -16,16 +16,22 @@ describe("browser target resolver", () => {
   });
 
   it("keeps sealed localhost out of the system browser between gateways", async () => {
-    const { resolveExternalServerUrl } = await import("./browserTargetResolver");
+    const { loopbackWebPort, resolveExternalServerUrl } = await import("./browserTargetResolver");
     const environmentId = EnvironmentId.make("environment-1");
     readPreparedConnection.mockReturnValue(null);
     readSavedSealedAddress.mockReturnValue("desk.example.test:7443");
     for (const host of ["localhost", "127.0.0.7", "app.localhost", "[::]"]) {
-      expect(resolveExternalServerUrl(environmentId, `http://${host}:3000/`)).toBeNull();
+      const url = `http://${host}:3000/`;
+      expect(loopbackWebPort(url, environmentId)).toBe(3000);
+      expect(resolveExternalServerUrl(environmentId, url, "server")).toBeNull();
+      expect(resolveExternalServerUrl(environmentId, url, "desktop")).toBeNull();
     }
+    expect(loopbackWebPort("https://docs.localhost./path", environmentId)).toBe(443);
+    expect(loopbackWebPort("ws://docs.localhost:3000/", environmentId)).toBeNull();
     const external = "https://docs.example.test/";
     expect(resolveExternalServerUrl(environmentId, external)).toBe(external);
     readSavedSealedAddress.mockReturnValue(undefined);
+    expect(loopbackWebPort("http://app.localhost:3000/", environmentId)).toBeNull();
     const local = "http://localhost:3000/";
     expect(resolveExternalServerUrl(environmentId, local)).toBe(local);
   });
@@ -69,6 +75,7 @@ describe("browser target resolver", () => {
 
   it("keeps sealed loopback in the desktop preview and refuses an unforwarded external URL", async () => {
     const {
+      loopbackWebPort,
       resolveDiscoveredServerUrl,
       resolveExternalServerUrl,
       resolveReachableExternalServerUrl,
@@ -99,8 +106,10 @@ describe("browser target resolver", () => {
         "[::]",
       ]) {
         const url = `http://${host}:5173/app?q=1#top`;
+        expect(loopbackWebPort(url, environmentId)).toBe(5173);
         expect(resolveDiscoveredServerUrl(environmentId, url)).toBe(url);
-        expect(resolveExternalServerUrl(environmentId, url)).toBeNull();
+        expect(resolveExternalServerUrl(environmentId, url, "server")).toBeNull();
+        expect(resolveExternalServerUrl(environmentId, url, "desktop")).toBeNull();
         expect(() => resolveReachableExternalServerUrl(environmentId, url)).toThrow();
       }
       const publicUrl = "https://docs.example.com/path?x#y";
@@ -144,6 +153,13 @@ describe("browser target resolver", () => {
         httpBaseUrl: "http://192.168.1.25:3773",
         target: { _tag: "BearerConnectionTarget", connectionId: "saved:remote" },
       });
+      const url = "http://localhost:3001/";
+      expect(resolveExternalServerUrl(EnvironmentId.make("environment-1"), url, "server")).toBe(
+        url,
+      );
+      expect(resolveExternalServerUrl(EnvironmentId.make("environment-1"), url, "desktop")).toBe(
+        "http://192.168.1.25:3001/",
+      );
       // The webview's partition tunnels to the environment; the system browser has no tunnel.
       expect(
         resolveDiscoveredServerUrl(EnvironmentId.make("environment-1"), "localhost:3001/"),

@@ -129,13 +129,14 @@ function ThreadServersList(props: ThreadServersPanelProps) {
             },
           )
         : resolveExternalServerUrl(props.environmentId, server.url);
-      if (url === null) return;
+      if (forwarding && url === null) return;
       // Without a forward, a remote environment's localhost would open this machine's instead.
       if (
-        !forwarding &&
-        locality !== "local" &&
-        tunnelsEnvironmentLoopback(readEnvironment(props.environmentId)?.entry.target) &&
-        isLoopbackHost(new URL(url).hostname)
+        url === null ||
+        (!forwarding &&
+          locality !== "local" &&
+          tunnelsEnvironmentLoopback(readEnvironment(props.environmentId)?.entry.target) &&
+          isLoopbackHost(new URL(url).hostname))
       ) {
         reportFailure(
           gt`Unable to open in browser`,
