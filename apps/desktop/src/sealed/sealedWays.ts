@@ -103,9 +103,14 @@ async function preferRelay(
     fallback.resolve,
     Math.max(0, deadline - Date.now() - DIRECT_TIMEOUT_MS),
   );
-  const preferred = openSealedConnection(withSignal(relay)).then(
+  const preferred = openSealedConnection({ ...withSignal(relay), waitForAdmission: true }).then(
     (connection) => ({ connection, direct: false }),
     (error: unknown) => {
+      if (
+        error instanceof SealedConnectionError &&
+        (error.failure === "not-approved" || error.failure === "link-invalid")
+      )
+        direct.abort();
       fallback.resolve();
       throw error;
     },

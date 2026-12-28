@@ -598,21 +598,28 @@ async function missedDirectPing(flag?: string, retained?: string) {
   return { app, direct, relay, network };
 }
 
-async function recoverBoth(method: string, flag?: string, retained?: string) {
-  const state = await missedDirectPing(flag, retained);
+async function recoverBoth(
+  method: string,
+  options: { flag?: string; retained?: string; setupMs?: number } = {},
+) {
+  const state = await missedDirectPing(options.flag, options.retained);
   const { app, relay } = state;
+  state.network.relaySetupMs = options.setupMs ?? 0;
   const requested = NodeEvents.EventEmitter.once(app.listener, "request");
   const upgraded = NodeEvents.EventEmitter.once(app.listener, "upgrade");
   const request = localRequest(app.port, method, "/once");
+  await requested;
   const socket = upgrade(app.port);
-  await Promise.all([requested, upgraded]);
+  await upgraded;
   const pending = [await relay.next(), await relay.next()];
   return { ...state, request, socket, pending };
 }
 
-it("a silent preferred relay leaves time for one direct submission on each live lane", async () => {
-  const { direct, relay, network, request, socket, pending } = await recoverBoth("POST");
-  vi.advanceTimersByTime(11_000);
+it("a silent preferred relay leaves time for one direct submission per lane including setup", async () => {
+  const { direct, relay, network, request, socket, pending } = await recoverBoth("POST", {
+    setupMs: 250,
+  });
+  vi.advanceTimersByTime(11_000 - network.relayDials * network.relaySetupMs);
   const candidates = [await direct.connect(), await direct.connect()];
   for (const candidate of candidates) {
     NodeAssert.equal("here" in candidate.hello, false);
@@ -630,12 +637,51 @@ it("a silent preferred relay leaves time for one direct submission on each live 
   NodeAssert.equal(network.relayDials, 2);
 });
 
+it.each(["hello", "welcome"])(
+  "a preferred relay stalled after %s keeps the direct fallback available",
+  async (stage) => {
+    const { app, direct, relay, request, socket, pending } = await recoverBoth("POST");
+    const opening = app.open();
+    for (const attempt of pending) {
+      const lane = await attempt.accept();
+      NodeAssert.equal("here" in lane.hello, false);
+      if (stage === "welcome") lane.welcome({ direct: [], tickets: ["s".repeat(22)] });
+    }
+    vi.advanceTimersByTime(11_000);
+    for (const lane of [await direct.connect(), await direct.connect()]) {
+      lane.welcome();
+      lane.admit();
+    }
+    await opening;
+    await Promise.all(pending.map((attempt) => attempt.closed));
+    NodeAssert.equal(await request.status, 200);
+    NodeAssert.equal(await socket.message, "direct");
+    NodeAssert.deepEqual(direct.submitted.sort(), ["CONNECT /socket", "POST /once"]);
+    NodeAssert.deepEqual(relay.submitted, []);
+    NodeAssert.deepEqual(app.addresses.get(), [direct.address]);
+    NodeAssert.deepEqual(app.tickets, []);
+  },
+);
+
+it("an authenticated refusal on the preferred relay stops the fallback", async () => {
+  const { app, direct, relay } = await missedDirectPing();
+  const refused = NodeAssert.rejects(app.open(), { failure: "not-approved" });
+  for (const lane of [await relay.connect(), await relay.connect()]) {
+    lane.welcome({ answer: "refused", why: "not_approved" });
+    await lane.closed;
+  }
+  await refused;
+  vi.advanceTimersByTime(15_000);
+  NodeAssert.equal(direct.attempts(), 1);
+  NodeAssert.deepEqual(relay.submitted, []);
+});
+
 it.each([false, true])(
   "the preferred relay wins with direct admission pending=%s",
   async (late) => {
     const { app, direct, relay, request, socket, pending } = await recoverBoth(
       "POST",
-      late ? "1" : undefined,
+      late ? { flag: "1" } : {},
     );
     vi.advanceTimersByTime(late ? 11_000 : 10_900);
     const candidates = late ? [await direct.connect(), await direct.connect()] : [];
@@ -661,25 +707,35 @@ it.each([false, true])(
   },
 );
 
-it("a relay-first read retry reserves direct admission inside the original deadline", async () => {
-  const { network, direct, relay, request, socket, pending } = await recoverBoth("GET");
-  vi.advanceTimersByTime(9_000);
-  for (const attempt of pending) attempt.drop();
-  for (const attempt of [await direct.next(), await direct.next()]) attempt.drop();
-  NodeAssert.equal(await socket.message, "lost");
-  const retry = await relay.next();
-  vi.advanceTimersByTime(2_000);
-  const admitted = await direct.connect();
-  admitted.welcome();
-  vi.advanceTimersByTime(3_900);
-  admitted.admit();
-  NodeAssert.equal(await request.status, 200);
-  await retry.closed;
-  NodeAssert.equal(network.relayDials, 3);
-  NodeAssert.equal(direct.attempts(), 4);
-  NodeAssert.deepEqual(direct.submitted, ["GET /once"]);
-  NodeAssert.deepEqual(relay.submitted, []);
-});
+it.each(["admitted", "expired"])(
+  "a relay-first read retry counts setup against the original deadline when %s",
+  async (outcome) => {
+    const { network, direct, relay, request, socket, pending } = await recoverBoth("GET", {
+      setupMs: 250,
+    });
+    vi.advanceTimersByTime(9_000 - network.relayDials * network.relaySetupMs);
+    for (const attempt of pending) attempt.drop();
+    for (const attempt of [await direct.next(), await direct.next()]) attempt.drop();
+    NodeAssert.equal(await socket.message, "lost");
+    const retry = await relay.next();
+    vi.advanceTimersByTime(2_000 - network.relaySetupMs);
+    const backup = await direct.connect();
+    backup.welcome();
+    if (outcome === "expired") {
+      vi.advanceTimersByTime(4_000);
+      await backup.closed;
+    } else {
+      vi.advanceTimersByTime(3_900);
+      backup.admit();
+    }
+    NodeAssert.equal(await request.status, outcome === "expired" ? 502 : 200);
+    await retry.closed;
+    NodeAssert.equal(network.relayDials, 3);
+    NodeAssert.equal(direct.attempts(), 4);
+    NodeAssert.deepEqual(direct.submitted, outcome === "expired" ? [] : ["GET /once"]);
+    NodeAssert.deepEqual(relay.submitted, []);
+  },
+);
 
 it("the last cancelled caller stops pending relays before a backup can open", async () => {
   const { app, direct, relay } = await missedDirectPing();
@@ -861,11 +917,9 @@ it("a second withdrawal during relay recovery cannot start a third selection", a
 it("a mixed replacement cancels the withdrawn backup and keeps the retained dial", async () => {
   const retained = await peer("direct");
   const added = await peer("direct");
-  const { app, direct, request, socket, pending } = await recoverBoth(
-    "POST",
-    undefined,
-    retained.address,
-  );
+  const { app, direct, request, socket, pending } = await recoverBoth("POST", {
+    retained: retained.address,
+  });
   const [early, silent] = pending;
   NodeAssert.ok(early && silent);
   vi.advanceTimersByTime(10_000);
