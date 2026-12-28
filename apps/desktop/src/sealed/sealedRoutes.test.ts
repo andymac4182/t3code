@@ -586,6 +586,92 @@ it.each([
   },
 );
 
+it("a delayed fallback counts the address revision it actually dialled", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const replacement = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const original = await app.pair(direct);
+  // Miss a ping to start both lanes at the relay, before either has selected an address.
+  vi.advanceTimersByTime(26_000);
+  await original.closed;
+  await app.closed[0];
+  const requested = NodeEvents.EventEmitter.once(app.listener, "request");
+  const upgraded = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+  const write = localRequest(app.port, "POST", "/once");
+  const socket = upgrade(app.port);
+  await Promise.all([requested, upgraded]);
+  const first = await relay.next();
+  const second = await relay.next();
+  first.drop();
+  const winner = await direct.connect();
+  winner.welcome({ direct: [replacement.address] });
+  winner.admit();
+  await app.updated;
+  second.drop();
+  (await replacement.next()).drop();
+  const outcome = await Promise.race([
+    Promise.all([write.status, socket.message]),
+    replacement.next(),
+  ]);
+  NodeAssert.deepEqual(
+    outcome,
+    direct.submitted[0] === "POST /once" ? [200, "lost"] : [502, "direct"],
+  );
+  NodeAssert.equal(direct.submitted.length, 1);
+  NodeAssert.equal(network.relayDials, 2);
+  NodeAssert.equal(replacement.attempts(), 1);
+  NodeAssert.deepEqual(replacement.submitted, []);
+});
+
+it("a second withdrawal stops the pending write and only a new caller tries the next address", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const replacement = await peer("direct");
+  const latest = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const original = await app.pair(direct);
+  const socket = upgrade(app.port);
+  const sockets = await direct.connect();
+  original.drop();
+  await app.closed[0];
+  const write = localRequest(app.port, "DELETE", "/pending");
+  const waiting = await direct.connect();
+  waiting.welcome();
+  sockets.welcome({ direct: [replacement.address] });
+  sockets.admit();
+  NodeAssert.equal(await socket.message, "direct");
+  await waiting.closed;
+  (await relay.next()).drop();
+  const stale = await replacement.connect();
+  stale.welcome({ direct: [replacement.address], tickets: ["a".repeat(22)] });
+
+  sockets.drop();
+  await app.closed[1];
+  const nextSocket = upgrade(app.port, "/next");
+  const winner = await replacement.connect();
+  winner.welcome({ direct: [latest.address], tickets: ["b".repeat(22)] });
+  winner.admit();
+  NodeAssert.equal(await nextSocket.message, "direct");
+  await stale.closed;
+  const next = latest.next();
+  NodeAssert.equal(await Promise.race([write.status, next]), 502);
+  NodeAssert.deepEqual(app.addresses.get(), [latest.address]);
+  NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
+  NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket"]);
+  NodeAssert.deepEqual(replacement.submitted, ["CONNECT /next"]);
+  NodeAssert.equal(network.relayDials, 1);
+
+  const fresh = localRequest(app.port, "POST", "/fresh");
+  const admitted = await (await next).accept();
+  admitted.welcome();
+  admitted.admit();
+  NodeAssert.equal(await fresh.status, 200);
+  NodeAssert.deepEqual(latest.submitted, ["POST /fresh"]);
+});
+
 it("a read redirected to the new fixed address stops if that dial fails", async () => {
   setup();
   const direct = await peer("direct");
