@@ -346,19 +346,32 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
         }),
     );
 
-    it.effect("follows a repointed userdata link and a later listen off edit", () =>
+    const links = ["userdata", "target ancestor"] as const;
+    it.effect.each(links)("follows a repointed %s link and a later listen off edit", (kind) =>
       Effect.gen(function* () {
-        const { fs, baseDir, directory, settingsPath, run } = yield* setup("linked");
+        const fileLink = kind === "target ancestor";
+        const { fs, baseDir, directory, settingsPath, run } = yield* setup(
+          fileLink ? "default" : "linked",
+        );
         const path = yield* Path.Path;
+        const link = fileLink ? path.join(baseDir, "active") : directory;
+        const first = path.join(baseDir, "storage");
         const second = path.join(baseDir, "second");
-        yield* fs.makeDirectory(path.join(second, "secrets"), { recursive: true });
+        const config = (root: string) => (fileLink ? path.join(root, "config") : root);
+        const linkType = (yield* HostProcess.Platform) === "win32" ? "junction" : "dir";
+        if (fileLink) {
+          yield* fs.makeDirectory(config(first), { recursive: true });
+          NodeFS.symlinkSync(first, link, linkType);
+          yield* fs.symlink(path.join(config(link), "settings.json"), settingsPath);
+        }
+        yield* fs.makeDirectory(path.join(config(second), "secrets"), { recursive: true });
         const original = '{"sealedConnections":"only","sealedConnectionsListen":"ask"}';
         yield* fs.writeFileString(settingsPath, original);
         yield* fs.writeFileString(
-          path.join(second, "settings.json"),
+          path.join(config(second), "settings.json"),
           '{"sealedConnections":"only","sealedConnectionsListen":"127.0.0.1:7443"}',
         );
-        const canonical = yield* fs.realPath(second);
+        const canonical = yield* fs.realPath(config(second));
         const watchingSecond = yield* Deferred.make<void>();
         const ready = yield* Deferred.make<void>();
         const edited = yield* Deferred.make<void>();
@@ -396,12 +409,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
           yield* service.start;
           const changes = yield* service.subscribeConnectionChanges;
           assert.equal((yield* service.getSettings).sealedConnectionsListen, "ask");
-          NodeFS.unlinkSync(directory);
-          NodeFS.symlinkSync(
-            second,
-            directory,
-            (yield* HostProcess.Platform) === "win32" ? "junction" : "dir",
-          );
+          NodeFS.unlinkSync(link);
+          NodeFS.symlinkSync(second, link, linkType);
           yield* TestClock.adjust("1 second");
           yield* Deferred.await(watchingSecond);
           yield* deliver(ready);
@@ -413,10 +422,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
           yield* Stream.runHead(changes);
           assert.equal((yield* service.getSettings).sealedConnectionsListen, "");
           assert.equal((yield* service.getConnectionSettings).sealedConnections, "only");
+          const saved = yield* decodeSettings(
+            yield* fs.readFileString(path.join(canonical, "settings.json")),
+          );
+          assert.equal(saved.sealedConnectionsListen, "");
           assert.equal(
-            yield* fs.readFileString(path.join(baseDir, "storage", "settings.json")),
+            yield* fs.readFileString(path.join(config(first), "settings.json")),
             original,
           );
+          if (fileLink) {
+            assert.equal(
+              yield* fs.readLink(settingsPath),
+              path.join(config(link), "settings.json"),
+            );
+          }
         }).pipe(
           Effect.provide(server),
           Effect.provideService(FileSystem.FileSystem, silentFs),

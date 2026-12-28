@@ -36,7 +36,7 @@ import * as SealedConnections from "./cloud/SealedConnections.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
-import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { ATOMIC_WRITE_TEMP_PREFIX, writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
@@ -96,16 +96,19 @@ const layerServerSettings = (policy?: ManagedPolicyDocument) =>
     ),
   );
 
-const layerServerSettingsWithSecrets = () =>
+const layerServerSettingsWithSecrets = (baseDir?: string) =>
   ServerSettingsModule.layer.pipe(
     Layer.provideMerge(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
     Layer.provideMerge(
       Layer.fresh(
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3code-server-settings-test-",
-        }),
+        ServerConfig.layerTest(
+          process.cwd(),
+          baseDir ?? {
+            prefix: "t3code-server-settings-test-",
+          },
+        ),
       ),
     ),
   );
@@ -2094,6 +2097,107 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
   );
 
+  it.effect.each(["provider update", "inline migration"] as const)(
+    "rolls back a rejected %s in the original store after userdata is repointed",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-secret-swap-" }),
+        );
+        const first = path.join(base, "first");
+        const second = path.join(base, "second");
+        const link = path.join(base, "userdata");
+        yield* fs.makeDirectory(first);
+        yield* fs.makeDirectory(path.join(second, "secrets"), { recursive: true });
+        yield* fs.symlink(first, link);
+        const readSecrets = Effect.fnUntraced(function* (root: string) {
+          const directory = path.join(root, "secrets");
+          const values: Record<string, string> = {};
+          for (const file of yield* fs.readDirectory(directory)) {
+            values[file] = yield* fs.readFileString(path.join(directory, file));
+          }
+          return values;
+        });
+        let armed = false;
+        const independent: Record<string, string> = {};
+        const racingFs = FileSystem.FileSystem.of({
+          ...fs,
+          makeTempDirectory: (options) =>
+            Effect.gen(function* () {
+              if (
+                armed &&
+                options?.prefix === ATOMIC_WRITE_TEMP_PREFIX &&
+                options.directory === first
+              ) {
+                armed = false;
+                const staged = yield* readSecrets(first);
+                assert.sameMembers(Object.values(staged), ["staged", "added"]);
+                for (const file of Object.keys(staged)) {
+                  independent[file] = "independent";
+                  yield* fs.writeFileString(path.join(second, "secrets", file), "independent");
+                }
+                yield* fs.remove(link);
+                yield* fs.symlink(second, link);
+              }
+              return yield* fs.makeTempDirectory(options);
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          const update = (value: string, extra: boolean) =>
+            service.updateProviderInstance({
+              operation: "upsert",
+              instanceId: ProviderInstanceId.make("codex_swap"),
+              instance: {
+                driver: ProviderDriverKind.make("codex"),
+                environment: [
+                  { name: "API_TOKEN", value, sensitive: true },
+                  ...(extra ? [{ name: "SECOND_TOKEN", value: "added", sensitive: true }] : []),
+                ],
+                config: {},
+              },
+            });
+          const file = path.join(first, "settings.json");
+          if (kind === "provider update") {
+            yield* update("previous", false);
+          } else {
+            const name = sourceControlHostSecretName({
+              kind: "bitbucket",
+              field: "accessToken",
+              serverHost: null,
+            });
+            yield* store.set(name, new TextEncoder().encode("previous"));
+            yield* fs.writeFileString(
+              file,
+              JSON.stringify({
+                sourceControlHosts: { bitbucket: { accessToken: "staged", apiToken: "added" } },
+              }),
+            );
+          }
+          const before = yield* readSecrets(first);
+          const original = yield* fs.readFileString(file);
+          armed = true;
+          const error = yield* Effect.flip(
+            kind === "provider update"
+              ? update("staged", true)
+              : service.updateSettings({ defaultAutoPull: true }),
+          );
+          assert.isFalse(armed);
+          assert.equal(error.operation, "write-file");
+          assert.deepEqual(yield* readSecrets(first), before);
+          assert.deepEqual(yield* readSecrets(second), independent);
+          assert.equal(yield* fs.readFileString(file), original);
+          assert.isFalse(yield* fs.exists(path.join(second, "settings.json")));
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets(base)),
+          Effect.provideService(FileSystem.FileSystem, racingFs),
+        );
+      }),
+  );
+
   it.effect("rolls back provider secret changes when the settings file commit fails", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2979,9 +3083,6 @@ const checkRestoredSettingsWatch = (settingsEvent: "none" | "early") =>
                     yield* Deferred.await(allowRegistration);
                   }
                   options?.onReady?.();
-                  if (directory === dotfiles) {
-                    return eventWhen(replaced, { _tag: "Create", path: "active" });
-                  }
                   // A native event for the settings symlink can otherwise race the target reload.
                   if (directory !== active && settingsEvent === "early") {
                     return eventWhen(settingsUpdated, { _tag: "Update", path: "settings.json" });

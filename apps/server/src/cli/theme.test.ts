@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { isWindowsRenameLock } from "@t3tools/shared/atomicWrite";
 import * as NetService from "@t3tools/shared/Net";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -12,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -368,6 +370,99 @@ describe("t3 theme", () => {
           assert.isTrue(replaced);
           if (first._tag === "Failure") assert.equal(first.failure._tag, "ThemeSettingsBusyError");
         }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("blocks a replacement database owner after the final settings check", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-owner-" });
+      writeSettings(baseDir, { existing: true });
+      const target = yield* fs.realPath(settingsPathFor(baseDir));
+      const database = NodePath.join(NodePath.dirname(target), ".settings.json.lock.sqlite");
+      const second = updateSettingsFile(target, (settings) => ({
+        ...settings,
+        environmentName: "Alpha",
+      })).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, yield* Path.Path),
+      );
+      let protectedByOs = false;
+      let blocked = false;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        rename: (from, to) =>
+          Effect.gen(function* () {
+            if (to === target) {
+              const moved = yield* Effect.result(
+                fs.rename(database, NodePath.join(baseDir, "original")),
+              );
+              if (moved._tag === "Failure") {
+                if (!windowsHost || !isWindowsRenameLock(moved.failure))
+                  return yield* moved.failure;
+                protectedByOs = true;
+                return yield* fs.rename(from, to);
+              }
+              yield* fs.writeFileString(database, "");
+              const result = yield* Effect.result(second);
+              blocked =
+                result._tag === "Failure" && result.failure._tag === "ThemeSettingsBusyError";
+            }
+            yield* fs.rename(from, to);
+          }),
+      });
+      const first = yield* updateSettingsFile(target, (settings) => ({
+        ...settings,
+        defaultTheme: "ocean",
+      })).pipe(Effect.provideService(FileSystem.FileSystem, racingFs), Effect.result);
+      assert.isTrue(protectedByOs || blocked);
+      assert.equal(first._tag, "Success");
+      yield* second;
+      assert.deepEqual(readSettings(baseDir), {
+        existing: true,
+        defaultTheme: "ocean",
+        environmentName: "Alpha",
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["before", "after"] as const)(
+    "can save after an interruption immediately %s marker publication",
+    (when) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-marker-" });
+        writeSettings(baseDir, { existing: true });
+        const target = yield* fs.realPath(settingsPathFor(baseDir));
+        const marker = NodePath.join(NodePath.dirname(target), ".settings.json.lock");
+        const interrupted = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "link",
+        });
+        const failingFs = FileSystem.FileSystem.of({
+          ...fs,
+          link: (from, to) =>
+            to === marker
+              ? (when === "after" ? fs.link(from, to) : Effect.void).pipe(
+                  Effect.andThen(Effect.fail(interrupted)),
+                )
+              : fs.link(from, to),
+        });
+        const save = updateSettingsFile(target, (settings) => ({
+          ...settings,
+          defaultTheme: "ocean",
+        }));
+        const failed = yield* save.pipe(
+          Effect.provideService(FileSystem.FileSystem, failingFs),
+          Effect.isFailure,
+        );
+        assert.isTrue(failed);
+        assert.equal(yield* fs.exists(marker), when === "after");
+        assert.deepEqual(readSettings(baseDir), { existing: true });
+        yield* save;
+        assert.isFalse(yield* fs.exists(marker));
+        assert.deepEqual(readSettings(baseDir), { existing: true, defaultTheme: "ocean" });
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
