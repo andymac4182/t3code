@@ -35,7 +35,7 @@ export const invite = { name: "test", secret: "s".repeat(43) };
 
 export function setup(flag?: string) {
   vi.stubEnv(FLAG, flag);
-  const network = { addresses: [A], unavailable: false };
+  const network = { addresses: [A], unavailable: false, relayDials: 0 };
   const builtin = NodeModule.createRequire(import.meta.url);
   const interfaces = NodeTest.mock.method(
     builtin("node:os") as typeof NodeOS,
@@ -60,6 +60,7 @@ export function setup(flag?: string) {
     "request",
     (options: NodeHttps.RequestOptions) => {
       NodeAssert.equal(options.host, "127.0.0.1");
+      network.relayDials++;
       return request({ ...options, ca: MACHINE.certificate, servername: "machine.invalid" });
     },
   );
@@ -202,11 +203,13 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
   );
   NodeModule.syncBuiltinESMExports();
   const tickets: string[] = [];
+  const updated = Promise.withResolvers<void>();
   const addresses = {
     get: () => fixed,
     put: (at: readonly string[]) => {
       if (fixed.join() === at.join()) return false;
       fixed = [...at];
+      updated.resolve();
       return true;
     },
   };
@@ -235,7 +238,16 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
     await opening;
     return lane;
   };
-  return { ...gateway, tickets, addresses, ask: () => read(gateway.port), closed, pair, listener };
+  return {
+    ...gateway,
+    tickets,
+    addresses,
+    updated: updated.promise,
+    ask: () => read(gateway.port),
+    closed,
+    pair,
+    listener,
+  };
 }
 
 export function read(port: number) {

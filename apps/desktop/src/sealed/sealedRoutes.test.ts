@@ -457,30 +457,129 @@ it("a withdrawn fixed address cannot promote or publish its earlier welcome", as
   NodeAssert.equal(relay.attempts(), 1);
 });
 
-it("an updated fixed list preserves an in-flight dial to an address it still names", async () => {
+it.each([
+  { first: "requests", retained: true },
+  { first: "sockets", retained: true },
+  { first: "requests", retained: false },
+  { first: "sockets", retained: false },
+])(
+  "updates fixed routes with $first admitted first and the pending address retained=$retained",
+  async ({ first, retained }) => {
+    setup();
+    const direct = await peer("direct");
+    const added = await peer("direct");
+    const app = await client("", true, [direct.address]);
+    // Establish the lane identities before racing their admissions.
+    const original = await app.pair(direct);
+    const socket = upgrade(app.port);
+    const sockets = await direct.connect();
+    original.drop();
+    await app.closed[0];
+    const opening = app.open().then(
+      () => "opened",
+      () => "failed",
+    );
+    const requests = await direct.connect();
+    const received = NodeEvents.EventEmitter.once(app.listener, "request");
+    const mutation = localRequest(app.port, "DELETE", "/change");
+    await received;
+    // Another window can open after the list changes but before the old dial has closed.
+    const reopening = app.updated
+      .then(() => app.open())
+      .then(
+        () => "opened",
+        () => "failed",
+      );
+    const httpFirst = first === "requests";
+    const [winner, waiting] = httpFirst ? [requests, sockets] : [sockets, requests];
+    const updated = retained ? [direct.address, added.address] : [added.address];
+    waiting.welcome({ direct: [direct.address], tickets: ["a".repeat(22)] });
+    winner.welcome({ direct: updated, tickets: ["b".repeat(22)] });
+    winner.admit();
+    if (httpFirst) NodeAssert.equal(await mutation.status, 200);
+    else NodeAssert.equal(await socket.message, "direct");
+    NodeAssert.deepEqual(app.addresses.get(), updated);
+    if (retained) {
+      waiting.admit();
+    } else {
+      await waiting.closed;
+      const next = await Promise.race([added.connect(), httpFirst ? socket.message : opening]);
+      NodeAssert.ok(typeof next === "object", `pending caller finished early: ${next}`);
+      NodeAssert.equal("invite" in next.hello, false);
+      next.welcome();
+      next.admit();
+    }
+    NodeAssert.equal(await opening, "opened");
+    NodeAssert.equal(await reopening, "opened");
+    NodeAssert.equal(await mutation.status, 200);
+    NodeAssert.equal(await socket.message, "direct");
+    const calls = httpFirst
+      ? ["DELETE /change", "CONNECT /socket"]
+      : ["CONNECT /socket", "DELETE /change"];
+    NodeAssert.deepEqual(direct.submitted, retained ? calls : calls.slice(0, 1));
+    NodeAssert.deepEqual(added.submitted, retained ? [] : calls.slice(1));
+    NodeAssert.equal(added.attempts(), retained ? 0 : 1);
+    NodeAssert.deepEqual(app.addresses.get(), updated);
+    NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
+  },
+);
+
+it("a read redirected to the new fixed address stops if that dial fails", async () => {
   setup();
   const direct = await peer("direct");
-  const added = await peer("direct");
+  const replacement = await peer("direct");
   const app = await client("", true, [direct.address]);
   const original = await app.pair(direct);
   const socket = upgrade(app.port);
-  const waiting = await direct.connect();
-  waiting.welcome({ direct: [direct.address], tickets: ["a".repeat(22)] });
+  const sockets = await direct.connect();
   original.drop();
   await app.closed[0];
-  const opening = app.open();
-  const requests = await direct.connect();
-  const updated = [direct.address, added.address];
-  requests.welcome({ direct: updated, tickets: ["b".repeat(22)] });
-  requests.admit();
-  await opening;
-  NodeAssert.deepEqual(app.addresses.get(), updated);
-  waiting.admit();
+  const read = localRequest(app.port, "GET", "/pending");
+  const waiting = await direct.connect();
+  waiting.welcome();
+  sockets.welcome({ direct: [replacement.address] });
+  sockets.admit();
   NodeAssert.equal(await socket.message, "direct");
+  await waiting.closed;
+  const retry = await replacement.next();
+  retry.drop();
+  NodeAssert.equal(await Promise.race([read.status, replacement.next()]), 502);
+  NodeAssert.equal(replacement.attempts(), 1);
+  NodeAssert.deepEqual(replacement.submitted, []);
   NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket"]);
-  NodeAssert.deepEqual(app.addresses.get(), updated);
-  NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
-  NodeAssert.equal(added.attempts(), 0);
+});
+
+it("a saved direct-only desktop starts when the first admission replaces the other dial", async () => {
+  setup();
+  const direct = await peer("direct");
+  const replacement = await peer("direct");
+  await using runtime = desktop();
+  const app = await runtime.runPromise(SealedMachines.SealedMachines);
+  const machine = { hostname: "", key: MACHINE.digest, direct: [direct.address] };
+  const opening = runtime.runPromise(app.open({ machine, appKey: generateAppKey() }));
+  const waiting = await direct.connect();
+  const first = await direct.connect();
+  waiting.welcome({ direct: [direct.address] });
+  first.welcome({ direct: [replacement.address] });
+  first.admit();
+  const access = opening.then((result) => {
+    NodeAssert.equal(result.type, "open");
+    const port = Number(new URL(result.httpBaseUrl).port);
+    return Promise.all([read(port), upgrade(port).message]);
+  });
+  const next = await Promise.race([replacement.connect(), access]);
+  NodeAssert.ok(!Array.isArray(next));
+  NodeAssert.equal("invite" in next.hello, false);
+  next.welcome();
+  next.admit();
+  await waiting.closed;
+  NodeAssert.deepEqual(await access, ["direct/read", "direct"]);
+  NodeAssert.equal(direct.submitted.length, 1);
+  NodeAssert.equal(replacement.submitted.length, 1);
+  NodeAssert.equal(direct.attempts(), 2);
+  NodeAssert.equal(replacement.attempts(), 1);
+  await runtime.runPromise(app.close(machine));
+  await Promise.all([first.closed, next.closed]);
 });
 
 it.each(["discovery", "promotion"])(
@@ -806,7 +905,76 @@ it("cancelled DELETE and WebSocket never submit during a shared redial", async (
   NodeAssert.equal(relay.attempts(), 3);
 });
 
-it.each(["GET", "HEAD", "DELETE"])(
+it.each(["GET", "HEAD"])(
+  "retries an unsent %s once when both relay upgrades fail before TLS",
+  async (method) => {
+    setup();
+    const relay = await peer("relay");
+    const app = await client(relay.address);
+    const original = await app.pair(relay);
+    original.drop();
+    await app.closed[0];
+    const read = localRequest(app.port, method, "/pending");
+    const pending = [await relay.next(), await relay.next()];
+    for (const attempt of pending) attempt.drop();
+    const retry = await Promise.race([relay.connect(), read.status]);
+    NodeAssert.ok(retry && typeof retry === "object", `read ended before retry: ${retry}`);
+    NodeAssert.equal("invite" in retry.hello, false);
+    retry.welcome();
+    retry.admit();
+    NodeAssert.equal(await read.status, 200);
+    NodeAssert.deepEqual(relay.submitted, [method + " /pending"]);
+    NodeAssert.equal(relay.attempts(), 4);
+  },
+);
+
+it("shares one last dial between unsent reads and stops when it fails", async () => {
+  setup();
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  const original = await app.pair(relay);
+  original.drop();
+  await app.closed[0];
+  const get = localRequest(app.port, "GET", "/get");
+  const pending = [await relay.next(), await relay.next()];
+  const received = NodeEvents.EventEmitter.once(app.listener, "request");
+  const head = localRequest(app.port, "HEAD", "/head");
+  await received;
+  for (const attempt of pending) attempt.drop();
+  const retry = await relay.next();
+  retry.drop();
+  const result = await Promise.race([Promise.all([get.status, head.status]), relay.next()]);
+  NodeAssert.deepEqual(result, [502, 502]);
+  NodeAssert.deepEqual(relay.submitted, []);
+  NodeAssert.equal(relay.attempts(), 4);
+});
+
+it("neither a cancelled read nor an unsent write starts another dial", async () => {
+  const network = setup();
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  const original = await app.pair(relay);
+  original.drop();
+  await app.closed[0];
+  const received = NodeEvents.EventEmitter.once(app.listener, "request");
+  const read = localRequest(app.port, "GET", "/cancelled");
+  const [, response] = await received;
+  const closed = NodeEvents.EventEmitter.once(response, "close");
+  const pending = [await relay.next(), await relay.next()];
+  const joined = NodeEvents.EventEmitter.once(app.listener, "request");
+  const write = localRequest(app.port, "POST", "/once");
+  await joined;
+  read.cancel();
+  await closed;
+  for (const attempt of pending) attempt.drop();
+  NodeAssert.equal(await read.status, undefined);
+  NodeAssert.equal(await Promise.race([write.status, relay.next()]), 502);
+  NodeAssert.deepEqual(relay.submitted, []);
+  // A redundant dial could still be in outer TLS when the write's response arrives.
+  NodeAssert.equal(network.relayDials, 3);
+});
+
+it.each(["GET", "HEAD", "DELETE", "POST"])(
   "does not repeat a submitted %s on stream loss",
   async (method) => {
     setup();
@@ -884,7 +1052,7 @@ it("cancelling one upgrade during SETTINGS does not submit it or cancel a live u
 });
 
 it("close stops callers waiting for a shared redial and WebSocket SETTINGS", async () => {
-  setup("1");
+  const network = setup("1");
   const relay = await peer("relay");
   const app = await client(relay.address);
   const original = await app.pair(relay);
@@ -895,11 +1063,15 @@ it("close stops callers waiting for a shared redial and WebSocket SETTINGS", asy
   await app.closed[0];
   const mutation = localRequest(app.port, "DELETE", "/pending");
   const pending = await relay.next();
+  const joined = NodeEvents.EventEmitter.once(app.listener, "request");
+  const read = localRequest(app.port, "HEAD", "/pending");
+  await joined;
   app.close();
   NodeAssert.equal(await mutation.status, undefined);
+  NodeAssert.equal(await read.status, undefined);
   NodeAssert.equal(await socket.message, "lost");
   await Promise.all([sockets.closed, pending.closed, ...app.closed]);
   vi.advanceTimersByTime(60_000);
   NodeAssert.deepEqual(relay.submitted, []);
-  NodeAssert.equal(relay.attempts(), 3);
+  NodeAssert.equal(network.relayDials, 3);
 });
