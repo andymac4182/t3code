@@ -328,7 +328,7 @@ export async function openSealedGateway(
     );
   };
 
-  const open = (lane: Lane): Promise<Way> => {
+  const open = (lane: Lane, warmOther = true): Promise<Way> => {
     if (closed) return Promise.reject(new SealedConnectionError("unreachable"));
     const current = lanes.get(lane);
     if (current !== undefined) return current;
@@ -348,27 +348,62 @@ export async function openSealedGateway(
       forget(lane, opening);
     });
     // A window that comes back wants both, and two at once cost no more time than one.
-    if (invite === undefined)
-      void open(lane === "sockets" ? "requests" : "sockets").catch(() => {});
+    if (warmOther && invite === undefined)
+      void open(lane === "sockets" ? "requests" : "sockets", false).catch(() => {});
     return opening;
   };
 
   /** Only waiters can move. Check the lane and submit in the same turn, exactly once. */
-  const follow = async (lane: Lane, submit?: (http: NodeHttp2.ClientHttp2Session) => void) => {
+  const follow = async (
+    lane: Lane,
+    caller?: {
+      readonly submit: (http: NodeHttp2.ClientHttp2Session) => void;
+      readonly cancelled: () => boolean;
+      readonly read?: boolean;
+    },
+  ) => {
+    const revision = fixedRevision;
     let opening = open(lane);
+    let retried = false;
     for (;;) {
-      const { http, welcomed } = (await opening).connection;
-      if (!submit || lane === "sockets") await sessions.get(http)?.ready.promise;
-      if (closed) throw new SealedConnectionError("unreachable");
-      const current = lanes.get(lane);
-      if (current && current !== opening) {
-        opening = current;
+      let way: Way;
+      try {
+        way = await opening;
+        const { http, welcomed } = way.connection;
+        if (!caller || lane === "sockets") await sessions.get(http)?.ready.promise;
+        if (closed) throw new SealedConnectionError("unreachable");
+        const current = lanes.get(lane);
+        if (current && current !== opening) {
+          opening = current;
+          continue;
+        }
+        if (!caller) return welcomed;
+        if (
+          !current ||
+          http.closed ||
+          http.destroyed ||
+          (lane === "sockets" && !http.remoteSettings.enableConnectProtocol)
+        )
+          throw new SealedConnectionError("unreachable");
+      } catch (error) {
+        // A sibling can replace the only fixed address while this dial awaits admission.
+        // Only reads may otherwise try again. Both paths share one attempt before submission.
+        const changed = options.machine.hostname === "" && revision !== fixedRevision;
+        if (
+          closed ||
+          retried ||
+          (!changed && !caller?.read) ||
+          !(error instanceof SealedConnectionError) ||
+          error.failure !== "unreachable" ||
+          caller?.cancelled()
+        )
+          throw error;
+        retried = true;
+        opening = open(lane, false);
         continue;
       }
-      if (!submit) return welcomed;
-      if (!current || (lane === "sockets" && !http.remoteSettings.enableConnectProtocol))
-        throw new SealedConnectionError("unreachable");
-      return submit(http);
+      if (!caller.cancelled()) caller.submit(way.connection.http);
+      return;
     }
   };
 
@@ -463,7 +498,6 @@ export async function openSealedGateway(
       else response.writeHead(502, { "cache-control": "no-store" }).end();
     };
     const send = (session: NodeHttp2.ClientHttp2Session) => {
-      if (cancelled()) return;
       const hasBody =
         asked.headers["content-length"] !== undefined ||
         asked.headers["transfer-encoding"] !== undefined;
@@ -514,7 +548,11 @@ export async function openSealedGateway(
         asked.pipe(packed);
       } else if (hasBody) asked.pipe(stream);
     };
-    follow("requests", send).catch(failed);
+    follow("requests", {
+      submit: send,
+      cancelled,
+      read: asked.method === "GET" || asked.method === "HEAD",
+    }).catch(failed);
   });
 
   // closeAllConnections excludes sockets that have started an upgrade.
@@ -530,9 +568,9 @@ export async function openSealedGateway(
       socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
       return;
     }
-    follow("sockets", (http) => {
-      if (socket.destroyed || socket.readableEnded) return;
-      carryWebSocket(request, http, address(), asked, key, socket, head);
+    follow("sockets", {
+      cancelled: () => socket.destroyed || socket.readableEnded,
+      submit: (http) => carryWebSocket(request, http, address(), asked, key, socket, head),
     }).catch(() => {
       if (!socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n");
     });
