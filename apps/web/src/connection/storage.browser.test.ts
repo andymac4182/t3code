@@ -8,32 +8,237 @@ import { EnvironmentQueryStore } from "@t3tools/client-runtime/state/query-persi
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Testing from "effect/testing";
+import { createElement } from "react";
 import { vi } from "vite-plus/test";
 
+import { render } from "../../test/render";
+import { randomUUID } from "../lib/utils";
 import { makeThreadProjectionFixture } from "../test-fixtures";
+import { BrowserCatalogNotice } from "./BrowserCatalogNotice";
+import { browserCatalogIssue } from "./browserCatalogIssue";
 import * as ConnectionStorage from "./storage";
 
-const resultOf = <A>(request: IDBRequest<A>) =>
-  new Promise<A>((resolve, reject) => {
+function requestResult<A>(request: IDBRequest<A>) {
+  return new Promise<A>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
+    request.addEventListener("blocked", () => reject(new Error("Test database was left open")));
   });
+}
+
+// Keep the actual IndexedDB upgrade queue, transactions and version checks. Redirect only the
+// catalog name so even a failed test cannot leave another test on a different database version.
+const isolateCatalog = Effect.gen(function* () {
+  const handles = yield* Effect.acquireRelease(
+    Effect.sync(() => new DisposableStack()),
+    (stack) => Effect.sync(() => stack.dispose()),
+  );
+  const name = randomUUID();
+  const open = indexedDB.open.bind(indexedDB);
+  handles.defer(() => {
+    browserCatalogIssue.setState(null);
+    indexedDB.deleteDatabase(name);
+  });
+  handles.use(
+    vi
+      .spyOn(indexedDB, "open")
+      .mockImplementation((key, version) =>
+        open(key === "t3code:connection-runtime" ? name : key, version),
+      ),
+  );
+  const blocked = Promise.withResolvers<void>();
+  handles.defer(
+    browserCatalogIssue.subscribe((issue) => {
+      if (issue === "blocked") blocked.resolve();
+    }),
+  );
+  return {
+    open: (version?: number) => open(name, version),
+    blocked: Effect.promise(() => blocked.promise),
+    handles,
+  };
+});
+
+const openLegacyCatalog = Effect.gen(function* () {
+  const { handles, open, blocked } = yield* isolateCatalog;
+  const seed = open(5);
+  seed.onupgradeneeded = () => {
+    seed.result.createObjectStore("catalog");
+    seed.result.createObjectStore("thread").put("cached", "thread");
+  };
+  const old = yield* Effect.promise(() => requestResult(seed));
+  handles.defer(() => old.close());
+  const pair = { connectionId: "one", environmentId: "server", label: "Server" };
+  const catalog = {
+    schemaVersion: 1,
+    targets: [{ _tag: "BearerConnectionTarget", ...pair }],
+    profiles: [
+      {
+        _tag: "BearerConnectionProfile",
+        ...pair,
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+      },
+    ],
+    credentials: [
+      {
+        connectionId: pair.connectionId,
+        credential: {
+          _tag: "DpopConnectionCredential",
+          accessToken: "fixture",
+          expiresAtEpochMs: 100,
+          sealedAppKey: "fixture-key",
+          registrationId: "pairing-one",
+        },
+      },
+      {
+        connectionId: "second",
+        credential: {
+          _tag: "BearerConnectionCredential",
+          token: "fixture",
+          registrationId: "pairing-two",
+        },
+      },
+      {
+        connectionId: "legacy",
+        credential: { _tag: "BearerConnectionCredential", token: "legacy" },
+      },
+    ],
+    remoteDpopTokens: [],
+    disabledEnvironmentIds: ["disabled"],
+    pinnedEnvironmentIds: [],
+  };
+
+  const raw = JSON.stringify(catalog);
+  // Start the upgrade while the last v5 write is still in flight.
+  old.transaction("catalog", "readwrite").objectStore("catalog").put(raw, "document");
+  return { handles, open, blocked, old, raw, catalog };
+});
+
+describe("IndexedDB catalog upgrade", () => {
+  it.effect("drains v5, keeps pairings through the next save and rejects a stale writer", () =>
+    Effect.gen(function* () {
+      const { handles, open, blocked, old, raw, catalog } = yield* openLegacyCatalog;
+      const targets = yield* Persistence.ConnectionTargetStore;
+      const registration = yield* Persistence.ConnectionRegistrationStore;
+      const loading = yield* Effect.forkChild(targets.list);
+      yield* Effect.raceFirst(blocked, Fiber.join(loading));
+      expect(browserCatalogIssue.getState()).toBe("blocked");
+      yield* Effect.promise(async () => {
+        await using screen = await render(createElement(BrowserCatalogNotice), { router: false });
+        expect(screen.getByRole("status").element().textContent).toContain(
+          "Close other T3 Code tabs",
+        );
+      });
+
+      old.close();
+      expect(yield* Fiber.join(loading)).toEqual(catalog.targets);
+      expect(browserCatalogIssue.getState()).toBeNull();
+      const updated = yield* Effect.promise(() => requestResult(open()));
+      handles.defer(() => updated.close());
+      expect(updated.version).toBe(6);
+      const stored = Effect.promise(() =>
+        requestResult(updated.transaction("catalog").objectStore("catalog").get("document")),
+      );
+      const revision = Effect.promise(() =>
+        requestResult(updated.transaction("catalog").objectStore("catalog").get("revision")),
+      );
+      const initial = yield* revision;
+      expect(initial).toBeTypeOf("string");
+      expect(yield* stored).toBe(raw);
+      yield* Effect.promise(async () => {
+        expect(
+          await requestResult(updated.transaction("thread").objectStore("thread").get("thread")),
+        ).toBe("cached");
+        await expect(requestResult(open(5))).rejects.toMatchObject({ name: "VersionError" });
+      });
+      yield* registration.setPinned(EnvironmentId.make("server"), true);
+      expect(JSON.parse(yield* stored)).toEqual({ ...catalog, pinnedEnvironmentIds: ["server"] });
+      expect(yield* revision).not.toBe(initial);
+
+      // A second v6 tab can replace a pairing under the same connection ID.
+      const read = CredentialStore.ConnectionCredentialStore.use((store) => store.get("one"));
+      expect(Option.getOrThrow(yield* read).registrationId).toBe("pairing-one");
+      const replacement = new DpopConnectionCredential({
+        accessToken: "replacement",
+        expiresAtEpochMs: 200,
+        registrationId: "new-pairing",
+      });
+      yield* CredentialStore.ConnectionCredentialStore.use((store) =>
+        store.put("one", replacement),
+      ).pipe(Effect.provide(Layer.fresh(ConnectionStorage.layer)));
+      expect(yield* read).toEqual(Option.some(replacement));
+    }).pipe(Effect.provide(ConnectionStorage.layer)),
+  );
+
+  it.effect("a blocked upgrade times out visibly and a fresh startup still reads the pairing", () =>
+    Effect.gen(function* () {
+      const { old, blocked, catalog, raw, handles, open } = yield* openLegacyCatalog;
+      const startup = Persistence.ConnectionTargetStore.pipe(
+        Effect.flatMap((store) => store.list),
+        Effect.provide(ConnectionStorage.layer),
+      );
+      const waiting = yield* Effect.forkChild(Effect.flip(startup));
+      yield* Effect.raceFirst(blocked, Fiber.join(waiting));
+      yield* Testing.TestClock.adjust("10 seconds");
+      expect((yield* Fiber.join(waiting)).operation).toBe("list-targets");
+      yield* Effect.promise(async () => {
+        await using screen = await render(createElement(BrowserCatalogNotice), { router: false });
+        expect(screen.getByRole("alert").element().textContent).toContain("reload this tab");
+        expect(screen.getByRole("button", { name: "Reload" }).element()).toBeEnabled();
+      });
+      old.close();
+      // The next open queues behind the timed-out upgrade. It must not inherit a leaked handle.
+      expect(yield* startup).toEqual(catalog.targets);
+      expect(browserCatalogIssue.getState()).toBeNull();
+      const reopened = yield* Effect.promise(() => requestResult(open()));
+      handles.defer(() => reopened.close());
+      expect(
+        yield* Effect.promise(() =>
+          requestResult(reopened.transaction("catalog").objectStore("catalog").get("document")),
+        ),
+      ).toBe(raw);
+    }),
+  );
+
+  it.effect("releases v6 for a newer tab and cannot overwrite its saved connections", () =>
+    Effect.gen(function* () {
+      const { handles, open } = yield* isolateCatalog;
+      const targets = yield* Persistence.ConnectionTargetStore;
+      const registration = yield* Persistence.ConnectionRegistrationStore;
+      expect(yield* targets.list).toEqual([]);
+
+      const next = open(7);
+      next.onupgradeneeded = () =>
+        next.transaction!.objectStore("catalog").put("newer format", "document");
+      const newer = yield* Effect.promise(() => requestResult(next));
+      handles.defer(() => newer.close());
+      expect(browserCatalogIssue.getState()).toBe("outdated");
+      const failure = yield* Effect.flip(
+        registration.setPinned(EnvironmentId.make("server"), true),
+      );
+      expect(failure.operation).toBe("set-connection-pinned");
+      yield* Effect.promise(async () => {
+        const raw = await requestResult(
+          newer.transaction("catalog").objectStore("catalog").get("document"),
+        );
+        expect(raw).toBe("newer format");
+        await using screen = await render(createElement(BrowserCatalogNotice), { router: false });
+        expect(screen.getByRole("alert").element().textContent).toContain("out of date");
+        expect(screen.getByRole("button", { name: "Reload" }).element()).toBeEnabled();
+      });
+    }).pipe(Effect.provide(ConnectionStorage.layer)),
+  );
+});
 
 it.effect("keeps a new pairing when an older tab tries to pin the environment", () =>
   Effect.gen(function* () {
-    const name = yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
-      Effect.provide(SecureRandom.layerWebCrypto),
-    );
-    const open = indexedDB.open.bind(indexedDB);
-    using redirect = vi
-      .spyOn(indexedDB, "open")
-      .mockImplementation((database, version) =>
-        open(database === "t3code:connection-runtime" ? name : database, version),
-      );
+    const { handles, open } = yield* isolateCatalog;
     const connectionId = "desk";
     const original = new DpopConnectionCredential({
       accessToken: "first",
@@ -44,7 +249,7 @@ it.effect("keeps a new pairing when an older tab tries to pin the environment", 
       accessToken: "second",
       registrationId: "replacement",
     });
-    const seed = open(name, 5);
+    const seed = open(5);
     seed.onupgradeneeded = () => {
       seed.result.createObjectStore("catalog").put(
         JSON.stringify({
@@ -54,14 +259,9 @@ it.effect("keeps a new pairing when an older tab tries to pin the environment", 
         "document",
       );
     };
-    const oldTab = yield* Effect.promise(() => resultOf(seed));
+    const oldTab = yield* Effect.promise(() => requestResult(seed));
     oldTab.onversionchange = () => oldTab.close();
-    yield* Effect.addFinalizer(() =>
-      Effect.promise(() => {
-        oldTab.close();
-        return resultOf(indexedDB.deleteDatabase(name));
-      }),
-    );
+    handles.defer(() => oldTab.close());
     // The previous writer re-encoded the whole document, omitting fields it didn't recognize.
     const { registrationId: _id, ...fields } = DpopConnectionCredential.fields;
     const legacy = Schema.fromJsonString(
@@ -73,9 +273,9 @@ it.effect("keeps a new pairing when an older tab tries to pin the environment", 
       }),
     );
     const pin = async () => {
-      const db = await resultOf(open(name, 5));
+      const db = await requestResult(open(5));
       try {
-        const raw: unknown = await resultOf(
+        const raw: unknown = await requestResult(
           db.transaction("catalog").objectStore("catalog").get("document"),
         );
         const catalog = Schema.decodeUnknownSync(legacy)(raw);
@@ -83,7 +283,7 @@ it.effect("keeps a new pairing when an older tab tries to pin the environment", 
           ...catalog,
           pinnedEnvironmentIds: [EnvironmentId.make("desk")],
         });
-        await resultOf(
+        await requestResult(
           db.transaction("catalog", "readwrite").objectStore("catalog").put(pinned, "document"),
         );
       } finally {
@@ -108,7 +308,6 @@ it.effect("keeps a new pairing when an older tab tries to pin the environment", 
       store.setPinned(EnvironmentId.make("desk"), true),
     ).pipe(Effect.provide(ConnectionStorage.layer));
     expect(yield* read.pipe(Effect.provide(ConnectionStorage.layer))).toEqual(Option.some(next));
-    expect(redirect).toHaveBeenCalled();
   }).pipe(Effect.scoped),
 );
 

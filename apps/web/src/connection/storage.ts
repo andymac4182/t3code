@@ -54,11 +54,14 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
+import { browserCatalogIssue } from "./browserCatalogIssue";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 
 const DATABASE_NAME = "t3code:connection-runtime";
-// Version 5 writers drop pairing IDs when re-encoding the catalog, even on an unrelated pin.
-const DATABASE_VERSION = 6;
+// The desktop bridge owns its catalog. Only browsers need to fence out v5 writers that
+// discard pairing IDs. Keep the same database, stores and document format.
+const DESKTOP_CACHE_VERSION = 5;
+const BROWSER_DATABASE_VERSION = 6;
 const CATALOG_STORE_NAME = "catalog";
 const SHELL_STORE_NAME = "shell";
 const THREAD_STORE_NAME = "thread";
@@ -192,8 +195,8 @@ function persistenceError(operation: keyof typeof PERSISTENCE_FAILURE, cause: un
   });
 }
 
-const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* () {
-  return yield* Effect.callback<IDBDatabase, ConnectionTransientError>((resume) => {
+const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (browser: boolean) {
+  return yield* Effect.callback<IDBDatabase, ConnectionTransientError>((resume, signal) => {
     if (typeof indexedDB === "undefined") {
       resume(
         catalogFailure("open", null, msg("IndexedDB is unavailable in this browser context.")),
@@ -201,14 +204,28 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
       return;
     }
     try {
-      const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+      const request = indexedDB.open(
+        DATABASE_NAME,
+        browser ? BROWSER_DATABASE_VERSION : DESKTOP_CACHE_VERSION,
+      );
+      if (browser) {
+        request.addEventListener("blocked", () => {
+          if (!signal.aborted) browserCatalogIssue.setState("blocked");
+        });
+      }
       request.addEventListener("upgradeneeded", () => {
+        if (signal.aborted) {
+          request.transaction?.abort();
+          return;
+        }
         if (!request.result.objectStoreNames.contains(CATALOG_STORE_NAME)) {
           request.result.createObjectStore(CATALOG_STORE_NAME);
         }
-        request.transaction
-          ?.objectStore(CATALOG_STORE_NAME)
-          .put(SecureRandom.uuidV4Unsafe(), CATALOG_REVISION_KEY);
+        if (browser) {
+          request.transaction
+            ?.objectStore(CATALOG_STORE_NAME)
+            .put(SecureRandom.uuidV4Unsafe(), CATALOG_REVISION_KEY);
+        }
         if (!request.result.objectStoreNames.contains(SHELL_STORE_NAME)) {
           request.result.createObjectStore(SHELL_STORE_NAME);
         }
@@ -228,15 +245,19 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         }
       });
       request.addEventListener("error", () => {
-        // Let the user reload when ready. An automatic reload can replay a one-use pairing link.
-        if (request.error?.name === "VersionError") {
+        if (signal.aborted) return;
+        if (browser && request.error?.name === "VersionError") {
+          // An automatic reload could replay a one-use pairing link.
+          browserCatalogIssue.setState("outdated");
           resume(catalogFailure("open", null, msg("Reload or restart T3 Code on this device.")));
           return;
         }
         resume(catalogFailure("open", request.error, msg("Unknown IndexedDB error")));
       });
       request.addEventListener("success", () => {
-        resume(Effect.succeed(request.result));
+        // IDBOpenDBRequest cannot be cancelled. Never retain a handle after a timeout or teardown.
+        if (signal.aborted) request.result.close();
+        else resume(Effect.succeed(request.result));
       });
     } catch (cause) {
       resume(Effect.fail(catalogError("open", cause)));
@@ -251,7 +272,36 @@ interface DatabaseHandle {
 
 const makeDatabaseHandle = Effect.fn("web.connectionStorage.makeDatabaseHandle")(function* () {
   const lock = yield* Semaphore.make(1);
+  const browser = window.desktopBridge === undefined;
   let current: IDBDatabase | null = null;
+  let timedOut: ConnectionTransientError | undefined;
+  const open = openDatabase(browser);
+  // An unresponsive tab can stall versionchange before the browser even reports blocked.
+  // Once timed out, fail queued requests too instead of piling up uncancellable opens.
+  const acquire = browser
+    ? open.pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            if (browserCatalogIssue.getState() !== "outdated") {
+              browserCatalogIssue.setState("unavailable");
+            }
+          }),
+        ),
+        Effect.timeoutOrElse({
+          duration: "10 seconds",
+          orElse: () => {
+            timedOut = catalogError("open", "TimeoutError");
+            browserCatalogIssue.setState("timeout");
+            return Effect.fail(timedOut);
+          },
+        }),
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            if (browserCatalogIssue.getState() === "blocked") browserCatalogIssue.setState(null);
+          }),
+        ),
+      )
+    : open;
   const forget = (database: IDBDatabase) => {
     if (current === database) current = null;
   };
@@ -261,13 +311,16 @@ const makeDatabaseHandle = Effect.fn("web.connectionStorage.makeDatabaseHandle")
       : lock.withPermits(1)(
           Effect.gen(function* () {
             if (current !== null) return current;
-            const opened = yield* openDatabase();
+            if (timedOut) return yield* timedOut;
+            const opened = yield* acquire;
+            if (browser) browserCatalogIssue.setState(null);
             current = opened;
             opened.addEventListener("close", () => forget(opened));
             // Another tab upgrading the schema waits on this connection.
-            opened.addEventListener("versionchange", () => {
+            opened.addEventListener("versionchange", (event) => {
               forget(opened);
               opened.close();
+              if (browser && event.newVersion !== null) browserCatalogIssue.setState("outdated");
             });
             return opened;
           }),
