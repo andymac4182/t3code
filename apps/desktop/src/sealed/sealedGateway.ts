@@ -44,7 +44,8 @@ const LANES: readonly Lane[] = ["sockets", "requests"];
 interface Opening {
   readonly way: Promise<Way>;
   /** Only an uninstalled dial may be abandoned when the last waiter leaves. */
-  pending?: { readonly stop: AbortController; waiters: number };
+  pending?: { readonly stop: AbortController; waiters: number; changed?: () => void };
+  reselected?: boolean;
   /** A later caller can join this dial after a sibling has changed the address list. */
   readonly fixedRevision: number;
   /** Discovery and competing dials stop when the lane changes, even if streams still drain. */
@@ -254,6 +255,9 @@ export async function openSealedGateway(
       fixedDials.delete(address);
       dial.abort();
     }
+    if (said.direct.length > 0) {
+      for (const opening of lanes.values()) opening.pending?.changed?.();
+    }
     return !direct;
   };
 
@@ -344,14 +348,16 @@ export async function openSealedGateway(
   const open = (
     lane: Lane,
     deadline: number,
-    mode: "both" | "single" | "replacement" = "both",
+    mode: "both" | "single" | "retry" | "replacement" = "both",
   ): Opening => {
     if (closed) throw new SealedConnectionError("unreachable");
     const current = lanes.get(lane);
-    if (current !== undefined) return current;
+    if (current !== undefined && !current.pending?.stop.signal.aborted) return current;
     const probes = new AbortController();
     const preferred = mode !== "replacement" && serverFirst();
-    const pending = preferred ? { stop: new AbortController(), waiters: 0 } : undefined;
+    const pending: Opening["pending"] =
+      preferred || mode === "replacement" ? { stop: new AbortController(), waiters: 0 } : undefined;
+    const changed = preferred && mode !== "retry" ? Promise.withResolvers<void>() : undefined;
     const connection = known(
       lane,
       pending && AbortSignal.any([lifetime.signal, pending.stop.signal]),
@@ -359,27 +365,34 @@ export async function openSealedGateway(
     let revision = fixedRevision;
     const candidates = () => {
       // A prewarmed relay with no waiter need not start another connection.
-      if (pending?.waiters === 0) {
+      if (preferred && pending?.waiters === 0) {
         pending.stop.abort();
         return [];
       }
       // A server-first fallback may see a newer list than the one at the start of TLS.
       revision = fixedRevision;
+      if (pending && changed) pending.changed = changed.resolve;
       return directAddresses(probes.signal);
+    };
+    const fixed = () =>
+      directAddresses(probes.signal).filter((candidate) => candidate.fixedRevision !== undefined);
+    const select = () => {
+      opening.reselected = true;
+      revision = fixedRevision;
+      return fixed();
     };
     // The relay already failed. A new fixed list gives this lane one direct attempt.
     const dial =
       mode === "replacement"
-        ? openDirectWay(
-            connection,
-            candidates().filter((candidate) => candidate.fixedRevision !== undefined),
-          )
+        ? openDirectWay(connection, fixed())
         : openBestWay(
             connection,
             candidates,
             (better) => improve(lane, opening, better),
-            preferred,
-            deadline,
+            preferred && {
+              deadline,
+              ...(changed ? { replacement: { changed: changed.promise, select } } : {}),
+            },
           );
     const opening: Opening = {
       get fixedRevision() {
@@ -461,6 +474,7 @@ export async function openSealedGateway(
           if (
             expired() ||
             attempt !== 0 ||
+            opening.reselected ||
             !(error instanceof SealedConnectionError) ||
             error.failure !== "unreachable" ||
             caller?.cancelled()
@@ -469,7 +483,7 @@ export async function openSealedGateway(
           // A sibling can replace the only fixed address while this dial awaits admission.
           const changed = opening.fixedRevision !== fixedRevision && addresses.get().length > 0;
           if (!changed && !caller?.read) throw error;
-          move(open(lane, deadline, changed ? "replacement" : "single"));
+          move(open(lane, deadline, changed ? "replacement" : "retry"));
           continue;
         }
         if (!caller.cancelled()) caller.submit(way.connection.http);

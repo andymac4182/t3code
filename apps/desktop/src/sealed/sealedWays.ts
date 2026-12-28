@@ -78,11 +78,19 @@ export async function openDirectWay(
   }
 }
 
+interface RelayPreference {
+  readonly deadline: number;
+  readonly replacement?: {
+    readonly changed: Promise<void>;
+    readonly select: () => readonly DirectAddress[];
+  };
+}
+
 /** Leave the direct handshake its usual window without giving up a slow but usable relay. */
 async function preferRelay(
   options: SealedConnectionOptions,
   dial: (options: SealedConnectionOptions) => Promise<Way>,
-  deadline: number,
+  { deadline, replacement }: RelayPreference,
 ): Promise<Way> {
   const relay = new AbortController();
   const direct = new AbortController();
@@ -102,10 +110,20 @@ async function preferRelay(
       throw error;
     },
   );
-  const alternate = fallback.promise.then(() => {
-    if (direct.signal.aborted || options.signal?.aborted || Date.now() >= deadline)
-      throw new SealedConnectionError("unreachable");
-    return dial(withSignal(direct));
+  const alternate = fallback.promise.then(async () => {
+    const using = withSignal(direct);
+    const stopped = () => using.signal.aborted || Date.now() >= deadline;
+    if (stopped()) throw new SealedConnectionError("unreachable");
+    try {
+      return await dial(using);
+    } catch (error) {
+      if (!replacement || stopped()) throw error;
+      // Only an exhausted list can yield to its replacement. Keep the original relay in flight.
+      const winner = await Promise.race([preferred, replacement.changed]);
+      if (winner) return winner;
+      if (stopped()) throw error;
+      return openDirectWay(using, replacement.select());
+    }
   });
   try {
     const way = await Promise.any([preferred, alternate]);
@@ -130,14 +148,18 @@ export function openBestWay(
   options: SealedConnectionOptions,
   addresses: readonly string[] | (() => readonly (string | DirectAddress)[]),
   onBetter: (way: Way) => void,
-  serverFirst = false,
-  deadline = Date.now() + OPEN_TIMEOUT_MS,
+  serverFirst: boolean | RelayPreference = false,
 ): Promise<Way> {
   // A relay failure can take seconds. Resolve the offer only when we actually dial.
   const dial = (using: SealedConnectionOptions) =>
     openDirectWay(using, typeof addresses === "function" ? addresses() : addresses);
   if (options.machine.hostname === "") return dial(options);
-  if (serverFirst) return preferRelay(options, dial, deadline);
+  if (serverFirst)
+    return preferRelay(
+      options,
+      dial,
+      serverFirst === true ? { deadline: Date.now() + OPEN_TIMEOUT_MS } : serverFirst,
+    );
   return new Promise((resolve, reject) => {
     const relay = new AbortController();
     let opened = false;
