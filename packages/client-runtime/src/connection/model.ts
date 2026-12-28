@@ -171,6 +171,8 @@ export type PreparedHttpAuthorization =
 export interface DirectDpopConnection {
   /** The credential store key. */
   readonly connectionId: string;
+  /** A new pairing can reuse the same store key and address. */
+  readonly registrationId?: string;
   readonly httpBaseUrl: string;
   /** A named machine can be linked again with the same connection ID and a different key. */
   readonly sealedMachineKey?: string;

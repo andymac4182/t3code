@@ -30,11 +30,13 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
             connectionId,
             httpBaseUrl: state.host(box).httpBaseUrl,
             sealedMachineKey: machine.key,
+            registrationId: "original-pairing",
           };
           const original = new DpopConnectionCredential({
             accessToken: "original",
             expiresAtEpochMs: 90_000,
             sealedAppKey: "app",
+            registrationId: directConnection.registrationId,
           });
           state.storage.profiles.set(
             connectionId,
@@ -78,6 +80,7 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
         expect(state.storage.credentials.get(connectionId)).toMatchObject({
           accessToken: winner,
           sealedAppKey: "app",
+          registrationId: "original-pairing",
         });
         expect(state.dpopSigner.proofs.map((proof) => proof.url)).toEqual([
           "http://127.0.0.1:41001/oauth/token",
@@ -86,6 +89,73 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
       }),
       Story.advance("59 minutes"),
       Auth.expectCounts(box, { tokenExchangesDelta: 3 }),
+    );
+  });
+
+  it.effect("retires delayed and queued renewals when the same origin pairs again", () => {
+    const box = Story.Host.define("same-origin", {
+      label: "Desk",
+      httpBaseUrl: "https://desk.example.test",
+      dpopEnabled: true,
+      capabilities: { repositoryIdentity: true, connectionProbe: true, accessTokenRenewal: true },
+    });
+    let first: string | undefined;
+    return Story.make({ name: "replace-direct-registration", hosts: [box] })(
+      Story.Client.pair(box, { pairingCode: "initial" }),
+      Story.Client.awaitConnected(box, { minGeneration: 1 }),
+      Story.do("remember the signed registration", (state) =>
+        Effect.gen(function* () {
+          const auth = (yield* state.currentPrepared(box.environmentId))?.httpAuthorization;
+          if (auth?._tag === "Dpop") first = auth.directConnection?.registrationId;
+        }),
+      ),
+      Story.Client.setEnabled(box, false),
+      Story.Client.setEnabled(box, true),
+      Story.Client.awaitConnected(box, { minGeneration: 2 }),
+      Story.do("pair again while the old exchange holds the credential lock", (state) =>
+        Effect.gen(function* () {
+          const auth = (yield* state.currentPrepared(box.environmentId))?.httpAuthorization;
+          if (auth?._tag !== "Dpop" || auth.directConnection === undefined) {
+            throw new Error("Expected a direct signed connection");
+          }
+          const direct = auth.directConnection;
+          expect(direct.registrationId).toBe(first);
+          const host = state.host(box);
+          const requests = yield* Queue.unbounded<number>();
+          const gate = yield* Deferred.make<void>();
+          host.setTokenExchangeBehavior({ gate, requests });
+          const renewal = yield* state
+            .auth()
+            .authorizeDirectDpopHttp(direct, auth.accessToken)
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Queue.take(requests);
+          const queued = yield* state
+            .auth()
+            .authorizeDirectDpopHttp(direct)
+            .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+          host.setTokenExchangeBehavior(null);
+          yield* state.onboarding().registerPairing({ host: host.httpBaseUrl, pairingCode: "new" });
+          const replacement = state.storage.credentials.get(direct.connectionId);
+          yield* Deferred.succeed(gate, undefined);
+          const results = [yield* Fiber.join(renewal), yield* Fiber.join(queued)];
+          for (const result of results) {
+            expect(result).toMatchObject({
+              _tag: "Failure",
+              failure: { reason: "authentication" },
+            });
+          }
+          expect(first).toBeDefined();
+          expect(replacement).toMatchObject({ registrationId: expect.any(String) });
+          expect(replacement?.registrationId).not.toBe(first);
+          expect(state.storage.credentials.get(direct.connectionId)).toBe(replacement);
+          expect((yield* Effect.flip(state.auth().authorizeDirectDpopHttp(direct))).reason).toBe(
+            "authentication",
+          );
+          expect(
+            host.httpRequests.filter((request) => request.pathname === "/oauth/token"),
+          ).toHaveLength(3);
+        }),
+      ),
     );
   });
 

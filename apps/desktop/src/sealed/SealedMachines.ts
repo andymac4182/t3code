@@ -24,17 +24,18 @@ interface OpenMachine {
 
 interface Registration {
   readonly appKey: string;
+  readonly registrationId: string | undefined;
   readonly direct: readonly string[] | undefined;
   readonly bearerToken: string | undefined;
   readonly enabled: boolean;
 }
 
 // A signed token can rotate while an invite with the saved key is still exchanging its code.
-const registrationChanged = (previous: Registration | undefined, next: Registration) =>
-  previous === undefined ||
+const registrationChanged = (previous: Registration, next: Registration) =>
   previous.appKey !== next.appKey ||
-  previous.bearerToken !== next.bearerToken ||
-  !Equal.equals(previous.direct, next.direct);
+  previous.registrationId !== next.registrationId ||
+  (next.registrationId === undefined &&
+    (previous.bearerToken !== next.bearerToken || !Equal.equals(previous.direct, next.direct)));
 
 interface Machine {
   current: OpenMachine | undefined;
@@ -84,7 +85,14 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     const kept = ticketsOf(tickets, key);
     const slot = inviteSecret === undefined ? "pending" : "link";
     const directOnly = machine.hostname === "";
-    const known = addressesOf(addresses, key, machine.direct, slot === "link", directOnly);
+    const known = addressesOf(
+      addresses,
+      key,
+      machine.direct,
+      slot === "link",
+      directOnly,
+      () => registered?.get(key)?.registrationId,
+    );
     const ready = Promise.withResolvers<SealedGateway>();
     let gateway: SealedGateway | undefined;
     let closed = false;
@@ -279,6 +287,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
           if (enabled || !next.has(key)) {
             next.set(key, {
               appKey: credential.sealedAppKey,
+              registrationId: credential.registrationId,
               direct: profile.sealed.direct,
               bearerToken:
                 credential._tag === "BearerConnectionCredential" ? credential.token : undefined,
@@ -286,28 +295,30 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
             });
           }
         }
-        for (const key of registered?.keys() ?? []) {
+        const prior = registered;
+        registered = next;
+        for (const key of prior?.keys() ?? []) {
           if (!next.has(key)) forget(key);
         }
         for (const [key, saved] of next) {
           const state = machines.get(key);
           if (state === undefined) continue;
-          const previous = registered?.get(key);
+          const previous = prior?.get(key);
           const { appKey } = saved;
-          if (state.pending?.appKey !== appKey) state.pending?.close();
-          if (state.current?.appKey !== appKey) state.current?.close();
+          const replaced = previous !== undefined && registrationChanged(previous, saved);
+          if (replaced || state.pending?.appKey !== appKey) state.pending?.close();
+          if (replaced || state.current?.appKey !== appKey) state.current?.close();
           if (
             !initial &&
             state.link?.appKey === appKey &&
             state.link.owner === owner &&
-            registrationChanged(previous, saved)
+            (previous === undefined || replaced)
           ) {
             state.pending?.close();
             state.link.activate();
           }
           if (!saved.enabled && (previous?.enabled !== false || state.current)) suspend(state);
         }
-        registered = next;
       }),
     ),
     close: Effect.fn("SealedMachines.close")((machine, owner) =>

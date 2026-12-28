@@ -73,6 +73,22 @@ function catalog(appKey: string, target: SealedMachine = machine, enabled = true
   };
 }
 
+function signed(accessToken: string, registrationId?: string, target: SealedMachine = machine) {
+  const document = catalog(saved.appKey, target);
+  return {
+    ...document,
+    credentials: document.credentials.map(({ connectionId }) => ({
+      connectionId,
+      credential: new DpopConnectionCredential({
+        sealedAppKey: saved.appKey,
+        accessToken,
+        expiresAtEpochMs: accessToken === "original" ? 0 : 3_600_000,
+        ...(registrationId === undefined ? {} : { registrationId }),
+      }),
+    })),
+  };
+}
+
 const listen = vi.fn<typeof openSealedGateway>();
 beforeEach(() => {
   listen.mockReset().mockResolvedValue({ port: 49999, open: async () => {}, close: vi.fn() });
@@ -502,42 +518,33 @@ it.effect.each(["disable", "relink"])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("a signed renewal cannot commit a pending invitation with the same app key", () =>
-  Effect.gen(function* () {
-    const { machines, stored } = yield* setup;
-    const signed = (accessToken: string, target: SealedMachine = machine) => {
-      const document = catalog(saved.appKey, target);
-      return {
-        ...document,
-        credentials: document.credentials.map(({ connectionId }) => ({
-          connectionId,
-          credential: new DpopConnectionCredential({
-            sealedAppKey: saved.appKey,
-            accessToken,
-            expiresAtEpochMs: accessToken === "original" ? 0 : 3_600_000,
-          }),
-        })),
-      };
-    };
-    yield* machines.reconcile(signed("original"), true);
-    const current = delayed(41001);
-    current.welcome.resolve();
-    expect(yield* machines.open(saved)).toEqual(accepted(41001));
-    const direct = ["192.168.1.12:7443"];
-    const link = { ...fresh, machine: { ...machine, direct: ["192.168.1.11:7443"] } };
-    const candidate = delayed(41002);
-    candidate.welcome.resolve();
-    expect(yield* machines.open(link)).toEqual(accepted(41002));
-    (yield* candidate.started).addresses.put(direct);
-    yield* machines.reconcile(signed("renewed"));
-    expect(yield* machines.open(saved)).toEqual(accepted(41001));
-    expect(current.close).not.toHaveBeenCalled();
-    expect(stored().addresses).toBeUndefined();
-    yield* machines.reconcile(signed("paired", link.machine));
-    expect(yield* machines.open(saved)).toEqual(accepted(41002));
-    expect(current.close).toHaveBeenCalledTimes(1);
-    expect(stored().addresses).toEqual(direct);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+it.effect.each([true, false])(
+  "only pairing commits a same-key invitation, same address=%s",
+  (sameAddress) =>
+    Effect.gen(function* () {
+      const { machines, stored } = yield* setup;
+      const first = sameAddress ? "first" : undefined;
+      yield* machines.reconcile(signed("original", first), true);
+      const current = delayed(41001);
+      current.welcome.resolve();
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      const direct = ["192.168.1.12:7443"];
+      const link = sameAddress
+        ? fresh
+        : { ...fresh, machine: { ...machine, direct: ["192.168.1.11:7443"] } };
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      expect(yield* machines.open(link)).toEqual(accepted(41002));
+      (yield* candidate.started).addresses.put(direct);
+      yield* machines.reconcile(signed("renewed", first));
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      expect(current.close).not.toHaveBeenCalled();
+      expect(stored().addresses).toBeUndefined();
+      yield* machines.reconcile(signed("paired", sameAddress ? "next" : undefined, link.machine));
+      expect(yield* machines.open(saved)).toEqual(accepted(41002));
+      expect(current.close).toHaveBeenCalledTimes(1);
+      expect(stored().addresses).toEqual(direct);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("abandons an unregistered welcome without losing the incumbent or retry key", () =>
@@ -626,6 +633,30 @@ it.effect("keeps matching learned addresses and gives old unscoped hints a fallb
       );
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([true, false])(
+  "restores direct hints only for their pairing, paired again=%s",
+  (pairedAgain) =>
+    Effect.gen(function* () {
+      const { machines, restart } = yield* setup;
+      const target = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+      const learned = ["192.168.1.11:7443"];
+      const open = { machine: target, appKey: saved.appKey };
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open({ ...open, inviteSecret: "first" });
+      (yield* current.started).addresses.put(learned);
+      yield* machines.reconcile(signed("original", "first", target));
+      const after = yield* restart;
+      yield* after.reconcile(signed("renewed", pairedAgain ? "next" : "first", target), true);
+      const reopened = delayed(41002);
+      reopened.welcome.resolve();
+      yield* after.open(open);
+      expect((yield* reopened.started).addresses.get()).toEqual(
+        pairedAgain ? target.direct : learned,
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("uses the committed direct link when shutdown interrupts the hint write", () =>

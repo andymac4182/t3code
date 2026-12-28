@@ -70,14 +70,18 @@ export interface ConnectionCatalogEntry {
   readonly serverUpdateRequired?: boolean;
 }
 
-/** This app's private key at a machine it reaches over sealed connections. */
-const SealedAppKey = { sealedAppKey: Schema.optionalKey(Schema.String) };
+const PairingFields = {
+  /** This app's private key at a machine it reaches over sealed connections. */
+  sealedAppKey: Schema.optionalKey(Schema.String),
+  /** Local to one pairing, unchanged by token renewal. Older registrations have no ID. */
+  registrationId: Schema.optionalKey(Schema.String),
+};
 
 export class BearerConnectionCredential extends Schema.TaggedClass<BearerConnectionCredential>()(
   "BearerConnectionCredential",
   {
     token: Schema.String,
-    ...SealedAppKey,
+    ...PairingFields,
   },
 ) {}
 
@@ -87,7 +91,7 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   {
     accessToken: Schema.String,
     expiresAtEpochMs: Schema.Number,
-    ...SealedAppKey,
+    ...PairingFields,
   },
 ) {}
 

@@ -16,13 +16,18 @@ type KeptAddresses =
   | {
       readonly fromLink: readonly string[];
       readonly direct: readonly string[];
+      readonly registrationId?: string;
     };
 
 export const readKeptAddresses = (kept: unknown): KeptAddresses => {
   if (typeof kept === "object" && kept !== null && "fromLink" in kept && "direct" in kept) {
     const fromLink = readDirectAddresses(kept.fromLink);
     const direct = readDirectAddresses(kept.direct);
-    return fromLink && direct ? { fromLink, direct } : [];
+    if (!fromLink || !direct) return [];
+    if (!("registrationId" in kept)) return { fromLink, direct };
+    return typeof kept.registrationId === "string"
+      ? { fromLink, direct, registrationId: kept.registrationId }
+      : [];
   }
   return readDirectAddresses(kept) ?? [];
 };
@@ -33,6 +38,7 @@ export const addressesOf = (
   fromLink: readonly string[] = [],
   withInvite = false,
   directOnly = false,
+  registrationId?: () => string | undefined,
 ): KnownAddresses => {
   // A fresh link may be the only way back. After the welcome, the machine's answer wins again.
   let useLink = withInvite && fromLink.length > 0;
@@ -41,11 +47,14 @@ export const addressesOf = (
     if (useLink || saved === undefined) return fromLink;
     // The catalog commits before this best-effort file. A previous link's hints can outlive it.
     if ("fromLink" in saved) {
-      return saved.fromLink.join() === fromLink.join() && saved.direct.length > 0
+      return saved.registrationId === registrationId?.() &&
+        saved.fromLink.join() === fromLink.join() &&
+        saved.direct.length > 0
         ? saved.direct
         : fromLink;
     }
     if (!directOnly) return saved;
+    if (registrationId?.() !== undefined) return fromLink;
     // Old files stored just the list. It may still be the only way back to the machine.
     return readDirectAddresses([...new Set([...fromLink, ...saved])]) ?? fromLink;
   };
@@ -59,7 +68,15 @@ export const addressesOf = (
       const fallback = replace ? fromLink : previous;
       const next = directOnly && addresses.length === 0 ? fallback : addresses;
       const changed = previous.join() !== next.join();
-      if (changed || replace) lists.set(machine, directOnly ? { fromLink, direct: next } : next);
+      if (changed || replace) {
+        const id = registrationId?.();
+        lists.set(
+          machine,
+          directOnly
+            ? { fromLink, direct: next, ...(id === undefined ? {} : { registrationId: id }) }
+            : next,
+        );
+      }
       return changed;
     },
   };

@@ -97,13 +97,12 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly directEndpoint?: { readonly httpBaseUrl: string; readonly wsBaseUrl: string };
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     /** A saved address paired with this device's DPoP key, which renews with the host itself. */
-    readonly authorizeDirectDpop: (input: {
-      readonly expectedEnvironmentId: EnvironmentId;
-      readonly connectionId: string;
-      readonly httpBaseUrl: string;
-      readonly wsBaseUrl: string;
-      readonly sealedMachineKey?: string;
-    }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
+    readonly authorizeDirectDpop: (
+      input: DirectDpopConnection & {
+        readonly expectedEnvironmentId: EnvironmentId;
+        readonly wsBaseUrl: string;
+      },
+    ) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDirectDpopHttp: (
       connection: DirectDpopConnection,
       rejectedAccessToken?: string,
@@ -641,7 +640,11 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       connection.connectionId,
       Effect.gen(function* () {
         const stored = yield* credentials.get(connection.connectionId, connection.sealedMachineKey);
-        if (Option.isNone(stored) || stored.value._tag !== "DpopConnectionCredential") {
+        if (
+          Option.isNone(stored) ||
+          stored.value._tag !== "DpopConnectionCredential" ||
+          stored.value.registrationId !== connection.registrationId
+        ) {
           return yield* credentialMissingError(connection.connectionId);
         }
         const current = stored.value;
@@ -705,6 +708,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       const connection = {
         connectionId: input.connectionId,
         httpBaseUrl: input.httpBaseUrl,
+        ...(input.registrationId === undefined ? {} : { registrationId: input.registrationId }),
         ...(input.sealedMachineKey === undefined
           ? {}
           : { sealedMachineKey: input.sealedMachineKey }),

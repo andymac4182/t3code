@@ -34,6 +34,7 @@ export function renewalConflict(
   if (Equal.equals(original, credential)) return undefined;
   if (
     credential?._tag === "DpopConnectionCredential" &&
+    credential.registrationId === original.registrationId &&
     credential.sealedAppKey === original.sealedAppKey &&
     credential.accessToken !== original.accessToken &&
     credential.expiresAtEpochMs >= original.expiresAtEpochMs
