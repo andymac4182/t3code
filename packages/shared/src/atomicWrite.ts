@@ -34,7 +34,7 @@ const replacedMode = (fs: FileSystem.FileSystem, targetPath: string) =>
 export const writeFileStringAtomically = <E = never, R = never>(input: {
   readonly filePath: string;
   readonly contents: string | Iterable<string>;
-  /** Runs once the new contents are on disk; a failure leaves the target untouched. */
+  /** Validate before each rename attempt, including retries after a Windows file lock. */
   readonly beforeRename?: Effect.Effect<void, E, R>;
 }) =>
   Effect.scoped(
@@ -120,6 +120,7 @@ export const writeFileStringAtomically = <E = never, R = never>(input: {
         yield* Effect.sleep(LOCKED_RENAME_RETRY_DELAY);
         const current = yield* targetVersion;
         if (Option.isNone(current) || current.value.id !== before.value.id) break;
+        if (input.beforeRename !== undefined) yield* input.beforeRename;
         const attempt = yield* Effect.result(fs.rename(tempPath, targetPath));
         if (Result.isSuccess(attempt)) return;
         if (!isWindowsRenameLock(attempt.failure)) return yield* attempt.failure;

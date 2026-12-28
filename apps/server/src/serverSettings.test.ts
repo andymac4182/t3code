@@ -2384,6 +2384,62 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
   );
 
+  it.effect("rechecks the secrets directory before a Windows settings rename retry", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const blocked = yield* Deferred.make<void>();
+      const busy = PlatformError.systemError({
+        _tag: "Busy",
+        module: "FileSystem",
+        method: "rename",
+        cause: { code: "EBUSY" },
+      });
+      let target: string | undefined;
+      let attempts = 0;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        rename: (from, to) =>
+          Effect.suspend(() =>
+            to === target && ++attempts === 1
+              ? Deferred.succeed(blocked, undefined).pipe(Effect.andThen(Effect.fail(busy)))
+              : fs.rename(from, to),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath, secretsDir } = yield* ServerConfig.ServerConfig;
+        const save = (accessToken: string) =>
+          service.updateSettings({ sourceControlHosts: { bitbucket: { accessToken } } });
+        yield* save("previous");
+        const original = yield* fs.readFileString(settingsPath);
+        const name =
+          sourceControlHostSecretName({
+            kind: "bitbucket",
+            field: "accessToken",
+            serverHost: null,
+          }) + ".bin";
+        target = yield* fs.realPath(settingsPath);
+        const writer = yield* save("staged").pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(blocked);
+        const parked = secretsDir + ".old";
+        yield* fs.rename(secretsDir, parked);
+        yield* fs.makeDirectory(secretsDir);
+        yield* fs.writeFileString(path.join(secretsDir, name), "independent");
+        yield* TestClock.adjust("100 millis");
+        assert.equal((yield* Fiber.join(writer))._tag, "Failure");
+        assert.equal(attempts, 1);
+        assert.equal(yield* fs.readFileString(settingsPath), original);
+        assert.equal(yield* fs.readFileString(path.join(parked, name)), "previous");
+        assert.equal(yield* fs.readFileString(path.join(secretsDir, name)), "independent");
+      }).pipe(
+        Effect.provide(layerServerSettingsWithSecrets()),
+        Effect.provideService(FileSystem.FileSystem, racingFs),
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+    }),
+  );
+
   it.effect("rolls back provider secret changes when the settings file commit fails", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
