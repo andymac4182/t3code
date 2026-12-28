@@ -15,6 +15,22 @@ On Linux, **Keep running in tray** needs a desktop with a system tray. Without o
 
 While T3 Code is hidden in the tray, it can still notify you when a thread finishes or needs you. If notifications are off, choose **Turn on notifications** next to the setting.
 
+### Pair a desktop with end-to-end encryption
+
+This experimental option is off by default. It requires a running T3 Connect host with a compatible relay connector and a desktop app that supports encrypted pairing.
+
+1. On the host, run `t3 connect encryption set on`. This keeps regular connections available for your other devices.
+2. Run `t3 connect encryption link` on the host. Keep the link private. Anyone with it can use it once within ten minutes.
+3. In the other desktop app, choose **Add environment** and paste the link. Run `t3 connect encryption devices` on the host to check the paired device.
+
+To require encryption for T3 Connect, run `t3 connect encryption set only`. Check that your devices can use encrypted connections first. To remove one device, run `t3 connect encryption remove <id>` with the ID from `devices`.
+
+#### Allow a direct connection on request
+
+The encrypted connection can use the relay. To try a direct connection, run `t3 connect encryption listen ask` on the host and start the connecting desktop app with `T3CODE_SEALED_DIRECT_ON_REQUEST=1` in its environment. This lets the desktop share its local network addresses with the host to find a route.
+
+Run `t3 connect encryption listen off` to stop offering direct connections. Remove the environment variable and restart the desktop app to stop requesting them. To turn off encrypted connections, run `t3 connect encryption set off` on the host.
+
 ### Add a machine without signing in on it
 
 On the machine you want to add, run this command with a verified email address on your T3 account. Check the address carefully. Whoever owns it can approve the request and control this machine.
