@@ -79,6 +79,7 @@ export interface SealedConnectionOptions {
   readonly onSilence?: () => void;
   readonly signal?: AbortSignal;
   readonly requestDirect?: () => DirectRequest;
+  readonly needsWebSockets?: boolean;
 }
 
 export const generateAppKey = (): string =>
@@ -460,12 +461,8 @@ async function openOnce(
     const welcomed = new Promise<MachineAbilities>((resolve, reject) => {
       settle = (said) => (said instanceof SealedConnectionError ? reject(said) : resolve(said));
     });
-    if (way.direct === undefined)
-      welcomed.then(
-        () => clearTimeout(timer),
-        () => clearTimeout(timer),
-      );
-    welcomed.catch(() => undefined);
+    const clear = () => clearTimeout(timer);
+    if (way.direct === undefined) welcomed.then(clear, clear);
     socket.write(hello(options, exported, asked?.network.here));
     http = openHttp(
       new AfterWelcome(socket, settle),
@@ -473,7 +470,7 @@ async function openOnce(
       way.direct === undefined ? undefined : options.onSilence,
     );
     if (way.direct !== undefined) {
-      await admitted(http);
+      await Promise.all([welcomed, admitted(http, options.needsWebSockets)]);
       check();
       clearTimeout(timer);
     }
@@ -491,13 +488,19 @@ async function openOnce(
 }
 
 /** Welcome precedes the machine's capacity check. Only an admitted peer speaks HTTP/2. */
-function admitted(http: NodeHttp2.ClientHttp2Session) {
+function admitted(http: NodeHttp2.ClientHttp2Session, needsWebSockets = false) {
   return new Promise<void>((resolve, reject) => {
     const fail = () => reject(new SealedConnectionError("unreachable"));
     http.once("close", fail);
     http.once("goaway", fail);
     http.once("remoteSettings", (settings) => {
-      if (http.closed || http.destroyed || settings.maxConcurrentStreams === 0) return fail();
+      if (
+        http.closed ||
+        http.destroyed ||
+        settings.maxConcurrentStreams === 0 ||
+        (needsWebSockets && !settings.enableConnectProtocol)
+      )
+        return fail();
       http.ping((error) => {
         if (error || http.closed || http.destroyed) return fail();
         http.off("close", fail);

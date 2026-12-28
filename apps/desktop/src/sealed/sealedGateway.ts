@@ -14,7 +14,6 @@ import {
   openSealedConnection,
   SealedConnectionError,
   type MachineAbilities,
-  type SealedConnection,
   type SealedConnectionOptions,
 } from "./sealedConnection.ts";
 import { openBestWay, openDirectWay, type DirectAddress, type Way } from "./sealedWays.ts";
@@ -95,6 +94,7 @@ export async function openSealedGateway(
   const lifetime = new AbortController();
   let sent = 0;
   let learned = 0;
+  let askedOn: Network | undefined;
   // An invite works once, so only the first connection may carry it.
   let { invite } = options;
   const lanes = new Map<Lane, Promise<Way>>();
@@ -118,17 +118,23 @@ export async function openSealedGateway(
   let serverFirstUntil = 0;
   const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
 
-  const requestDirect = () => ({
-    network: watch.read(),
-    order: ++sent,
-    expiresAt: Date.now() + OFFER_MS,
-  });
+  const requestDirect = () => {
+    askedOn = watch.read();
+    return { network: askedOn, order: ++sent, expiresAt: Date.now() + OFFER_MS };
+  };
 
-  const known = (signal = lifetime.signal) => {
-    const { invite: _spent, ...others } = options;
+  const known = (lane: Lane, signal = lifetime.signal) => {
     const onSilence = () => (serverFirstUntil = Date.now() + SERVER_FIRST_MS);
-    const rest = { ...others, onSilence, signal, ...(onRequest ? { requestDirect } : {}) };
-    return invite === undefined ? rest : { ...rest, invite };
+    return {
+      machine: options.machine,
+      appKey: options.appKey,
+      ...(options.tickets ? { tickets: options.tickets } : {}),
+      ...(invite ? { invite } : {}),
+      onSilence,
+      signal,
+      needsWebSockets: lane === "sockets",
+      ...(onRequest ? { requestDirect } : {}),
+    };
   };
 
   const forgetOffer = () => {
@@ -166,17 +172,25 @@ export async function openSealedGateway(
   };
 
   /** Whether the machine named a way that this app did not know. */
-  const learn = (said: MachineAbilities, { asked }: SealedConnection, direct: boolean): boolean => {
-    if (closed) return false;
+  const learn = (
+    said: MachineAbilities,
+    { connection: { asked }, direct, offerCurrent }: Way,
+  ): boolean => {
+    if (closed || offerCurrent?.() === false) return false;
     if (asked) {
       if (asked.order < learned || asked.expiresAt <= Date.now() || watch.read() !== asked.network)
         return false;
       learned = asked.order;
     }
     options.tickets?.put(said.tickets);
+    // A temporary listener can repeat its own address even without the relay's passing flag.
+    if (offerCurrent) return false;
     if (said.passing) {
       if (!asked || !said.direct) return false;
-      const same = passing?.network === asked.network && passing.at.join() === said.direct.join();
+      const same =
+        passing?.network === asked.network &&
+        passing.expiresAt > Date.now() &&
+        passing.at.join() === said.direct.join();
       if (!same) forgetOffer();
       if (said.direct.length === 0) return false;
       passing ??= {
@@ -194,36 +208,34 @@ export async function openSealedGateway(
     return said.direct !== undefined && addresses.put(said.direct) && !direct;
   };
 
-  /** Let `way` serve what `lane` asks for from now on, for as long as it is open. */
-  const use = (lane: Lane, opening: Promise<Way>) => {
+  const forget = (lane: Lane, opening: Promise<Way>) => {
+    if (lanes.get(lane) === opening) lanes.delete(lane);
+  };
+
+  /** Check and install together so a stale candidate never retires a live lane. */
+  const use = (lane: Lane, opening: Promise<Way>, way: Way) => {
+    const { http, welcomed } = way.connection;
+    if (closed || http.destroyed || http.closed || way.offerCurrent?.() === false) {
+      http.destroy();
+      return false;
+    }
     lanes.set(lane, opening);
-    const forget = () => {
-      if (lanes.get(lane) === opening) lanes.delete(lane);
-    };
-    opening.then(({ connection, direct, current }) => {
-      const { http, welcomed } = connection;
-      if (closed || http.destroyed || http.closed || current?.() === false) {
-        forget();
-        http.destroy();
-        return;
-      }
-      welcomed.then(
-        (said) => {
-          if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
-          invite = undefined;
-          if (said.unpacks) unpacking.add(http);
-          if (learn(said, connection, direct)) void lookForDirect();
-        },
-        () => undefined,
-      );
-      sessions.set(http, new Set());
-      http.once("close", () => {
-        sessions.delete(http);
-        forget();
-      });
-      http.once("goaway", forget);
-    }, forget);
-    return opening;
+    welcomed.then(
+      (said) => {
+        if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
+        invite = undefined;
+        if (said.unpacks) unpacking.add(http);
+        if (learn(said, way)) void lookForDirect();
+      },
+      () => undefined,
+    );
+    sessions.set(http, new Set());
+    http.once("close", () => {
+      sessions.delete(http);
+      forget(lane, opening);
+    });
+    http.once("goaway", () => forget(lane, opening));
+    return true;
   };
 
   const request: Request = (http, headers, endStream) => {
@@ -244,17 +256,8 @@ export async function openSealedGateway(
   const improve = (lane: Lane, current: Promise<Way>, better: Way) => {
     current.then(
       (old) => {
-        const next = better.connection.http;
-        if (
-          closed ||
-          lanes.get(lane) !== current ||
-          old.direct ||
-          next.closed ||
-          next.destroyed ||
-          better.current?.() === false
-        )
-          return next.destroy();
-        void use(lane, Promise.resolve(better));
+        if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
+        if (!use(lane, Promise.resolve(better), better)) return;
         // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
         const { http } = old.connection;
         retired.add(http);
@@ -268,15 +271,17 @@ export async function openSealedGateway(
     if (closed) return Promise.reject(new SealedConnectionError("unreachable"));
     const current = lanes.get(lane);
     if (current !== undefined) return current;
-    const opening = use(
-      lane,
-      openBestWay(
-        known(),
-        directAddresses,
-        (better) => improve(lane, opening, better),
-        serverFirst(),
-      ),
-    );
+    const opening = openBestWay(
+      known(lane),
+      directAddresses,
+      (better) => improve(lane, opening, better),
+      serverFirst(),
+    ).then((way) => {
+      if (!use(lane, opening, way)) throw new SealedConnectionError("unreachable");
+      return way;
+    });
+    lanes.set(lane, opening);
+    opening.catch(() => forget(lane, opening));
     // A window that comes back wants both, and two at once cost no more time than one.
     if (invite === undefined)
       void open(lane === "sockets" ? "requests" : "sockets").catch(() => {});
@@ -308,7 +313,7 @@ export async function openSealedGateway(
           serverFirst()
         )
           return;
-        const better = await openDirectWay(known(), directAddresses()).catch(() => undefined);
+        const better = await openDirectWay(known(lane), directAddresses()).catch(() => undefined);
         if (better !== undefined) improve(lane, opening, better);
       }),
     );
@@ -326,13 +331,13 @@ export async function openSealedGateway(
       lanes.get("requests") !== opening
     )
       return;
-    const discovery = await openSealedConnection(known(network.signal));
+    const discovery = await openSealedConnection(known("requests", network.signal));
     try {
       const said = await discovery.welcomed;
       if (
         !network.signal.aborted &&
         lanes.get("requests") === opening &&
-        learn(said, discovery, false)
+        learn(said, { connection: discovery, direct: false })
       )
         void lookForDirect();
     } finally {
@@ -340,18 +345,20 @@ export async function openSealedGateway(
     }
   };
 
-  const watch = watchNetwork((network) => {
+  const onNetworkChange = (network: Network) => {
     // Another network, or the same after a while, has others on it.
     serverFirstUntil = 0;
     if (passing?.network !== network) forgetOffer();
     for (const http of sessions.keys()) {
-      if (http.destroyed) continue;
+      if (http.closed || http.destroyed) continue;
       const late = setTimeout(() => http.destroy(), STILL_THERE_MS);
       http.ping(() => clearTimeout(late));
     }
-    if (directAddresses().length > 0) void lookForDirect();
-    else if (onRequest) askForDirect(network).catch(() => undefined);
-  });
+    // A hello between polls can already have started the direct connections on this visit.
+    if (passing?.network === network) return;
+    if (addresses.get().length > 0) void lookForDirect();
+    else if (onRequest && askedOn !== network) askForDirect(network).catch(() => undefined);
+  };
 
   const server = NodeHttp.createServer({ requestTimeout: 0 });
   // The address the app asked for: the machine checks its signed requests against it.
@@ -426,7 +433,11 @@ export async function openSealedGateway(
     session("requests").then(send).catch(failed);
   });
 
+  // closeAllConnections excludes sockets that have started an upgrade.
+  const upgrades = new Set<NodeNet.Socket>();
   server.on("upgrade", (asked, socket: NodeNet.Socket, head: Buffer) => {
+    upgrades.add(socket);
+    socket.once("close", () => upgrades.delete(socket));
     socket.on("error", () => socket.destroy());
     socket.setNoDelay(true);
     const key = asked.headers["sec-websocket-key"];
@@ -444,12 +455,14 @@ export async function openSealedGateway(
     server.listen(0, "127.0.0.1", resolve);
   });
 
+  const watch = watchNetwork(onNetworkChange);
   return {
     port: (server.address() as NodeNet.AddressInfo).port,
     open: async () => {
       await (
         await open("requests")
       ).connection.welcomed;
+      if (closed) throw new SealedConnectionError("unreachable");
     },
     close: () => {
       if (closed) return;
@@ -460,6 +473,7 @@ export async function openSealedGateway(
       lanes.clear();
       server.close();
       server.closeAllConnections();
+      for (const socket of upgrades) socket.destroy();
       for (const http of sessions.keys()) http.destroy();
     },
   };

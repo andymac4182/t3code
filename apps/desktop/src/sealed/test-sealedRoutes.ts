@@ -132,10 +132,8 @@ async function peer(t: NodeTest.TestContext, route: "relay" | "direct") {
           inside.push(packet.subarray(end));
           packet = undefined;
         });
-        tls.once("close", () => {
-          inside.destroy();
-          reject(new Error("closed before hello"));
-        });
+        tls.once("close", () => inside.destroy());
+        webSocket.once("close", () => reject(new Error("closed before hello")));
       });
       const welcome = (fields: object = {}) => {
         const body = Buffer.from(JSON.stringify({ answer: "welcome", ...fields }));
@@ -149,7 +147,9 @@ async function peer(t: NodeTest.TestContext, route: "relay" | "direct") {
         session.on("stream", (stream, headers) => {
           stream.on("error", () => undefined);
           stream.respond({ ":status": 200 });
-          stream.end(route + headers[":path"]);
+          if (headers[":protocol"] === "websocket") {
+            stream.write(Buffer.concat([Buffer.of(0x81, route.length), Buffer.from(route)]));
+          } else stream.end(route + headers[":path"]);
         });
         return session;
       };
@@ -537,3 +537,121 @@ for (const change of ["expiry", "network change"]) {
     },
   );
 }
+
+NodeTest.test("a direct-only pairing still reports a refused invitation", async (t) => {
+  setup(t);
+  const direct = await peer(t, "direct");
+  const app = await client(t, "", true, [direct.address]);
+  const opening = app.open();
+  const lane = await direct.connect();
+  lane.welcome({ answer: "refused", why: "invite_invalid" });
+  await NodeAssert.rejects(opening, { failure: "link-invalid" });
+});
+
+NodeTest.test("a temporary direct welcome cannot replace the configured addresses", async (t) => {
+  setup(t, "1");
+  const relay = await peer(t, "relay");
+  const fixed = await peer(t, "direct");
+  const temp = await peer(t, "direct");
+  const app = await client(t, relay.address, true, [fixed.address]);
+  const opening = app.open();
+  (await fixed.next()).drop();
+  const lane = await relay.connect();
+  lane.welcome({ passing: true, direct: [temp.address] });
+  lane.admit();
+  await opening;
+  const better = await temp.connect();
+  better.welcome({ direct: [temp.address] });
+  better.admit();
+  await lane.closed;
+  NodeAssert.equal(await app.ask(), "direct/read");
+  NodeAssert.deepEqual(app.addresses.get(), [fixed.address]);
+});
+
+NodeTest.test(
+  "an HTTP-only direct peer cannot displace a relay that carries WebSockets",
+  async (t) => {
+    setup(t, "1");
+    const relay = await peer(t, "relay");
+    const direct = await peer(t, "direct");
+    const app = await client(t, relay.address, false);
+    const opening = app.open();
+    const lanes = [await relay.connect(), await relay.connect()];
+    for (const lane of lanes) {
+      lane.welcome({ direct: [direct.address], passing: true });
+      lane.admit();
+    }
+    await opening;
+    const candidates = [await direct.connect(), await direct.connect()];
+    for (const candidate of candidates) {
+      candidate.welcome();
+      candidate.admit({ enableConnectProtocol: false });
+    }
+    await Promise.race(lanes.map((lane) => lane.closed));
+    await Promise.race(candidates.map((candidate) => candidate.closed));
+    NodeAssert.equal(await app.ask(), "direct/read");
+    const socket = new NodeWS.WebSocket(`ws://127.0.0.1:${app.port}/socket`, {
+      perMessageDeflate: false,
+    });
+    try {
+      const [message] = await NodeEvents.EventEmitter.once(socket, "message");
+      NodeAssert.equal(String(message), "relay");
+    } finally {
+      socket.terminate();
+    }
+    NodeAssert.equal(relay.attempts(), 2);
+  },
+);
+
+NodeTest.test("closing invalidates a pending open of an existing session", async (t) => {
+  setup(t);
+  const relay = await peer(t, "relay");
+  const app = await client(t, relay.address);
+  const opening = app.open();
+  const lane = await relay.connect();
+  lane.welcome();
+  lane.admit();
+  await opening;
+  const reopened = app.open();
+  app.close();
+  await NodeAssert.rejects(reopened, { failure: "unreachable" });
+  await lane.closed;
+});
+
+NodeTest.test(
+  "a network change during a direct handshake stops it before hello even between polls",
+  async (t) => {
+    const network = setup(t, "1");
+    const relay = await peer(t, "relay");
+    const direct = await peer(t, "direct");
+    const app = await client(t, relay.address);
+    const opening = app.open();
+    const lane = await relay.connect();
+    lane.welcome({ direct: [direct.address], passing: true });
+    lane.admit();
+    await opening;
+    const pending = await direct.next();
+    network.addresses = [B];
+    await NodeAssert.rejects(pending.accept(), /closed before hello/);
+    NodeAssert.equal(await app.ask(), "relay/read");
+    NodeAssert.equal(relay.attempts(), 1);
+  },
+);
+
+NodeTest.test("only the newest reply may update routes on the same network", async (t) => {
+  setup(t, "1");
+  const relay = await peer(t, "relay");
+  const stale = await peer(t, "direct");
+  const app = await client(t, relay.address, false);
+  const opening = app.open();
+  const first = await relay.connect();
+  const second = await relay.connect();
+  second.welcome({ tickets: ["b".repeat(22)] });
+  await NodeEvents.EventEmitter.once(second.admit(), "localSettings");
+  first.welcome({ direct: [stale.address], tickets: ["a".repeat(22)] });
+  await NodeEvents.EventEmitter.once(first.admit(), "localSettings");
+  await opening;
+  NodeAssert.deepEqual(app.tickets, ["b".repeat(22)]);
+  NodeAssert.deepEqual(app.addresses.get(), []);
+  NodeAssert.equal(stale.attempts(), 0);
+});
