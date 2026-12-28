@@ -1674,23 +1674,13 @@ const make = Effect.gen(function* () {
         ? migrateLegacySourceControlSettings(folded, legacySourceControl)
         : undefined;
     if (sourceControlMigration && sourceControlMigration.secretMoves.length > 0) {
-      const locked = yield* lockForMigration;
-      const { store } = yield* locked.secrets;
-      // Even an unrelated rewrite would discard the legacy fields needed to retry a failed copy.
-      const changes: SecretChange[] = [];
-      for (const move of sourceControlMigration.secretMoves) {
-        const secret = yield* store
-          .get(move.from)
-          .pipe(
-            Effect.mapError(
-              (cause) => new ServerSettingsError({ settingsPath, operation: "read-secret", cause }),
-            ),
-          );
-        if (Option.isSome(secret)) {
-          changes.push({ kind: "write", secretName: move.to, value: secret.value });
-        }
-      }
-      yield* stage(changes);
+      yield* stage(
+        sourceControlMigration.secretMoves.map(({ from, to }) => ({
+          kind: "copy",
+          secretName: to,
+          from,
+        })),
+      );
     }
     const migrated = settingsFileTrusted
       ? yield* moveInlineSettingsSecrets(
@@ -1837,7 +1827,7 @@ const make = Effect.gen(function* () {
     readonly environmentVariable?: string;
   } & (
     | { readonly kind: "write"; readonly value: Uint8Array }
-    // A renamed MCP server or variable: the value moves to the new name.
+    // A renamed MCP variable or a redacted legacy field.
     | { readonly kind: "copy"; readonly from: string }
     | { readonly kind: "remove"; readonly operation: "remove-secret" | "remove-stale-secret" }
   );
@@ -2010,18 +2000,22 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    const apply = (copied: ReadonlyMap<string, Option.Option<Uint8Array>>) =>
+    // Resolve the whole batch before its first mutation. A missing source might
+    // only be a directory in transit, and a rename may also remove the old name.
+    const resolveCopy = Effect.fnUntraced(function* (change: SecretChange) {
+      if (change.kind !== "copy") return change;
+      const value = yield* Effect.fromOption(
+        yield* readSecret(change, change.from),
+        () => new ServerSettingsError({ settingsPath, operation: "read-secret" }),
+      );
+      return { kind: "write", secretName: change.secretName, value } as const;
+    });
+    const apply = (resolved: ReadonlyArray<Exclude<SecretChange, { kind: "copy" }>>) =>
       Effect.forEach(
-        changes,
+        resolved,
         (change) =>
           Effect.gen(function* () {
-            let value: Uint8Array | undefined;
-            if (change.kind === "write") value = change.value;
-            if (change.kind === "copy") {
-              const source = copied.get(change.secretName) ?? Option.none();
-              // With nothing to copy, the target is removed: its value belongs to the replaced config.
-              if (Option.isSome(source)) value = source.value;
-            }
+            const value = change.kind === "write" ? change.value : undefined;
             const previousValue = yield* readSecret(change, change.secretName);
             yield* checkOriginal.pipe(Effect.mapError(writeFailure));
             // A store operation may mutate before reporting an error (for example chmod after rename).
@@ -2035,12 +2029,7 @@ const make = Effect.gen(function* () {
                 (cause) =>
                   new ServerSettingsError({
                     settingsPath,
-                    operation:
-                      change.kind === "remove"
-                        ? change.operation
-                        : value === undefined
-                          ? "remove-secret"
-                          : "write-secret",
+                    operation: change.kind === "remove" ? change.operation : "write-secret",
                     providerInstanceId: change.providerInstanceId,
                     environmentVariable: change.environmentVariable,
                     cause,
@@ -2050,16 +2039,8 @@ const make = Effect.gen(function* () {
           }),
         { discard: true },
       );
-    // Every copy reads its source before anything is written or removed, so a
-    // rename that swaps two names, or drops the old one, still moves both values.
-    return Effect.forEach(
-      changes.filter((change) => change.kind === "copy"),
-      (change) =>
-        readSecret(change, change.from).pipe(
-          Effect.map((source) => [change.secretName, source] as const),
-        ),
-    ).pipe(
-      Effect.flatMap((sources) => apply(new Map(sources))),
+    return Effect.forEach(changes, resolveCopy).pipe(
+      Effect.flatMap(apply),
       Effect.tapError(() => rollback),
       Effect.as(rollback),
     );

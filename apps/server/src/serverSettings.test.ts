@@ -1841,6 +1841,72 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("keeps both MCP values when a rename temporarily loses its copy source", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      let source: string | undefined;
+      let reads = 0;
+      const racingFs = FileSystem.FileSystem.of({
+        ...fs,
+        readFile: (file) =>
+          Effect.gen(function* () {
+            // The load sees the reference. Only the subsequent copy loses its directory.
+            if (file !== source || ++reads !== 2) return yield* fs.readFile(file);
+            const directory = path.dirname(file);
+            const parked = directory + ".parked";
+            yield* fs.rename(directory, parked);
+            return yield* fs
+              .readFile(file)
+              .pipe(Effect.ensuring(fs.rename(parked, directory).pipe(Effect.orDie)));
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath, secretsDir } = yield* ServerConfig.ServerConfig;
+        const server = (value: string) => ({
+          enabled: true,
+          transport: {
+            type: "stdio" as const,
+            command: "fixture",
+            args: [],
+            env: [
+              {
+                name: "TOKEN",
+                value,
+                sensitive: true,
+                ...(value
+                  ? {}
+                  : { valueRedacted: true, storedAs: { server: "from", variable: "TOKEN" } }),
+              },
+            ],
+          },
+        });
+        yield* service.updateSettings({
+          mcpServers: { from: server("original"), to: server("existing") },
+        });
+        const original = yield* fs.readFileString(settingsPath);
+        for (const name of yield* fs.readDirectory(secretsDir)) {
+          const file = path.join(secretsDir, name);
+          if ((yield* fs.readFileString(file)) === "original") source = file;
+        }
+        const rename = service.updateSettings({ mcpServers: { from: null, to: server("") } });
+        assert.equal((yield* Effect.flip(rename)).operation, "read-secret");
+        assert.equal(reads, 2);
+        assert.equal(yield* fs.readFileString(settingsPath), original);
+        const values = yield* Effect.forEach(yield* fs.readDirectory(secretsDir), (name) =>
+          fs.readFileString(path.join(secretsDir, name)),
+        );
+        assert.sameMembers(values, ["original", "existing"]);
+        const saved = (yield* rename).mcpServers.to?.transport;
+        assert.equal(saved?.type === "stdio" ? saved.env[0]?.value : undefined, "original");
+      }).pipe(
+        Effect.provide(layerServerSettingsWithSecrets()),
+        Effect.provideService(FileSystem.FileSystem, racingFs),
+      );
+    }),
+  );
+
   it.effect("sets one MCP server in a project's overrides and keeps the rest of the entry", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
@@ -2051,16 +2117,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isTrue(Option.isNone(yield* secrets.get("bitbucket-access-token")));
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
-  it.effect.each(["read-secret", "write-secret"] as const)(
+  it.effect.each(["read-secret", "write-secret", "missing-source"] as const)(
     "keeps the original document after a failed legacy secret copy (%s)",
-    (operation) =>
+    (failure) =>
       Effect.gen(function* () {
+        const operation = failure === "missing-source" ? "read-secret" : failure;
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const name = (field: string) =>
           sourceControlHostSecretName({ kind: "bitbucket", field, serverHost: null });
         const denied = PlatformError.systemError({
-          _tag: "PermissionDenied",
+          _tag: failure === "missing-source" ? "NotFound" : "PermissionDenied",
           module: "FileSystem",
           method: operation === "read-secret" ? "readFile" : "rename",
         });
