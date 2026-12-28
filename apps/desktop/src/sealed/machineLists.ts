@@ -6,12 +6,12 @@ import * as NodePath from "node:path";
  * A few words about each machine that outlast the app. An app without them still works, so a file
  * that cannot be used is no error.
  */
-export class MachineLists {
+export class MachineLists<Value = readonly string[]> {
   readonly #path: string;
-  readonly #machines = new Map<string, string[]>();
+  readonly #machines = new Map<string, Value>();
 
   /** `read` leaves out whatever does not belong into the file. */
-  constructor(path: string, read: (kept: unknown) => string[]) {
+  constructor(path: string, read: (kept: unknown) => Value) {
     this.#path = path;
     try {
       const kept: unknown = JSON.parse(NodeFS.readFileSync(path, "utf8"));
@@ -22,11 +22,11 @@ export class MachineLists {
     }
   }
 
-  get(machine: string): readonly string[] | undefined {
+  get(machine: string): Value | undefined {
     return this.#machines.get(machine);
   }
 
-  set(machine: string, list: string[]) {
+  set(machine: string, list: Value) {
     this.#machines.set(machine, list);
     this.#save();
   }

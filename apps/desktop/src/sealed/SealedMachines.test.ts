@@ -113,17 +113,23 @@ const setup = Effect.gen(function* () {
   const active = yield* start;
   return {
     ...active,
+    keepLegacy: (target: SealedMachine, hints: string[]) =>
+      new MachineLists(path.join(stateDir, "sealed-addresses.json"), readKeptAddresses).set(
+        `${target.hostname}/${target.key}`,
+        hints,
+      ),
     restart: active.shutdown.pipe(
       Effect.andThen(start),
       Effect.map((next) => next.machines),
     ),
     stored: (target: SealedMachine = machine) => {
       const id = `${target.hostname}/${target.key}`;
+      const addresses = new MachineLists(
+        path.join(stateDir, "sealed-addresses.json"),
+        readKeptAddresses,
+      ).get(id);
       return {
-        addresses: new MachineLists(
-          path.join(stateDir, "sealed-addresses.json"),
-          readKeptAddresses,
-        ).get(id),
+        addresses: addresses && "fromLink" in addresses ? addresses.direct : addresses,
         tickets: new MachineLists(path.join(stateDir, "sealed-tickets.json"), readTickets).get(id),
       };
     },
@@ -410,6 +416,57 @@ it.effect(
       options.addresses.put(moved);
       expect(stored(next).addresses).toEqual(moved);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps matching learned addresses and gives old unscoped hints a fallback", () =>
+  Effect.gen(function* () {
+    const direct = ["192.168.1.10:7443"];
+    const learned = ["192.168.1.11:7443"];
+    const old = { ...machine, hostname: "", direct };
+    for (const legacy of [false, true]) {
+      const { machines, restart, keepLegacy } = yield* setup;
+      if (legacy) {
+        keepLegacy(old, learned);
+      } else {
+        const current = delayed(41001);
+        current.welcome.resolve();
+        yield* machines.open({ machine: old, appKey: "old" });
+        (yield* current.started).addresses.put(learned);
+      }
+      const after = yield* restart;
+      yield* after.reconcile(catalog("old", old), true);
+      const reopened = delayed(41002);
+      reopened.welcome.resolve();
+      yield* after.open({ machine: old, appKey: "old" });
+      expect((yield* reopened.started).addresses.get()).toEqual(
+        legacy ? [...direct, ...learned] : learned,
+      );
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("uses the committed direct link when shutdown interrupts the hint write", () =>
+  Effect.gen(function* () {
+    const { machines, stored, restart } = yield* setup;
+    const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+    const moved = { ...old, direct: ["192.168.1.12:7443"] };
+    const learned = ["192.168.1.11:7443"];
+    yield* machines.reconcile(catalog("old", old), true);
+    const current = delayed(41001);
+    current.welcome.resolve();
+    yield* machines.open({ machine: old, appKey: "old" });
+    (yield* current.started).addresses.put(learned);
+    yield* machines.open({ machine: moved, appKey: "new", inviteSecret: "replace" });
+    expect(stored(old).addresses).toEqual(learned);
+
+    // The new catalog reached disk, but the process stopped before updating the hint file.
+    const after = yield* restart;
+    yield* after.reconcile(catalog("new", moved), true);
+    const reopened = delayed(41002);
+    reopened.welcome.resolve();
+    yield* after.open({ machine: moved, appKey: "new" });
+    expect((yield* reopened.started).addresses.get()).toEqual(moved.direct);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
