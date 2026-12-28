@@ -66,7 +66,7 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { acquireSettingsFileLock, SettingsFileLockError } from "./settingsFileLock.ts";
-import { watchDirectoryPath, watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
+import { watchDirectoryPath } from "./watchDirectoryReplacements.ts";
 import {
   readSecretFieldValues,
   sourceControlHostSecretName,
@@ -2065,10 +2065,14 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const watchLinkTargetChanges = (linkTargetPath: string, ready: Deferred.Deferred<void>) =>
-    watchDirectoryReplacements(
-      (parentReady) => watchFileChanges(pathService.dirname(linkTargetPath), parentReady),
-      watchRegisteredFile(linkTargetPath, ready),
+  const watchSettingsFile = (filePath: string, ready: Deferred.Deferred<void>) =>
+    watchDirectoryPath(
+      pathService.dirname(filePath),
+      watchRegisteredFile(filePath, ready),
+      Effect.succeed(false),
+    ).pipe(
+      Stream.provideService(FileSystem.FileSystem, fs),
+      Stream.provideService(Path.Path, pathService),
     );
 
   const startWatcher = Effect.gen(function* () {
@@ -2108,15 +2112,10 @@ const make = Effect.gen(function* () {
     const settingsReady = yield* Deferred.make<void>();
     const linkTargetReady = yield* Deferred.make<void>();
     yield* Effect.gen(function* () {
-      const [settingsEvents, resolveEvents] = yield* watchDirectoryPath(
-        settingsDir,
-        watchRegisteredFile(settingsPath, settingsReady),
-        Effect.succeed(false),
-      ).pipe(
-        Stream.provideService(FileSystem.FileSystem, fs),
-        Stream.provideService(Path.Path, pathService),
-        Stream.broadcastN({ n: 2, capacity: 1, strategy: "sliding" }),
-      );
+      const [settingsEvents, resolveEvents] = yield* watchSettingsFile(
+        settingsPath,
+        settingsReady,
+      ).pipe(Stream.broadcastN({ n: 2, capacity: 1, strategy: "sliding" }));
       // Buffer settings path changes while resolving the first target.
       const linkTargetEvents = Stream.fromEffect(
         Deferred.await(settingsReady).pipe(Effect.andThen(watchLinkTarget)),
@@ -2127,7 +2126,7 @@ const make = Effect.gen(function* () {
           Option.match({
             onNone: () =>
               Stream.fromEffect(Deferred.succeed(linkTargetReady, undefined)).pipe(Stream.drain),
-            onSome: (linkTargetPath) => watchLinkTargetChanges(linkTargetPath, linkTargetReady),
+            onSome: (linkTargetPath) => watchSettingsFile(linkTargetPath, linkTargetReady),
           }),
         ),
       );

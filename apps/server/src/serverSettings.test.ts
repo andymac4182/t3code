@@ -2979,9 +2979,6 @@ const checkRestoredSettingsWatch = (settingsEvent: "none" | "early") =>
                     yield* Deferred.await(allowRegistration);
                   }
                   options?.onReady?.();
-                  if (directory === dotfiles) {
-                    return eventWhen(replaced, { _tag: "Create", path: "active" });
-                  }
                   // A native event for the settings symlink can otherwise race the target reload.
                   if (directory !== active && settingsEvent === "early") {
                     return eventWhen(settingsUpdated, { _tag: "Update", path: "settings.json" });
