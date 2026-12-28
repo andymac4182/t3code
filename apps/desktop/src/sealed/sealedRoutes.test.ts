@@ -324,14 +324,21 @@ it.each(["expiry", "network change"])(
   },
 );
 
-it("a direct-only pairing still reports a refused invitation", async () => {
+it.each([
+  { pairing: true, why: "invite_invalid", failure: "link-invalid" },
+  { pairing: false, why: "not_approved", failure: "not-approved" },
+])("a direct-only refusal preserves $failure", async ({ pairing, why, failure }) => {
   setup();
   const direct = await peer("direct");
-  const app = await client("", true, [direct.address]);
-  const opening = app.open();
-  const lane = await direct.connect();
-  lane.welcome({ answer: "refused", why: "invite_invalid" });
-  await NodeAssert.rejects(opening, { failure: "link-invalid" });
+  const app = await client("", pairing, [direct.address]);
+  const refused = NodeAssert.rejects(app.open(), { failure });
+  for (let i = 0; i < (pairing ? 1 : 2); i++) {
+    const lane = await direct.connect();
+    NodeAssert.equal("invite" in lane.hello, pairing);
+    lane.welcome({ answer: "refused", why });
+  }
+  await refused;
+  NodeAssert.deepEqual(direct.submitted, []);
 });
 
 it("a temporary direct welcome cannot replace the configured addresses", async () => {
@@ -728,6 +735,41 @@ it("an upgrade waiting on relay SETTINGS submits CONNECT once on the promoted la
   NodeAssert.deepEqual(relay.submitted, []);
   NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket"]);
   NodeAssert.equal(relay.attempts(), 2);
+});
+
+it("a CONNECT already submitted on the relay is not repeated after promotion", async () => {
+  setup("1");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address);
+  const requests = await app.pair(relay);
+  const upgradeAttempt = upgrade(app.port);
+  const sockets = await relay.connect();
+  const submitted = Promise.withResolvers<NodeHttp2.ServerHttp2Stream>();
+  sockets.welcome({ passing: true, direct: [direct.address] });
+  sockets.admit(undefined, submitted.resolve);
+  const stream = await submitted.promise;
+  const candidates = [await direct.connect(), await direct.connect()];
+  // The sockets relay stays open to drain. A round trip after each admission PING lets
+  // both clients process the acknowledgement before the next upgrade.
+  await Promise.all(
+    candidates.map(async (candidate) => {
+      candidate.welcome();
+      const session = candidate.admit();
+      await NodeEvents.EventEmitter.once(session, "ping");
+      await new Promise<void>((resolve, reject) => {
+        session.ping((error) => (error ? reject(error) : resolve()));
+      });
+    }),
+  );
+  await requests.closed;
+  const later = upgrade(app.port, "/later");
+  NodeAssert.equal(await later.message, "direct");
+  stream.close(NodeHttp2.constants.NGHTTP2_CANCEL);
+  NodeAssert.equal(await upgradeAttempt.message, "lost");
+  await sockets.closed;
+  NodeAssert.deepEqual(relay.submitted, ["CONNECT /socket"]);
+  NodeAssert.deepEqual(direct.submitted, ["CONNECT /later"]);
 });
 
 it("cancelled DELETE and WebSocket never submit during a shared redial", async () => {
