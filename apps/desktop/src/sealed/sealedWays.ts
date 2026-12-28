@@ -19,7 +19,8 @@ export interface DirectAddress {
   readonly address: string;
   readonly signal: AbortSignal;
   readonly current: () => boolean;
-  readonly temporary: boolean;
+  /** Absent for a temporary listener, which never updates the fixed list. */
+  readonly fixedRevision?: number;
 }
 
 export interface Way {
