@@ -15,21 +15,23 @@ const HEAD_START_MS = 250;
 /** An address of another network may swallow what is sent there. */
 const DIRECT_TIMEOUT_MS = 4_000;
 
-export type DirectAddress =
-  | string
-  | { readonly address: string; readonly signal: AbortSignal; readonly current: () => boolean };
+export interface DirectAddress {
+  readonly address: string;
+  readonly signal: AbortSignal;
+  readonly current: () => boolean;
+  readonly temporary: boolean;
+}
 
 export interface Way {
   readonly connection: SealedConnection;
   readonly direct: boolean;
-  /** A temporary offer must still be current when this way takes over. */
-  readonly offerCurrent?: () => boolean;
+  readonly candidate?: DirectAddress;
 }
 
 /** The first address that admits this app to HTTP/2. The others are given up. */
 export async function openDirectWay(
   options: SealedConnectionOptions,
-  addresses: readonly DirectAddress[],
+  addresses: readonly (string | DirectAddress)[],
 ): Promise<Way> {
   if (options.signal?.aborted || addresses.length === 0)
     throw new SealedConnectionError("unreachable");
@@ -38,19 +40,19 @@ export async function openDirectWay(
   let won: Way | undefined;
   try {
     return await Promise.any(
-      addresses.map(async (candidate) => {
-        const fixed = typeof candidate === "string";
+      addresses.map(async (target) => {
+        const candidate = typeof target === "string" ? undefined : target;
         const connection = await openDirectConnection(
           options,
-          fixed ? candidate : candidate.address,
-          fixed ? others.signal : AbortSignal.any([others.signal, candidate.signal]),
-          fixed ? undefined : candidate.current,
+          typeof target === "string" ? target : target.address,
+          candidate ? AbortSignal.any([others.signal, candidate.signal]) : others.signal,
+          candidate?.current,
         );
         if (won !== undefined) connection.http.destroy();
         return (won ??= {
           connection,
           direct: true,
-          ...(fixed ? {} : { offerCurrent: candidate.current }),
+          ...(candidate ? { candidate } : {}),
         });
       }),
     );
@@ -82,7 +84,7 @@ export async function openDirectWay(
  */
 export function openBestWay(
   options: SealedConnectionOptions,
-  addresses: readonly string[] | (() => readonly DirectAddress[]),
+  addresses: readonly string[] | (() => readonly (string | DirectAddress)[]),
   onBetter: (way: Way) => void,
   serverFirst = false,
 ): Promise<Way> {
