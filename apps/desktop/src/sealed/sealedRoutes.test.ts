@@ -1,14 +1,26 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeEvents from "node:events";
+import * as NodeHttp2 from "node:http2";
 
-import * as NodeWS from "@effect/platform-node/NodeWS";
 import { it, vi } from "@effect/vitest";
 
 import { generateAppKey } from "./sealedConnection.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { openBestWay } from "./sealedWays.ts";
 import { MACHINE } from "./testKeys.ts";
-import { A, B, C, client, desktop, invite, peer, read, setup } from "./test-sealedRoutes.ts";
+import {
+  A,
+  B,
+  C,
+  client,
+  desktop,
+  invite,
+  peer,
+  read,
+  setup,
+  localRequest,
+  upgrade,
+} from "./test-sealedRoutes.ts";
 
 it.each([
   { pairing: false, opted: false },
@@ -362,15 +374,7 @@ it("an HTTP-only direct peer cannot displace a relay that carries WebSockets", a
   await Promise.race(lanes.map((lane) => lane.closed));
   await Promise.race(candidates.map((candidate) => candidate.closed));
   NodeAssert.equal(await app.ask(), "direct/read");
-  const socket = new NodeWS.WebSocket(`ws://127.0.0.1:${app.port}/socket`, {
-    perMessageDeflate: false,
-  });
-  try {
-    const [message] = await NodeEvents.EventEmitter.once(socket, "message");
-    NodeAssert.equal(String(message), "relay");
-  } finally {
-    socket.terminate();
-  }
+  NodeAssert.equal(await upgrade(app.port).message, "relay");
   NodeAssert.equal(relay.attempts(), 2);
 });
 
@@ -568,3 +572,127 @@ it("an old welcome without interfaces cannot cancel fresh discovery during admis
   NodeAssert.equal(await app.ask(), "direct/read");
   NodeAssert.deepEqual(app.addresses.get(), []);
 });
+
+it("a pairing open follows an admitted fixed route before the relay welcomes", async () => {
+  setup();
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const opening = app.open().then(
+    () => "open",
+    () => "failed",
+  );
+  const fixed = await direct.connect();
+  fixed.welcome();
+  vi.advanceTimersByTime(250);
+  const stalled = await relay.connect();
+  NodeAssert.equal(stalled.hello.invite, invite.secret);
+  fixed.admit();
+  await stalled.closed;
+  NodeAssert.equal(await opening, "open");
+  NodeAssert.equal(await app.ask(), "direct/read");
+  NodeAssert.equal(relay.attempts(), 1);
+  NodeAssert.equal(direct.attempts(), 1);
+});
+
+it("a saved opening follows a direct route offered by the sockets relay", async () => {
+  setup("1");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address);
+  const original = await app.pair(relay);
+  const socket = upgrade(app.port);
+  const sockets = await relay.connect();
+  original.drop();
+  await app.closed[0];
+  const opening = app.open().then(
+    () => "open",
+    () => "failed",
+  );
+  const requests = await relay.connect();
+  NodeAssert.equal("invite" in requests.hello, false);
+  sockets.welcome({ passing: true, direct: [direct.address] });
+  sockets.admit();
+  NodeAssert.equal(await socket.message, "relay");
+  for (const candidate of [await direct.connect(), await direct.connect()]) {
+    candidate.welcome();
+    candidate.admit();
+  }
+  await requests.closed;
+  NodeAssert.equal(await opening, "open");
+  NodeAssert.equal(await app.ask(), "direct/read");
+  NodeAssert.deepEqual(relay.submitted, ["CONNECT /socket"]);
+  NodeAssert.deepEqual(direct.submitted, ["GET /read"]);
+  socket.cancel();
+  await sockets.closed;
+});
+
+it("an upgrade waiting on relay SETTINGS submits CONNECT once on the promoted lane", async () => {
+  setup("1");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address);
+  await app.pair(relay);
+  const socket = upgrade(app.port);
+  const sockets = await relay.connect();
+  sockets.welcome({ passing: true, direct: [direct.address] });
+  for (const candidate of [await direct.connect(), await direct.connect()]) {
+    candidate.welcome();
+    candidate.admit();
+  }
+  await sockets.closed;
+  NodeAssert.equal(await socket.message, "direct");
+  NodeAssert.deepEqual(relay.submitted, []);
+  NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket"]);
+  NodeAssert.equal(relay.attempts(), 2);
+});
+
+it("cancelled DELETE and WebSocket never submit during a shared redial", async () => {
+  setup();
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  const original = await app.pair(relay);
+  original.drop();
+  await app.closed[0];
+
+  const received = NodeEvents.EventEmitter.once(app.listener, "request");
+  const mutation = localRequest(app.port, "DELETE", "/abandoned");
+  const [, response] = await received;
+  const cancelledRequest = NodeEvents.EventEmitter.once(response, "close");
+  const pending = [await relay.next(), await relay.next()];
+  const upgraded = NodeEvents.EventEmitter.once(app.listener, "upgrade");
+  const abandoned = upgrade(app.port, "/abandoned");
+  const [, connection] = await upgraded;
+  const cancelledSocket = NodeEvents.EventEmitter.once(connection, "end");
+  const liveRead = app.ask();
+  const liveSocket = upgrade(app.port);
+  mutation.cancel();
+  abandoned.cancel();
+  await Promise.all([cancelledRequest, cancelledSocket]);
+
+  for (const dial of pending) {
+    const lane = await dial.accept();
+    lane.welcome();
+    lane.admit();
+  }
+  NodeAssert.equal(await liveRead, "relay/read");
+  NodeAssert.equal(await liveSocket.message, "relay");
+  NodeAssert.deepEqual(relay.submitted.sort(), ["CONNECT /socket", "GET /read"]);
+  NodeAssert.equal(relay.attempts(), 3);
+});
+
+it.each(["GET", "HEAD", "DELETE"])(
+  "does not repeat a submitted %s on stream loss",
+  async (method) => {
+    setup();
+    const relay = await peer("relay");
+    const app = await client(relay.address);
+    const opening = app.open();
+    const lane = await relay.connect();
+    lane.welcome();
+    lane.admit(undefined, (stream) => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
+    await opening;
+    NodeAssert.equal(await localRequest(app.port, method, "/lost").status, 502);
+    NodeAssert.deepEqual(relay.submitted, [method + " /lost"]);
+  },
+);

@@ -84,6 +84,7 @@ export async function peer(route: "relay" | "direct") {
       : NodeHttp.createServer();
   const sockets = new NodeWS.WebSocketServer({ noServer: true, perMessageDeflate: false });
   const upgrades = NodeEvents.EventEmitter.on(server, "upgrade");
+  const submitted: string[] = [];
   let attempts = 0;
   const pending = new Set<NodeStream.Duplex>();
   server.on("upgrade", (_request, socket) => {
@@ -153,11 +154,16 @@ export async function peer(route: "relay" | "direct") {
         length.writeUInt16BE(body.length);
         tls.write(Buffer.concat([length, body]));
       };
-      const admit = (settings: NodeHttp2.Settings = { enableConnectProtocol: true }) => {
+      const admit = (
+        settings: NodeHttp2.Settings = { enableConnectProtocol: true },
+        handle?: (stream: NodeHttp2.ServerHttp2Stream) => void,
+      ) => {
         const session = NodeHttp2.performServerHandshake(inside, { settings });
         session.on("error", () => undefined);
         session.on("stream", (stream, headers) => {
           stream.on("error", () => undefined);
+          submitted.push(`${headers[":method"]} ${headers[":path"]}`);
+          if (handle) return handle(stream);
           stream.respond({ ":status": 200 });
           if (headers[":protocol"] === "websocket") {
             stream.write(Buffer.concat([Buffer.of(0x81, route.length), Buffer.from(route)]));
@@ -165,16 +171,26 @@ export async function peer(route: "relay" | "direct") {
         });
         return session;
       };
-      return { hello, welcome, admit, closed };
+      return { hello, welcome, admit, closed, drop: () => webSocket.terminate() };
     };
     return { accept, closed, drop: () => socket.destroy() };
   };
-  return { address, attempts: () => attempts, next, connect: async () => (await next()).accept() };
+  return {
+    address,
+    submitted,
+    attempts: () => attempts,
+    next,
+    connect: async () => (await next()).accept(),
+  };
 }
 
 export async function client(hostname: string, pairing = true, fixed: string[] = []) {
   const closed: Promise<void>[] = [];
   const { connect } = NodeHttp2;
+  const local = NodeTest.mock.method(
+    NodeModule.createRequire(import.meta.url)("node:http") as typeof NodeHttp,
+    "createServer",
+  );
   const sessions = NodeTest.mock.method(
     NodeModule.createRequire(import.meta.url)("node:http2") as typeof NodeHttp2,
     "connect",
@@ -201,6 +217,10 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
     tickets: { take: () => tickets.pop(), put: (next) => tickets.push(...next) },
     ...(pairing ? { invite } : {}),
   });
+  const listener = local.mock.calls[0]?.result;
+  local.mock.restore();
+  NodeModule.syncBuiltinESMExports();
+  NodeAssert.ok(listener);
   onTestFinished(async () => {
     gateway.close();
     await Promise.all(closed);
@@ -215,7 +235,7 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
     await opening;
     return lane;
   };
-  return { ...gateway, tickets, addresses, ask: () => read(gateway.port), closed, pair };
+  return { ...gateway, tickets, addresses, ask: () => read(gateway.port), closed, pair, listener };
 }
 
 export function read(port: number) {
@@ -227,6 +247,34 @@ export function read(port: number) {
       response.on("end", () => resolve(body));
     }).on("error", reject);
   });
+}
+
+export function upgrade(port: number, path = "/socket") {
+  const socket = new NodeWS.WebSocket(`ws://127.0.0.1:${port}${path}`, {
+    perMessageDeflate: false,
+  });
+  onTestFinished(() => socket.terminate());
+  const message = NodeEvents.EventEmitter.once(socket, "message").then(
+    ([data]) => String(data),
+    () => "lost",
+  );
+  return { message, cancel: () => socket.terminate() };
+}
+
+export function localRequest(port: number, method: string, path: string) {
+  const request = NodeHttp.request({ host: "127.0.0.1", port, method, path, agent: false });
+  const status = new Promise<number | undefined>((resolve) => {
+    request.once("error", () => resolve(undefined));
+    request.once("response", (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+  });
+  request.end();
+  onTestFinished(() => {
+    request.destroy();
+  });
+  return { status, cancel: () => request.destroy() };
 }
 
 export function desktop() {

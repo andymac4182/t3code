@@ -39,6 +39,14 @@ const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
  */
 type Lane = "sockets" | "requests";
 const LANES: readonly Lane[] = ["sockets", "requests"];
+
+interface Session {
+  readonly streams: Set<NodeHttp2.ClientHttp2Stream>;
+  /** Opening waits for welcome, upgrades for SETTINGS. Retirement wakes either waiter. */
+  readonly ready: PromiseWithResolvers<void>;
+  retired: boolean;
+  unpacks: boolean;
+}
 /** For a connection to answer after this computer changed networks. */
 const STILL_THERE_MS = 3_000;
 /**
@@ -100,11 +108,7 @@ export async function openSealedGateway(
   let { invite } = options;
   const lanes = new Map<Lane, Promise<Way>>();
   /** All that are open, and what each still carries. */
-  const sessions = new Map<NodeHttp2.ClientHttp2Session, Set<NodeHttp2.ClientHttp2Stream>>();
-  /** These made way for a better one, and end with the last that they carry. */
-  const retired = new WeakSet<NodeHttp2.ClientHttp2Session>();
-  /** Connections whose machine said that it unpacks bodies. */
-  const unpacking = new WeakSet<NodeHttp2.ClientHttp2Session>();
+  const sessions = new Map<NodeHttp2.ClientHttp2Session, Session>();
   /** What the machine opened for this app, and the network it is on then. */
   let passing:
     | {
@@ -245,31 +249,46 @@ export async function openSealedGateway(
       return false;
     }
     lanes.set(lane, opening);
-    welcomed.then(
-      (said) => {
-        if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
-        invite = undefined;
-        if (said.unpacks) unpacking.add(http);
-        if (learn(said, way)) void lookForDirect();
-      },
-      () => undefined,
-    );
-    sessions.set(http, new Set());
+    const session: Session = {
+      streams: new Set(),
+      ready: Promise.withResolvers<void>(),
+      retired: false,
+      unpacks: false,
+    };
+    sessions.set(http, session);
+    const wake = () => session.ready.resolve();
+    if (lane === "sockets") {
+      if (http.remoteSettings.enableConnectProtocol) wake();
+      else http.once("remoteSettings", wake);
+    }
+    welcomed.then((said) => {
+      if (lane === "requests") wake();
+      if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
+      invite = undefined;
+      session.unpacks = said.unpacks;
+      if (learn(said, way)) void lookForDirect();
+    }, wake);
+    const lost = () => {
+      forget(lane, opening);
+      wake();
+    };
     http.once("close", () => {
       sessions.delete(http);
-      forget(lane, opening);
+      lost();
     });
-    http.once("goaway", () => forget(lane, opening));
+    http.once("goaway", lost);
     return true;
   };
 
   const request: Request = (http, headers, endStream) => {
+    const session = sessions.get(http);
+    if (!session || session.retired || http.closed || http.destroyed)
+      throw new SealedConnectionError("unreachable");
     const stream = http.request(headers, { endStream });
-    const carried = sessions.get(http);
-    carried?.add(stream);
+    session.streams.add(stream);
     stream.once("close", () => {
-      carried?.delete(stream);
-      if (carried?.size === 0 && retired.has(http)) http.close();
+      session.streams.delete(stream);
+      if (session.streams.size === 0 && session.retired) http.close();
     });
     return stream;
   };
@@ -285,8 +304,11 @@ export async function openSealedGateway(
         if (!use(lane, Promise.resolve(better), better)) return;
         // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
         const { http } = old.connection;
-        retired.add(http);
-        if (sessions.get(http)?.size === 0) http.close();
+        const session = sessions.get(http);
+        if (!session) return;
+        session.retired = true;
+        session.ready.resolve();
+        if (session.streams.size === 0) http.close();
       },
       () => better.connection.http.destroy(),
     );
@@ -313,13 +335,22 @@ export async function openSealedGateway(
     return opening;
   };
 
-  /** One that takes requests: what opened a moment ago may have ended, or made way for a better one. */
-  const session = async (lane: Lane): Promise<NodeHttp2.ClientHttp2Session> => {
+  /** Only waiters can move. Check the lane and submit in the same turn, exactly once. */
+  const follow = async (lane: Lane, submit?: (http: NodeHttp2.ClientHttp2Session) => void) => {
+    let opening = open(lane);
     for (;;) {
-      const opening = open(lane);
-      const { http } = (await opening).connection;
-      if (!http.closed && !http.destroyed) return http;
-      if (lanes.get(lane) === opening) lanes.delete(lane);
+      const { http, welcomed } = (await opening).connection;
+      if (!submit || lane === "sockets") await sessions.get(http)?.ready.promise;
+      if (closed) throw new SealedConnectionError("unreachable");
+      const current = lanes.get(lane);
+      if (current && current !== opening) {
+        opening = current;
+        continue;
+      }
+      if (!submit) return welcomed;
+      if (!current || (lane === "sockets" && !http.remoteSettings.enableConnectProtocol))
+        throw new SealedConnectionError("unreachable");
+      return submit(http);
     }
   };
 
@@ -398,22 +429,21 @@ export async function openSealedGateway(
       response.writeHead(421).end();
       return;
     }
-    // One that only reads is sent once more when its connection ends under it, as on a move.
-    let again = asked.method === "GET" || asked.method === "HEAD";
+    let submitted: NodeHttp2.ClientHttp2Stream | undefined;
+    const cancelled = () => response.closed || response.destroyed || asked.socket.destroyed;
+    response.once("close", () => submitted?.close(NodeHttp2.constants.NGHTTP2_CANCEL));
     const failed = () => {
-      if (response.headersSent || response.destroyed) response.destroy();
-      else if (again && !closed) {
-        again = false;
-        session("requests").then(send).catch(failed);
-      } else response.writeHead(502, { "cache-control": "no-store" }).end();
+      if (response.headersSent || cancelled()) response.destroy();
+      else response.writeHead(502, { "cache-control": "no-store" }).end();
     };
     const send = (session: NodeHttp2.ClientHttp2Session) => {
+      if (cancelled()) return;
       const hasBody =
         asked.headers["content-length"] !== undefined ||
         asked.headers["transfer-encoding"] !== undefined;
       const headers = requestHeaders(asked.headers);
       const packs =
-        hasBody && unpacking.has(session) && packsRequest(asked.url ?? "/", asked.headers);
+        hasBody && sessions.get(session)?.unpacks && packsRequest(asked.url ?? "/", asked.headers);
       const stream = request(
         session,
         {
@@ -425,9 +455,11 @@ export async function openSealedGateway(
         },
         !hasBody,
       );
+      submitted = stream;
       const pass = (
         answered: NodeHttp2.IncomingHttpHeaders & NodeHttp2.IncomingHttpStatusHeader,
       ) => {
+        if (cancelled()) return;
         let answer;
         try {
           answer = unpackedAnswer(responseHeaders(answered));
@@ -449,7 +481,6 @@ export async function openSealedGateway(
       };
       // What came whole may still be on its way out.
       whenAnswered(stream, pass, failed, () => response.writableEnded);
-      response.once("close", () => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
       if (packs) {
         const packed = packer();
         packed.once("error", () => stream.destroy());
@@ -457,7 +488,7 @@ export async function openSealedGateway(
         asked.pipe(packed);
       } else if (hasBody) asked.pipe(stream);
     };
-    session("requests").then(send).catch(failed);
+    follow("requests", send).catch(failed);
   });
 
   // closeAllConnections excludes sockets that have started an upgrade.
@@ -465,6 +496,7 @@ export async function openSealedGateway(
   server.on("upgrade", (asked, socket: NodeNet.Socket, head: Buffer) => {
     upgrades.add(socket);
     socket.once("close", () => upgrades.delete(socket));
+    socket.once("end", () => socket.destroy());
     socket.on("error", () => socket.destroy());
     socket.setNoDelay(true);
     const key = asked.headers["sec-websocket-key"];
@@ -472,9 +504,12 @@ export async function openSealedGateway(
       socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
       return;
     }
-    session("sockets")
-      .then((http) => carryWebSocket(request, http, address(), asked, key, socket, head))
-      .catch(() => socket.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n"));
+    follow("sockets", (http) => {
+      if (socket.destroyed || socket.readableEnded) return;
+      carryWebSocket(request, http, address(), asked, key, socket, head);
+    }).catch(() => {
+      if (!socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n");
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -486,9 +521,7 @@ export async function openSealedGateway(
   return {
     port: (server.address() as NodeNet.AddressInfo).port,
     open: async () => {
-      await (
-        await open("requests")
-      ).connection.welcomed;
+      await follow("requests");
       if (closed) throw new SealedConnectionError("unreachable");
     },
     close: () => {
@@ -544,48 +577,43 @@ function carryWebSocket(
   socket: NodeStream.Duplex,
   head: Buffer,
 ) {
-  const start = () => {
-    const { "sec-websocket-key": _key, ...headers } = requestHeaders(request.headers);
-    const stream = send(
-      session,
-      {
-        ...headers,
-        ":method": "CONNECT",
-        ":protocol": "websocket",
-        ":scheme": "http",
-        ":authority": address,
-        ":path": request.url,
-      },
-      false,
+  const { "sec-websocket-key": _key, ...headers } = requestHeaders(request.headers);
+  const stream = send(
+    session,
+    {
+      ...headers,
+      ":method": "CONNECT",
+      ":protocol": "websocket",
+      ":scheme": "http",
+      ":authority": address,
+      ":path": request.url,
+    },
+    false,
+  );
+  stream.once("response", (answer) => {
+    if (socket.destroyed) return;
+    const status = answer[":status"] ?? 502;
+    const lines = Object.entries(responseHeaders(answer)).flatMap(([name, value]) =>
+      [value].flat().map((one) => `${name}: ${one}\r\n`),
     );
-    stream.once("response", (answer) => {
-      const status = answer[":status"] ?? 502;
-      const lines = Object.entries(responseHeaders(answer)).flatMap(([name, value]) =>
-        [value].flat().map((one) => `${name}: ${one}\r\n`),
-      );
-      if (status !== 200) {
-        socket.write(
-          `HTTP/1.1 ${status} ${NodeHttp.STATUS_CODES[status] ?? ""}\r\n${lines.join("")}connection: close\r\n\r\n`,
-        );
-        stream.pipe(socket);
-        return;
-      }
-      const accept = NodeCrypto.createHash("sha1")
-        .update(key + WEBSOCKET_GUID)
-        .digest("base64");
+    if (status !== 200) {
       socket.write(
-        `HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n${lines.join("")}\r\n`,
+        `HTTP/1.1 ${status} ${NodeHttp.STATUS_CODES[status] ?? ""}\r\n${lines.join("")}connection: close\r\n\r\n`,
       );
-      if (head.length > 0) stream.write(head);
       stream.pipe(socket);
-      socket.pipe(stream);
-    });
-    stream.on("error", () => socket.destroy());
-    stream.once("close", () => socket.destroy());
-    socket.once("close", () => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
-  };
-  // The machine's settings say whether it takes WebSockets, and arrive with its first bytes.
-  if (session.remoteSettings.enableConnectProtocol === true) return start();
-  session.once("remoteSettings", start);
-  session.once("close", () => socket.destroy());
+      return;
+    }
+    const accept = NodeCrypto.createHash("sha1")
+      .update(key + WEBSOCKET_GUID)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n${lines.join("")}\r\n`,
+    );
+    if (head.length > 0) stream.write(head);
+    stream.pipe(socket);
+    socket.pipe(stream);
+  });
+  stream.on("error", () => socket.destroy());
+  stream.once("close", () => socket.destroy());
+  socket.once("close", () => stream.close(NodeHttp2.constants.NGHTTP2_CANCEL));
 }
