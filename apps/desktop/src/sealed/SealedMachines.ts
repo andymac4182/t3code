@@ -196,7 +196,8 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
             if (closed || (directOnly && next.length === 0)) return false;
             if (state.current === opening) return known.put(next);
             const changed = (direct ?? known.get()).join() !== next.join();
-            direct = next;
+            // A prewarm repeating the learned list leaves the other legacy list available.
+            if (changed || fallback === undefined) direct = next;
             return changed;
           },
         },

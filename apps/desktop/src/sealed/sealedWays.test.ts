@@ -229,6 +229,14 @@ it.live.each(["HTTP", "WebSocket"] as const)(
         if (failed === "WebSocket") vi.advanceTimersByTime(4_000);
         const sockets = await Promise.race([home.connect(), socket.message]);
         if (typeof sockets === "string") throw new Error(sockets);
+        if (failed === "WebSocket") {
+          const joining = NodeEvents.EventEmitter.once(listener, "upgrade");
+          const cancelled = upgrade(port, "/abandoned");
+          const [, source] = await joining;
+          const ended = NodeEvents.EventEmitter.once(source, "end");
+          cancelled.cancel();
+          await ended;
+        }
         sockets.welcome();
         sockets.admit();
         expect(await socket.message).toBe("direct");
@@ -240,6 +248,35 @@ it.live.each(["HTTP", "WebSocket"] as const)(
       expect(old.attempts()).toBe(2);
       expect(home.attempts()).toBe(failed === "HTTP" ? 2 : 1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps legacy HTTP fallback when the WebSocket repeats the learned address", () =>
+  Effect.gen(function* () {
+    const old = yield* Effect.promise(() => peer("direct"));
+    const home = yield* Effect.promise(() => machine(MACHINE));
+    const machines = yield* savedMachines([old.address]);
+    const opening = yield* machines
+      .open({
+        machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
+        appKey: generateAppKey(),
+      })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Effect.promise(async () => {
+      const requests = await old.next();
+      const sockets = await old.connect();
+      sockets.welcome({ direct: [old.address] });
+      await NodeEvents.EventEmitter.once(sockets.admit(), "localSettings");
+      requests.drop();
+    });
+    const result = yield* Fiber.join(opening);
+    if (result.type !== "open") throw new Error(result.failure);
+    const port = Number(new URL(result.httpBaseUrl).port);
+    expect(yield* Effect.promise(() => read(port))).toBe("answered /read");
+    expect(yield* Effect.promise(() => upgrade(port).message)).toBe("direct");
+    expect(old.submitted).toEqual(["CONNECT /socket"]);
+    expect(home.requests).toEqual(["/read"]);
+    expect(home.hellos()).toBe(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live(
