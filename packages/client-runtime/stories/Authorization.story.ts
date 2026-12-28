@@ -1,9 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as Authorization from "../src/authorization/service.ts";
 import { BearerConnectionProfile, DpopConnectionCredential } from "../src/connection/catalog.ts";
@@ -30,11 +32,13 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
             connectionId,
             httpBaseUrl: state.host(box).httpBaseUrl,
             sealedMachineKey: machine.key,
+            registrationId: "original-pairing",
           };
           const original = new DpopConnectionCredential({
             accessToken: "original",
             expiresAtEpochMs: 90_000,
             sealedAppKey: "app",
+            registrationId: directConnection.registrationId,
           });
           state.storage.profiles.set(
             connectionId,
@@ -78,6 +82,7 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
         expect(state.storage.credentials.get(connectionId)).toMatchObject({
           accessToken: winner,
           sealedAppKey: "app",
+          registrationId: "original-pairing",
         });
         expect(state.dpopSigner.proofs.map((proof) => proof.url)).toEqual([
           "http://127.0.0.1:41001/oauth/token",
@@ -86,6 +91,189 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
       }),
       Story.advance("59 minutes"),
       Auth.expectCounts(box, { tokenExchangesDelta: 3 }),
+    );
+  });
+
+  it.effect.each([-1, 30_000, 60_000, 60_001])(
+    "rechecks a competing renewal at commit with %i ms remaining",
+    (remaining) => {
+      const box = Story.Host.define("paused-tab", {
+        label: "Desk",
+        httpBaseUrl: "https://desk.example.test",
+        dpopEnabled: true,
+      });
+      return Story.make({ name: "paused-direct-renewal", hosts: [box] })(
+        Auth.rememberCounts(box),
+        Story.do("pause the later renewal while the earlier token ages", (state) =>
+          Effect.gen(function* () {
+            const direct = {
+              connectionId: "desk",
+              registrationId: "same-pairing",
+              httpBaseUrl: state.host(box).httpBaseUrl,
+            };
+            state.storage.credentials.set(
+              direct.connectionId,
+              new DpopConnectionCredential({
+                accessToken: "original",
+                expiresAtEpochMs: 0,
+                registrationId: direct.registrationId,
+              }),
+            );
+            const exchanged = yield* Deferred.make<void>();
+            const commit = yield* Deferred.make<void>();
+            state.storage.beforeCredentialPut = () =>
+              Deferred.succeed(exchanged, undefined).pipe(Effect.andThen(Deferred.await(commit)));
+            const earlier = yield* Authorization.RemoteEnvironmentAuthorization.use((other) =>
+              other.authorizeDirectDpopHttp(direct),
+            ).pipe(
+              Effect.provide(
+                Authorization.layerWithOptions().pipe(
+                  Layer.provide([state.runtimeLayer(), state.platform.makeLayer()]),
+                ),
+              ),
+              Effect.forkChild,
+            );
+            yield* Deferred.await(exchanged);
+            yield* TestClock.adjust("2 minutes");
+            state.storage.beforeCredentialPut = () =>
+              Effect.gen(function* () {
+                state.storage.beforeCredentialPut = undefined;
+                yield* Deferred.succeed(commit, undefined);
+                const first = yield* Fiber.join(earlier);
+                yield* TestClock.adjust(
+                  first.expiresAtEpochMs - (yield* Clock.currentTimeMillis) - remaining,
+                );
+              });
+            const selected = yield* state.auth().authorizeDirectDpopHttp(direct);
+            const first = yield* Fiber.join(earlier);
+            expect(selected.expiresAtEpochMs - (yield* Clock.currentTimeMillis)).toBeGreaterThan(
+              60_000,
+            );
+            expect(selected.accessToken === first.accessToken).toBe(remaining > 60_000);
+            expect(state.storage.credentials.get(direct.connectionId)).toMatchObject({
+              accessToken: selected.accessToken,
+              registrationId: direct.registrationId,
+            });
+          }),
+        ),
+        Auth.expectCounts(box, { tokenExchangesDelta: 2 }),
+      );
+    },
+  );
+
+  it.effect.each(["re-pair", "another stale token"])(
+    "stops when a second conditional save races with %s",
+    (change) => {
+      const box = Story.Host.define("competing-save", {
+        label: "Desk",
+        httpBaseUrl: "https://desk.example.test",
+        dpopEnabled: true,
+      });
+      return Story.make({ name: "conditional-direct-renewal", hosts: [box] })(
+        Auth.rememberCounts(box),
+        Story.do("change the stored credential before both writes", (state) =>
+          Effect.gen(function* () {
+            const direct = {
+              connectionId: "desk",
+              registrationId: "original",
+              httpBaseUrl: state.host(box).httpBaseUrl,
+            };
+            const original = new DpopConnectionCredential({
+              registrationId: direct.registrationId,
+              accessToken: "original",
+              expiresAtEpochMs: 0,
+            });
+            const stale = new DpopConnectionCredential({
+              ...original,
+              accessToken: "other-tab",
+              expiresAtEpochMs: 30_000,
+            });
+            const last = new DpopConnectionCredential({
+              registrationId: change === "re-pair" ? "new" : direct.registrationId,
+              accessToken: "last",
+              expiresAtEpochMs: change === "re-pair" ? 3_600_000 : 45_000,
+            });
+            state.storage.credentials.set(direct.connectionId, original);
+            let writes = 0;
+            state.storage.beforeCredentialPut = () =>
+              Effect.sync(() => {
+                state.storage.credentials.set(direct.connectionId, ++writes === 1 ? stale : last);
+              });
+            const failure = yield* Effect.flip(state.auth().authorizeDirectDpopHttp(direct));
+            expect(failure.reason).toBe(change === "re-pair" ? "authentication" : "timeout");
+            expect(writes).toBe(2);
+            expect(state.storage.credentials.get(direct.connectionId)).toBe(last);
+          }),
+        ),
+        Auth.expectCounts(box, { tokenExchangesDelta: 1 }),
+      );
+    },
+  );
+
+  it.effect("retires delayed and queued renewals when the same origin pairs again", () => {
+    const box = Story.Host.define("same-origin", {
+      label: "Desk",
+      httpBaseUrl: "https://desk.example.test",
+      dpopEnabled: true,
+      capabilities: { repositoryIdentity: true, connectionProbe: true, accessTokenRenewal: true },
+    });
+    let first: string | undefined;
+    return Story.make({ name: "replace-direct-registration", hosts: [box] })(
+      Story.Client.pair(box, { pairingCode: "initial" }),
+      Story.Client.awaitConnected(box, { minGeneration: 1 }),
+      Story.do("remember the signed registration", (state) =>
+        Effect.gen(function* () {
+          const auth = (yield* state.currentPrepared(box.environmentId))?.httpAuthorization;
+          if (auth?._tag === "Dpop") first = auth.directConnection?.registrationId;
+        }),
+      ),
+      Story.Client.setEnabled(box, false),
+      Story.Client.setEnabled(box, true),
+      Story.Client.awaitConnected(box, { minGeneration: 2 }),
+      Story.do("pair again while the old exchange holds the credential lock", (state) =>
+        Effect.gen(function* () {
+          const auth = (yield* state.currentPrepared(box.environmentId))?.httpAuthorization;
+          if (auth?._tag !== "Dpop" || auth.directConnection === undefined) {
+            throw new Error("Expected a direct signed connection");
+          }
+          const direct = auth.directConnection;
+          expect(direct.registrationId).toBe(first);
+          const host = state.host(box);
+          const requests = yield* Queue.unbounded<number>();
+          const gate = yield* Deferred.make<void>();
+          host.setTokenExchangeBehavior({ gate, requests });
+          const renewal = yield* state
+            .auth()
+            .authorizeDirectDpopHttp(direct, auth.accessToken)
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Queue.take(requests);
+          const queued = yield* state
+            .auth()
+            .authorizeDirectDpopHttp(direct)
+            .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+          host.setTokenExchangeBehavior(null);
+          yield* state.onboarding().registerPairing({ host: host.httpBaseUrl, pairingCode: "new" });
+          const replacement = state.storage.credentials.get(direct.connectionId);
+          yield* Deferred.succeed(gate, undefined);
+          const results = [yield* Fiber.join(renewal), yield* Fiber.join(queued)];
+          for (const result of results) {
+            expect(result).toMatchObject({
+              _tag: "Failure",
+              failure: { reason: "authentication" },
+            });
+          }
+          expect(first).toBeDefined();
+          expect(replacement).toMatchObject({ registrationId: expect.any(String) });
+          expect(replacement?.registrationId).not.toBe(first);
+          expect(state.storage.credentials.get(direct.connectionId)).toBe(replacement);
+          expect((yield* Effect.flip(state.auth().authorizeDirectDpopHttp(direct))).reason).toBe(
+            "authentication",
+          );
+          expect(
+            host.httpRequests.filter((request) => request.pathname === "/oauth/token"),
+          ).toHaveLength(3);
+        }),
+      ),
     );
   });
 

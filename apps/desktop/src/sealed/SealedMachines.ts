@@ -16,6 +16,7 @@ import { readTickets, ticketsOf } from "./sealedTickets.ts";
 interface OpenMachine {
   readonly appKey: string;
   readonly inviteSecret: string | undefined;
+  readonly owner: AbortSignal | undefined;
   readonly ready: Promise<SealedGateway>;
   readonly activate: () => void;
   readonly close: (failure?: unknown) => void;
@@ -23,17 +24,18 @@ interface OpenMachine {
 
 interface Registration {
   readonly appKey: string;
+  readonly registrationId: string | undefined;
   readonly direct: readonly string[] | undefined;
   readonly bearerToken: string | undefined;
   readonly enabled: boolean;
 }
 
 // A signed token can rotate while an invite with the saved key is still exchanging its code.
-const registrationChanged = (previous: Registration | undefined, next: Registration) =>
-  previous === undefined ||
+const registrationChanged = (previous: Registration, next: Registration) =>
   previous.appKey !== next.appKey ||
-  previous.bearerToken !== next.bearerToken ||
-  !Equal.equals(previous.direct, next.direct);
+  previous.registrationId !== next.registrationId ||
+  (next.registrationId === undefined &&
+    (previous.bearerToken !== next.bearerToken || !Equal.equals(previous.direct, next.direct)));
 
 interface Machine {
   current: OpenMachine | undefined;
@@ -46,11 +48,18 @@ interface Machine {
 export class SealedMachines extends Context.Service<
   SealedMachines,
   {
-    readonly open: (input: OpenSealedMachineInput) => Effect.Effect<OpenSealedMachineResult>;
-    readonly close: (machine: OpenSealedMachineInput["machine"]) => Effect.Effect<void>;
+    readonly open: (
+      input: OpenSealedMachineInput,
+      owner?: AbortSignal,
+    ) => Effect.Effect<OpenSealedMachineResult>;
+    readonly close: (
+      machine: OpenSealedMachineInput["machine"],
+      owner?: AbortSignal,
+    ) => Effect.Effect<void>;
     readonly reconcile: (
       catalog: ConnectionCatalogDocument,
       initial?: boolean,
+      owner?: AbortSignal,
     ) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/sealed/SealedMachines") {}
@@ -70,12 +79,20 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     state: Machine,
     { machine, inviteSecret }: OpenSealedMachineInput,
     appKey: string,
+    owner: AbortSignal | undefined,
   ) => {
     const key = id(machine);
     const kept = ticketsOf(tickets, key);
     const slot = inviteSecret === undefined ? "pending" : "link";
     const directOnly = machine.hostname === "";
-    const known = addressesOf(addresses, key, machine.direct, slot === "link", directOnly);
+    const known = addressesOf(
+      addresses,
+      key,
+      machine.direct,
+      slot === "link",
+      directOnly,
+      () => registered?.get(key)?.registrationId,
+    );
     const ready = Promise.withResolvers<SealedGateway>();
     let gateway: SealedGateway | undefined;
     let closed = false;
@@ -83,12 +100,15 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     // Either lane can report a welcome before open resolves. Only a saved gateway may publish it.
     let received: string[] = [];
     let direct = directOnly && slot === "link" ? machine.direct : undefined;
+    const abandon = () => opening.close();
     const opening: OpenMachine = {
       appKey,
       inviteSecret,
+      owner,
       ready: ready.promise,
       activate: () => {
         if (closed || !welcomed || state[slot] !== opening) return;
+        owner?.removeEventListener("abort", abandon);
         state.current?.close();
         state[slot] = undefined;
         state.current = opening;
@@ -100,6 +120,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
       close: (failure) => {
         if (closed) return;
         closed = true;
+        owner?.removeEventListener("abort", abandon);
         if (state[slot] === opening) state[slot] = undefined;
         if (state.current === opening) {
           state.current = undefined;
@@ -113,6 +134,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     };
     state[slot]?.close();
     state[slot] = opening;
+    owner?.addEventListener("abort", abandon, { once: true });
 
     const connect = async () => {
       gateway = await listen({
@@ -155,9 +177,10 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
 
   const open = async (
     input: OpenSealedMachineInput,
+    owner: AbortSignal | undefined,
     onFailure: (error: unknown) => void,
   ): Promise<OpenSealedMachineResult> => {
-    if (stopped) return { type: "failed", failure: "unreachable" };
+    if (stopped || owner?.aborted) return { type: "failed", failure: "unreachable" };
     const { machine, inviteSecret } = input;
     const key = id(machine);
     if (inviteSecret === undefined && registered !== undefined) {
@@ -184,11 +207,12 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
     try {
       const { current } = state;
       const pending = inviteSecret === undefined ? state.pending : state.link;
+      const provisionalOwner = inviteSecret === undefined ? undefined : owner;
       const selected = matches(current)
         ? current
-        : matches(pending)
+        : matches(pending) && pending.owner === provisionalOwner
           ? pending
-          : start(state, input, appKey);
+          : start(state, input, appKey, provisionalOwner);
       const gateway = await selected.ready;
       if (selected === current && state.current === selected) await gateway.open();
       if (state.current !== selected && state.link !== selected) {
@@ -234,9 +258,9 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
   );
 
   return SealedMachines.of({
-    open: Effect.fn("SealedMachines.open")(function* (input) {
+    open: Effect.fn("SealedMachines.open")(function* (input, owner) {
       let failure: unknown;
-      const result = yield* Effect.promise(() => open(input, (error) => (failure = error)));
+      const result = yield* Effect.promise(() => open(input, owner, (error) => (failure = error)));
       if (result.type === "failed") {
         // Nobody can look at the server between to see what went wrong.
         yield* Effect.logWarning("No sealed connection to a machine", {
@@ -247,7 +271,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
       }
       return result;
     }),
-    reconcile: Effect.fn("SealedMachines.reconcile")((catalog, initial) =>
+    reconcile: Effect.fn("SealedMachines.reconcile")((catalog, initial, owner) =>
       Effect.sync(() => {
         if (stopped || (initial && registered !== undefined)) return;
         const next = new Map<string, Registration>();
@@ -263,6 +287,7 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
           if (enabled || !next.has(key)) {
             next.set(key, {
               appKey: credential.sealedAppKey,
+              registrationId: credential.registrationId,
               direct: profile.sealed.direct,
               bearerToken:
                 credential._tag === "BearerConnectionCredential" ? credential.token : undefined,
@@ -270,29 +295,37 @@ const make = Effect.fn("SealedMachines.make")(function* (listen: typeof openSeal
             });
           }
         }
-        for (const key of registered?.keys() ?? []) {
+        const prior = registered;
+        registered = next;
+        for (const key of prior?.keys() ?? []) {
           if (!next.has(key)) forget(key);
         }
         for (const [key, saved] of next) {
           const state = machines.get(key);
           if (state === undefined) continue;
-          const previous = registered?.get(key);
+          const previous = prior?.get(key);
           const { appKey } = saved;
-          if (state.pending?.appKey !== appKey) state.pending?.close();
-          if (state.current?.appKey !== appKey) state.current?.close();
-          if (state.link?.appKey === appKey && registrationChanged(previous, saved)) {
+          const replaced = previous !== undefined && registrationChanged(previous, saved);
+          if (replaced || state.pending?.appKey !== appKey) state.pending?.close();
+          if (replaced || state.current?.appKey !== appKey) state.current?.close();
+          if (
+            !initial &&
+            state.link?.appKey === appKey &&
+            state.link.owner === owner &&
+            (previous === undefined || replaced)
+          ) {
             state.pending?.close();
             state.link.activate();
           }
           if (!saved.enabled && (previous?.enabled !== false || state.current)) suspend(state);
         }
-        registered = next;
       }),
     ),
-    close: Effect.fn("SealedMachines.close")((machine) =>
+    close: Effect.fn("SealedMachines.close")((machine, owner) =>
       Effect.sync(() => {
         const key = id(machine);
         const state = machines.get(key);
+        if (owner?.aborted || (owner && state?.link && state.link.owner !== owner)) return;
         // Failed pairing closes just the provisional listener. A retry still needs its app key.
         if (state?.link) state.link.close();
         else if (!registered?.has(key)) forget(key);

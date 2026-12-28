@@ -38,10 +38,21 @@ afterEach(() => {
   for (const end of ends.splice(0)) end();
 });
 
-/** Answers each request with its path. */
+/** Answers each request with its path unless the test holds the first one. */
 async function machine(
   key: TestKey,
-  { direct, refusedInvite }: { direct?: string[]; refusedInvite?: string } = {},
+  {
+    direct,
+    refusedInvite,
+    holdFirst,
+  }: {
+    direct?: string[];
+    refusedInvite?: string;
+    holdFirst?: (
+      stream: NodeHttp2.ServerHttp2Stream,
+      headers: NodeHttp2.IncomingHttpHeaders,
+    ) => void;
+  } = {},
 ) {
   const server = NodeHttp.createServer();
   const requests: string[] = [];
@@ -88,11 +99,14 @@ async function machine(
       inside.push(hello.subarray(2 + hello.readUInt16BE(0)));
       tls.on("data", (chunk: Buffer) => inside.push(chunk));
       tls.once("close", () => inside.destroy());
-      const session = NodeHttp2.performServerHandshake(inside);
+      const session = NodeHttp2.performServerHandshake(inside, {
+        settings: { enableConnectProtocol: true },
+      });
       session.on("error", () => undefined);
       session.on("stream", (stream, asked) => {
         requests.push(asked[":path"] ?? "");
         stream.on("error", () => undefined);
+        if (holdFirst && requests.length === 1) return holdFirst(stream, asked);
         stream.respond({ ":status": 200 });
         stream.end(`answered ${asked[":path"]}`);
       });
@@ -190,6 +204,93 @@ it.live(
       expect(home.invites).toEqual([refusedInvite, fresh]);
     }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
 );
+
+async function directGateway() {
+  const submitted = Promise.withResolvers<{
+    stream: NodeHttp2.ServerHttp2Stream;
+    headers: NodeHttp2.IncomingHttpHeaders;
+  }>();
+  const home = await machine(MACHINE, {
+    holdFirst: (stream, headers) => submitted.resolve({ stream, headers }),
+  });
+  const gateway = await openSealedGateway({
+    ...options(MACHINE, "a".repeat(43)),
+    addresses: { get: () => [home.address], put: () => false },
+  });
+  ends.push(gateway.close);
+  await gateway.open();
+  return { home, address: `127.0.0.1:${gateway.port}`, submitted: submitted.promise };
+}
+
+it.each([
+  ["POST", "loss"],
+  ["DELETE", "loss"],
+  ["POST", "cancellation"],
+  ["DELETE", "cancellation"],
+  ["GET", "cancellation"],
+  ["HEAD", "cancellation"],
+] as const)("submits a direct-only %s once on stream %s", async (method, ending) => {
+  const { home, address, submitted } = await directGateway();
+  const before = home.hellos();
+  const controller = new AbortController();
+  const result = fetch(`http://${address}/operation`, {
+    method,
+    signal: controller.signal,
+    ...(method === "POST" ? { body: "one operation" } : {}),
+  });
+  const { stream, headers } = await submitted;
+  let body = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk: string) => {
+    body += chunk;
+  });
+  await new Promise<void>((resolve) => stream.once("end", resolve));
+  expect(headers[":authority"]).toBe(address);
+  expect(headers[":method"]).toBe(method);
+  expect(body).toBe(method === "POST" ? "one operation" : "");
+  if (ending === "cancellation") {
+    const closed = new Promise<void>((resolve) => stream.once("close", resolve));
+    controller.abort();
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    await closed;
+    expect(stream.rstCode).toBe(NodeHttp2.constants.NGHTTP2_CANCEL);
+  } else {
+    stream.close(NodeHttp2.constants.NGHTTP2_CANCEL);
+    const response = await result;
+    await response.text();
+    expect(response.status).toBe(502);
+  }
+  expect(await (await fetch(`http://${address}/after`)).text()).toBe("answered /after");
+  expect(home.requests).toEqual(["/operation", "/after"]);
+  expect(home.hellos()).toBe(before);
+});
+
+it.each(["loss", "client reset"])("submits a direct-only CONNECT once on %s", async (ending) => {
+  const { home, address, submitted } = await directGateway();
+  const socket = new NodeWS.WebSocket(`ws://${address}/socket`);
+  ends.push(() => socket.terminate());
+  const upgraded = new Promise<NodeHttp.IncomingMessage>((resolve) =>
+    socket.once("upgrade", resolve),
+  );
+  const disconnected = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+  const opened = new Promise<void>((resolve, reject) => {
+    socket.once("open", resolve);
+    socket.once("error", reject);
+  });
+  const { stream, headers } = await submitted;
+  expect(headers[":authority"]).toBe(address);
+  expect(headers[":method"]).toBe("CONNECT");
+  expect(headers[":protocol"]).toBe("websocket");
+  stream.respond({ ":status": 200 });
+  await opened;
+  const closed = new Promise<void>((resolve) => stream.once("close", resolve));
+  if (ending === "loss") stream.close(NodeHttp2.constants.NGHTTP2_CANCEL);
+  else (await upgraded).socket.resetAndDestroy();
+  await Promise.all([closed, disconnected]);
+  expect(stream.rstCode).toBe(NodeHttp2.constants.NGHTTP2_CANCEL);
+  expect(await (await fetch(`http://${address}/after`)).text()).toBe("answered /after");
+  expect(home.requests).toEqual(["/socket", "/after"]);
+});
 
 it("opens the machine's own address, and tells nothing to another machine that has it here", async () => {
   const [home, stranger, gone] = await Promise.all([

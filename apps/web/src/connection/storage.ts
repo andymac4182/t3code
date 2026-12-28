@@ -726,7 +726,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     lock.withPermits(1)(transact(transform, claim)).pipe(Effect.asVoid);
   const credentials = CredentialStore.make({
     get: (connectionId, key) =>
-      read.pipe(
+      readStored.pipe(
         Effect.map((document) => {
           if (
             key !== undefined &&

@@ -13,11 +13,13 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -26,6 +28,7 @@ import { vi } from "vite-plus/test";
 import { DesktopConnectionCatalogStore } from "../app/DesktopConnectionCatalogStore.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { getConnectionCatalog, setConnectionCatalog } from "../ipc/methods/connectionCatalog.ts";
+import { openSealedMachine } from "../ipc/methods/sealedMachine.ts";
 import { MachineLists } from "./machineLists.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { readKeptAddresses } from "./sealedAddresses.ts";
@@ -70,6 +73,22 @@ function catalog(appKey: string, target: SealedMachine = machine, enabled = true
   };
 }
 
+function signed(accessToken: string, registrationId?: string, target: SealedMachine = machine) {
+  const document = catalog(saved.appKey, target);
+  return {
+    ...document,
+    credentials: document.credentials.map(({ connectionId }) => ({
+      connectionId,
+      credential: new DpopConnectionCredential({
+        sealedAppKey: saved.appKey,
+        accessToken,
+        expiresAtEpochMs: accessToken === "original" ? 0 : 3_600_000,
+        ...(registrationId === undefined ? {} : { registrationId }),
+      }),
+    })),
+  };
+}
+
 const listen = vi.fn<typeof openSealedGateway>();
 beforeEach(() => {
   listen.mockReset().mockResolvedValue({ port: 49999, open: async () => {}, close: vi.fn() });
@@ -88,6 +107,20 @@ function delayed(port: number) {
     },
   }));
   return { started: Effect.promise(() => started.promise), welcome, close };
+}
+
+function renderer() {
+  const events = new EventTarget();
+  const sender = {
+    id: 1,
+    isDestroyed: () => false,
+    on: events.addEventListener.bind(events),
+    removeListener: events.removeEventListener.bind(events),
+  };
+  return {
+    event: { sender },
+    emit: (name: string) => events.dispatchEvent(new Event(name)),
+  };
 }
 
 const setup = Effect.gen(function* () {
@@ -113,17 +146,23 @@ const setup = Effect.gen(function* () {
   const active = yield* start;
   return {
     ...active,
+    keepLegacy: (target: SealedMachine, hints: string[]) =>
+      new MachineLists(path.join(stateDir, "sealed-addresses.json"), readKeptAddresses).set(
+        `${target.hostname}/${target.key}`,
+        hints,
+      ),
     restart: active.shutdown.pipe(
       Effect.andThen(start),
       Effect.map((next) => next.machines),
     ),
     stored: (target: SealedMachine = machine) => {
       const id = `${target.hostname}/${target.key}`;
+      const addresses = new MachineLists(
+        path.join(stateDir, "sealed-addresses.json"),
+        readKeptAddresses,
+      ).get(id);
       return {
-        addresses: new MachineLists(
-          path.join(stateDir, "sealed-addresses.json"),
-          readKeptAddresses,
-        ).get(id),
+        addresses: addresses && "fromLink" in addresses ? addresses.direct : addresses,
         tickets: new MachineLists(path.join(stateDir, "sealed-tickets.json"), readTickets).get(id),
       };
     },
@@ -313,42 +352,199 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("a signed renewal cannot commit a pending invitation with the same app key", () =>
+it.effect.each(["did-navigate", "render-process-gone", "destroyed"])(
+  "retires only the document's provisional gateway on %s",
+  (eventName) =>
+    Effect.gen(function* () {
+      const { machines, stored } = yield* setup;
+      const window = renderer();
+      yield* machines.reconcile(catalog(saved.appKey), true);
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open(saved);
+      const candidate = delayed(41002);
+      const relink = { ...fresh, appKey: "replacement" };
+      const pending = yield* openSealedMachine
+        .handler(relink, window.event)
+        .pipe(Effect.provideService(SealedMachines.SealedMachines, machines), Effect.forkChild);
+      const options = yield* candidate.started;
+      if (eventName === "render-process-gone") window.emit(eventName);
+      candidate.welcome.resolve();
+      const result = yield* Fiber.join(pending);
+      if (eventName !== "render-process-gone") {
+        expect(result).toEqual(accepted(41002, relink.appKey));
+        window.emit("did-navigate-in-page");
+        expect(candidate.close).not.toHaveBeenCalled();
+        window.emit(eventName);
+      }
+      expect(candidate.close).toHaveBeenCalledTimes(1);
+      expect(current.close).not.toHaveBeenCalled();
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      expect(options.addresses.put(["192.168.1.12:7443"])).toBe(false);
+      expect(stored().addresses).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([true, false])(
+  "settles a provisional gateway after a reload during persistence, stored=%s",
+  (success) =>
+    Effect.gen(function* () {
+      const { machines } = yield* setup;
+      const window = renderer();
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<boolean>();
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          get: Effect.succeedSome(encodeCatalog(catalog(saved.appKey))),
+          set: () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+        }),
+      );
+      yield* getConnectionCatalog.handler(undefined, window.event).pipe(Effect.provide(ipc));
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open(saved);
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      const relink = { ...fresh, appKey: "replacement" };
+      yield* openSealedMachine.handler(relink, window.event).pipe(Effect.provide(ipc));
+      const saving = yield* setConnectionCatalog
+        .handler(encodeCatalog(catalog(relink.appKey)), window.event)
+        .pipe(Effect.provide(ipc), Effect.forkChild);
+      yield* Deferred.await(started);
+      window.emit("did-navigate");
+      expect(candidate.close).not.toHaveBeenCalled();
+      yield* Deferred.succeed(finish, success);
+      expect(yield* Fiber.join(saving)).toBe(success);
+      expect(candidate.close).toHaveBeenCalledTimes(success ? 0 : 1);
+      expect(current.close).toHaveBeenCalledTimes(success ? 1 : 0);
+      const appKey = success ? relink.appKey : saved.appKey;
+      expect(yield* machines.open({ machine, appKey })).toEqual(
+        accepted(success ? 41002 : 41001, appKey),
+      );
+      expect(listen).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rejects a catalog save from a renderer that read before a replacement", () =>
   Effect.gen(function* () {
-    const { machines, stored } = yield* setup;
-    const signed = (accessToken: string, target: SealedMachine = machine) => {
-      const document = catalog(saved.appKey, target);
-      return {
-        ...document,
-        credentials: document.credentials.map(({ connectionId }) => ({
-          connectionId,
-          credential: new DpopConnectionCredential({
-            sealedAppKey: saved.appKey,
-            accessToken,
-            expiresAtEpochMs: accessToken === "original" ? 0 : 3_600_000,
+    const { machines } = yield* setup;
+    const old = renderer();
+    const next = renderer();
+    const original = encodeCatalog(catalog(saved.appKey));
+    const replacement = encodeCatalog(catalog("new"));
+    let stored = original;
+    const ipc = Layer.merge(
+      Layer.succeed(SealedMachines.SealedMachines, machines),
+      Layer.succeed(DesktopConnectionCatalogStore, {
+        get: Effect.sync(() => Option.some(stored)),
+        set: (raw) =>
+          Effect.sync(() => {
+            stored = raw;
+            return true;
           }),
-        })),
-      };
-    };
-    yield* machines.reconcile(signed("original"), true);
-    const current = delayed(41001);
-    current.welcome.resolve();
-    expect(yield* machines.open(saved)).toEqual(accepted(41001));
-    const direct = ["192.168.1.12:7443"];
-    const link = { ...fresh, machine: { ...machine, direct: ["192.168.1.11:7443"] } };
-    const candidate = delayed(41002);
-    candidate.welcome.resolve();
-    expect(yield* machines.open(link)).toEqual(accepted(41002));
-    (yield* candidate.started).addresses.put(direct);
-    yield* machines.reconcile(signed("renewed"));
-    expect(yield* machines.open(saved)).toEqual(accepted(41001));
-    expect(current.close).not.toHaveBeenCalled();
-    expect(stored().addresses).toBeUndefined();
-    yield* machines.reconcile(signed("paired", link.machine));
-    expect(yield* machines.open(saved)).toEqual(accepted(41002));
-    expect(current.close).toHaveBeenCalledTimes(1);
-    expect(stored().addresses).toEqual(direct);
+      }),
+    );
+    for (const { event } of [old, next]) {
+      expect(yield* getConnectionCatalog.handler(undefined, event).pipe(Effect.provide(ipc))).toBe(
+        original,
+      );
+    }
+    expect(
+      yield* setConnectionCatalog.handler(replacement, next.event).pipe(Effect.provide(ipc)),
+    ).toBe(true);
+    expect(yield* setConnectionCatalog.handler(original, old.event).pipe(Effect.provide(ipc))).toBe(
+      false,
+    );
+    expect(stored).toBe(replacement);
+    expect((yield* machines.open(saved)).type).toBe("failed");
+    expect((yield* machines.open({ machine, appKey: "new" })).type).toBe("open");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["disable", "relink"])(
+  "orders a dispatched save before a reloaded renderer can %s the route",
+  (change) =>
+    Effect.gen(function* () {
+      const { machines } = yield* setup;
+      const window = renderer();
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const original = encodeCatalog(catalog(saved.appKey));
+      const first = encodeCatalog({
+        ...catalog(saved.appKey),
+        pinnedEnvironmentIds: [EnvironmentId.make("desk")],
+      });
+      const last = encodeCatalog(
+        change === "disable" ? catalog(saved.appKey, machine, false) : catalog("new"),
+      );
+      const writes: string[] = [];
+      let stored = original;
+      const ipc = Layer.merge(
+        Layer.succeed(SealedMachines.SealedMachines, machines),
+        Layer.succeed(DesktopConnectionCatalogStore, {
+          get: Effect.sync(() => Option.some(stored)),
+          set: (raw) =>
+            Effect.gen(function* () {
+              if (raw === first) {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(finish);
+              }
+              writes.push(raw);
+              stored = raw;
+              return true;
+            }),
+        }),
+      );
+      const load = getConnectionCatalog.handler(undefined, window.event).pipe(Effect.provide(ipc));
+      const write = (raw: string) =>
+        setConnectionCatalog.handler(raw, window.event).pipe(Effect.provide(ipc));
+      expect(yield* load).toBe(original);
+      const saving = yield* write(first).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      window.emit("did-navigate");
+      const after = yield* Effect.gen(function* () {
+        const seen = yield* load;
+        expect(yield* write(last)).toBe(true);
+        return seen;
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(finish, undefined);
+      expect(yield* Fiber.join(saving)).toBe(true);
+      expect(yield* Fiber.join(after)).toBe(first);
+      expect(writes).toEqual([first, last]);
+      expect(stored).toBe(last);
+      expect((yield* machines.open(saved)).type).toBe("failed");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([true, false])(
+  "only pairing commits a same-key invitation, same address=%s",
+  (sameAddress) =>
+    Effect.gen(function* () {
+      const { machines, stored } = yield* setup;
+      const first = sameAddress ? "first" : undefined;
+      yield* machines.reconcile(signed("original", first), true);
+      const current = delayed(41001);
+      current.welcome.resolve();
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      const direct = ["192.168.1.12:7443"];
+      const link = sameAddress
+        ? fresh
+        : { ...fresh, machine: { ...machine, direct: ["192.168.1.11:7443"] } };
+      const candidate = delayed(41002);
+      candidate.welcome.resolve();
+      expect(yield* machines.open(link)).toEqual(accepted(41002));
+      (yield* candidate.started).addresses.put(direct);
+      yield* machines.reconcile(signed("renewed", first));
+      expect(yield* machines.open(saved)).toEqual(accepted(41001));
+      expect(current.close).not.toHaveBeenCalled();
+      expect(stored().addresses).toBeUndefined();
+      yield* machines.reconcile(signed("paired", sameAddress ? "next" : undefined, link.machine));
+      expect(yield* machines.open(saved)).toEqual(accepted(41002));
+      expect(current.close).toHaveBeenCalledTimes(1);
+      expect(stored().addresses).toEqual(direct);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("abandons an unregistered welcome without losing the incumbent or retry key", () =>
@@ -410,6 +606,81 @@ it.effect(
       options.addresses.put(moved);
       expect(stored(next).addresses).toEqual(moved);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps matching learned addresses and gives old unscoped hints a fallback", () =>
+  Effect.gen(function* () {
+    const direct = ["192.168.1.10:7443"];
+    const learned = ["192.168.1.11:7443"];
+    const old = { ...machine, hostname: "", direct };
+    for (const legacy of [false, true]) {
+      const { machines, restart, keepLegacy } = yield* setup;
+      if (legacy) {
+        keepLegacy(old, learned);
+      } else {
+        const current = delayed(41001);
+        current.welcome.resolve();
+        yield* machines.open({ machine: old, appKey: "old" });
+        (yield* current.started).addresses.put(learned);
+      }
+      const after = yield* restart;
+      yield* after.reconcile(catalog("old", old), true);
+      const reopened = delayed(41002);
+      reopened.welcome.resolve();
+      yield* after.open({ machine: old, appKey: "old" });
+      expect((yield* reopened.started).addresses.get()).toEqual(
+        legacy ? [...direct, ...learned] : learned,
+      );
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([true, false])(
+  "restores direct hints only for their pairing, paired again=%s",
+  (pairedAgain) =>
+    Effect.gen(function* () {
+      const { machines, restart } = yield* setup;
+      const target = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+      const learned = ["192.168.1.11:7443"];
+      const open = { machine: target, appKey: saved.appKey };
+      const current = delayed(41001);
+      current.welcome.resolve();
+      yield* machines.open({ ...open, inviteSecret: "first" });
+      (yield* current.started).addresses.put(learned);
+      yield* machines.reconcile(signed("original", "first", target));
+      const after = yield* restart;
+      yield* after.reconcile(signed("renewed", pairedAgain ? "next" : "first", target), true);
+      const reopened = delayed(41002);
+      reopened.welcome.resolve();
+      yield* after.open(open);
+      expect((yield* reopened.started).addresses.get()).toEqual(
+        pairedAgain ? target.direct : learned,
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("uses the committed direct link when shutdown interrupts the hint write", () =>
+  Effect.gen(function* () {
+    const { machines, stored, restart } = yield* setup;
+    const old = { ...machine, hostname: "", direct: ["192.168.1.10:7443"] };
+    const moved = { ...old, direct: ["192.168.1.12:7443"] };
+    const learned = ["192.168.1.11:7443"];
+    yield* machines.reconcile(catalog("old", old), true);
+    const current = delayed(41001);
+    current.welcome.resolve();
+    yield* machines.open({ machine: old, appKey: "old" });
+    (yield* current.started).addresses.put(learned);
+    yield* machines.open({ machine: moved, appKey: "new", inviteSecret: "replace" });
+    expect(stored(old).addresses).toEqual(learned);
+
+    // The new catalog reached disk, but the process stopped before updating the hint file.
+    const after = yield* restart;
+    yield* after.reconcile(catalog("new", moved), true);
+    const reopened = delayed(41002);
+    reopened.welcome.resolve();
+    yield* after.open({ machine: moved, appKey: "new" });
+    expect((yield* reopened.started).addresses.get()).toEqual(moved.direct);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(

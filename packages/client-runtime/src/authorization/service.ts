@@ -97,13 +97,12 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly directEndpoint?: { readonly httpBaseUrl: string; readonly wsBaseUrl: string };
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     /** A saved address paired with this device's DPoP key, which renews with the host itself. */
-    readonly authorizeDirectDpop: (input: {
-      readonly expectedEnvironmentId: EnvironmentId;
-      readonly connectionId: string;
-      readonly httpBaseUrl: string;
-      readonly wsBaseUrl: string;
-      readonly sealedMachineKey?: string;
-    }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
+    readonly authorizeDirectDpop: (
+      input: DirectDpopConnection & {
+        readonly expectedEnvironmentId: EnvironmentId;
+        readonly wsBaseUrl: string;
+      },
+    ) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDirectDpopHttp: (
       connection: DirectDpopConnection,
       rejectedAccessToken?: string,
@@ -641,17 +640,18 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       connection.connectionId,
       Effect.gen(function* () {
         const stored = yield* credentials.get(connection.connectionId, connection.sealedMachineKey);
-        if (Option.isNone(stored) || stored.value._tag !== "DpopConnectionCredential") {
+        if (
+          Option.isNone(stored) ||
+          stored.value._tag !== "DpopConnectionCredential" ||
+          stored.value.registrationId !== connection.registrationId
+        ) {
           return yield* credentialMissingError(connection.connectionId);
         }
         const current = stored.value;
-        const now = yield* Clock.currentTimeMillis;
-        if (
-          current.accessToken !== rejectedAccessToken &&
-          current.expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS > now
-        ) {
-          return current;
-        }
+        const usable = (token: DpopConnectionCredential, at: number) =>
+          token.accessToken !== rejectedAccessToken &&
+          token.expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS > at;
+        if (usable(current, yield* Clock.currentTimeMillis)) return current;
         const proof = yield* signer
           .createProof({
             method: "POST",
@@ -672,16 +672,28 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.withSpan("environment.authorization.directRenewal"),
         );
+        let now = yield* Clock.currentTimeMillis;
         const renewed = new DpopConnectionCredential({
           ...current,
           accessToken: access.access_token,
-          expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+          expiresAtEpochMs: now + access.expires_in * 1_000,
         });
-        const winner = yield* credentials.put(connection.connectionId, renewed, {
-          credential: current,
-          sealedMachineKey: connection.sealedMachineKey,
+        // The tab may have slept through the winning token's lifetime. Retry just the
+        // conditional save against that token, without repeating the signed exchange.
+        let selected = current;
+        for (let attempt = 0; attempt < 2 && usable(renewed, now); attempt++) {
+          const winner = yield* credentials.put(connection.connectionId, renewed, {
+            credential: selected,
+            sealedMachineKey: connection.sealedMachineKey,
+          });
+          selected = winner ?? renewed;
+          now = yield* Clock.currentTimeMillis;
+          if (usable(selected, now)) return selected;
+        }
+        return yield* new ConnectionTransientError({
+          reason: "timeout",
+          ...translatableDetail(msg("Timed out renewing the environment credential.")),
         });
-        return winner ?? renewed;
       }),
     );
   });
@@ -705,6 +717,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       const connection = {
         connectionId: input.connectionId,
         httpBaseUrl: input.httpBaseUrl,
+        ...(input.registrationId === undefined ? {} : { registrationId: input.registrationId }),
         ...(input.sealedMachineKey === undefined
           ? {}
           : { sealedMachineKey: input.sealedMachineKey }),

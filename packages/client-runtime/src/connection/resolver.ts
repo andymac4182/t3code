@@ -151,14 +151,16 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         ...translatableDetail(...pairingDenial),
       });
     }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
-          onSome: Effect.succeed,
-        }),
-      ),
-    );
+    const credential = yield* credentials
+      .get(credentialConnectionId(target.connectionId), profile.sealed?.key)
+      .pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
+            onSome: Effect.succeed,
+          }),
+        ),
+      );
     if (isSealedTarget(target) !== (profile.sealed !== undefined)) {
       return yield* profileMissingError(target.connectionId);
     }
@@ -180,6 +182,9 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         ? yield* remote.authorizeDirectDpop({
             ...direct,
             connectionId: credentialConnectionId(target.connectionId),
+            ...(credential.registrationId === undefined
+              ? {}
+              : { registrationId: credential.registrationId }),
           })
         : yield* remote.authorizeBearer({
             ...direct,

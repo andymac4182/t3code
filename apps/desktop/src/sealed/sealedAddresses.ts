@@ -11,30 +11,73 @@ export interface KnownAddresses {
   readonly put: (addresses: readonly string[]) => boolean;
 }
 
-export const readKeptAddresses = (kept: unknown): string[] => readDirectAddresses(kept) ?? [];
+type KeptAddresses =
+  | readonly string[]
+  | {
+      readonly fromLink: readonly string[];
+      readonly direct: readonly string[];
+      readonly registrationId?: string;
+    };
+
+export const readKeptAddresses = (kept: unknown): KeptAddresses => {
+  if (typeof kept === "object" && kept !== null && "fromLink" in kept && "direct" in kept) {
+    const fromLink = readDirectAddresses(kept.fromLink);
+    const direct = readDirectAddresses(kept.direct);
+    if (!fromLink || !direct) return [];
+    if (!("registrationId" in kept)) return { fromLink, direct };
+    return typeof kept.registrationId === "string"
+      ? { fromLink, direct, registrationId: kept.registrationId }
+      : [];
+  }
+  return readDirectAddresses(kept) ?? [];
+};
 
 export const addressesOf = (
-  lists: MachineLists,
+  lists: MachineLists<KeptAddresses>,
   machine: string,
   fromLink: readonly string[] = [],
   withInvite = false,
   directOnly = false,
+  registrationId?: () => string | undefined,
 ): KnownAddresses => {
   // A fresh link may be the only way back. After the welcome, the machine's answer wins again.
   let useLink = withInvite && fromLink.length > 0;
   const get = () => {
     const saved = lists.get(machine);
-    return useLink || saved === undefined || (directOnly && saved.length === 0) ? fromLink : saved;
+    if (useLink || saved === undefined) return fromLink;
+    // The catalog commits before this best-effort file. A previous link's hints can outlive it.
+    if ("fromLink" in saved) {
+      return saved.registrationId === registrationId?.() &&
+        saved.fromLink.join() === fromLink.join() &&
+        saved.direct.length > 0
+        ? saved.direct
+        : fromLink;
+    }
+    if (!directOnly) return saved;
+    if (registrationId?.() !== undefined) return fromLink;
+    // Old files stored just the list. It may still be the only way back to the machine.
+    return readDirectAddresses([...new Set([...fromLink, ...saved])]) ?? fromLink;
   };
   return {
     get,
     put: (addresses) => {
+      const replace = directOnly && useLink;
       useLink = false;
+      const previous = get();
       // A direct-only link has no relay to fall back to when a welcome carries no hints.
-      const next = directOnly && addresses.length === 0 ? fromLink : addresses;
-      if ((lists.get(machine) ?? fromLink).join() === next.join()) return false;
-      lists.set(machine, [...next]);
-      return true;
+      const fallback = replace ? fromLink : previous;
+      const next = directOnly && addresses.length === 0 ? fallback : addresses;
+      const changed = previous.join() !== next.join();
+      if (changed || replace) {
+        const id = registrationId?.();
+        lists.set(
+          machine,
+          directOnly
+            ? { fromLink, direct: next, ...(id === undefined ? {} : { registrationId: id }) }
+            : next,
+        );
+      }
+      return changed;
     },
   };
 };

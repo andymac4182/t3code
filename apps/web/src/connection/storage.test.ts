@@ -73,7 +73,15 @@ describe("ConnectionStorage.makeCatalogStore", () => {
 
   it.effect("keeps another tab's relink or removal between a renewal read and commit", () =>
     Effect.gen(function* () {
-      for (const replacement of [withCredential(relinked), emptyCatalog]) {
+      const pairedAgain = new DpopConnectionCredential({
+        ...refreshed,
+        registrationId: "new-pairing",
+      });
+      for (const replacement of [
+        withCredential(relinked),
+        emptyCatalog,
+        withCredential(pairedAgain),
+      ]) {
         let stored = encodeCatalog(withCredential(expired));
         const read = yield* Deferred.make<void>();
         const resume = yield* Deferred.make<void>();
@@ -177,6 +185,7 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       for (const replacement of [
         withCredential(expired, "different"),
         withCredential(relinked),
+        withCredential(new DpopConnectionCredential({ ...expired, registrationId: "new-pairing" })),
         emptyCatalog,
       ]) {
         stored = saved;
@@ -188,6 +197,7 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       }
       const winner = new DpopConnectionCredential({ ...refreshed, accessToken: "another-tab" });
       stored = encodeCatalog(withCredential(winner));
+      expect(yield* store.credentials.get(connectionId, machine.key)).toEqual(Option.some(winner));
       expect(yield* renew).toEqual(winner);
       expect(writes).toHaveLength(0);
       stored = saved;
