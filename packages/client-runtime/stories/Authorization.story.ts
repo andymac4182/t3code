@@ -52,18 +52,18 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
             }),
           );
           state.storage.credentials.set(connectionId, original);
-          state.storage.beforeCredentialPut = () =>
-            Effect.gen(function* () {
+          state.storage.beforeCredentialPut = Effect.fn("beforeCredentialPut")(
+            function* () {
               state.storage.beforeCredentialPut = undefined;
               const other = yield* Authorization.RemoteEnvironmentAuthorization;
               winner = (yield* other.authorizeDirectDpopHttp(directConnection)).accessToken;
-            }).pipe(
-              Effect.provide(
-                Authorization.layerWithOptions().pipe(
-                  Layer.provide([state.runtimeLayer(), state.platform.makeLayer()]),
-                ),
+            },
+            Effect.provide(
+              Authorization.layerWithOptions().pipe(
+                Layer.provide([state.runtimeLayer(), state.platform.makeLayer()]),
               ),
-            );
+            ),
+          );
           yield* state
             .auth()
             .renewDpopBeforeExpiry({
@@ -135,15 +135,14 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
             );
             yield* Deferred.await(exchanged);
             yield* TestClock.adjust("2 minutes");
-            state.storage.beforeCredentialPut = () =>
-              Effect.gen(function* () {
-                state.storage.beforeCredentialPut = undefined;
-                yield* Deferred.succeed(commit, undefined);
-                const first = yield* Fiber.join(earlier);
-                yield* TestClock.adjust(
-                  first.expiresAtEpochMs - (yield* Clock.currentTimeMillis) - remaining,
-                );
-              });
+            state.storage.beforeCredentialPut = Effect.fn("beforeCredentialPut")(function* () {
+              state.storage.beforeCredentialPut = undefined;
+              yield* Deferred.succeed(commit, undefined);
+              const first = yield* Fiber.join(earlier);
+              yield* TestClock.adjust(
+                first.expiresAtEpochMs - (yield* Clock.currentTimeMillis) - remaining,
+              );
+            });
             const selected = yield* state.auth().authorizeDirectDpopHttp(direct);
             const first = yield* Fiber.join(earlier);
             expect(selected.expiresAtEpochMs - (yield* Clock.currentTimeMillis)).toBeGreaterThan(
