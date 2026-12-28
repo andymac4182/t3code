@@ -118,13 +118,15 @@ export async function openSealedGateway(
   let serverFirstUntil = 0;
   const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
 
-  const requestDirect = () => {
-    askedOn = watch.read();
-    return { network: askedOn, order: ++sent, expiresAt: Date.now() + OFFER_MS };
-  };
-
   const known = (lane: Lane, signal = lifetime.signal) => {
     const onSilence = () => (serverFirstUntil = Date.now() + SERVER_FIRST_MS);
+    const requestDirect = () => {
+      const network = watch.read();
+      // Reading can itself cancel a discovery that set out on another network.
+      if (signal.aborted || network.here.length === 0) return;
+      askedOn = network;
+      return { network, order: ++sent, expiresAt: Date.now() + OFFER_MS };
+    };
     return {
       machine: options.machine,
       appKey: options.appKey,
@@ -205,7 +207,8 @@ export async function openSealedGateway(
       return !same;
     }
     if (!direct) forgetOffer();
-    return said.direct !== undefined && addresses.put(said.direct) && !direct;
+    if (!said.direct || (options.machine.hostname === "" && said.direct.length === 0)) return false;
+    return addresses.put(said.direct) && !direct;
   };
 
   const forget = (lane: Lane, opening: Promise<Way>) => {
@@ -322,11 +325,12 @@ export async function openSealedGateway(
   const askForDirect = async (network: Network) => {
     const opening = lanes.get("requests");
     const byServer = await opening?.catch(() => undefined);
+    if (!byServer || byServer.direct) return;
+    if (invite !== undefined) await byServer.connection.welcomed;
     if (
-      !byServer ||
-      byServer.direct ||
       invite !== undefined ||
       closed ||
+      askedOn === network ||
       network.signal.aborted ||
       lanes.get("requests") !== opening
     )
@@ -357,7 +361,7 @@ export async function openSealedGateway(
     // A hello between polls can already have started the direct connections on this visit.
     if (passing?.network === network) return;
     if (addresses.get().length > 0) void lookForDirect();
-    else if (onRequest && askedOn !== network) askForDirect(network).catch(() => undefined);
+    else if (onRequest && network.here.length > 0) askForDirect(network).catch(() => undefined);
   };
 
   const server = NodeHttp.createServer({ requestTimeout: 0 });
