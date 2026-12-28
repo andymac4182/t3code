@@ -1980,6 +1980,72 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isTrue(Option.isNone(yield* secrets.get("bitbucket-access-token")));
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
+  it.effect.each(["read-secret", "write-secret"] as const)(
+    "keeps the original document after a failed legacy secret copy (%s)",
+    (operation) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const name = (field: string) =>
+          sourceControlHostSecretName({ kind: "bitbucket", field, serverHost: null });
+        const denied = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: operation === "read-secret" ? "readFile" : "rename",
+        });
+        let blocked = true;
+        const failingFs = FileSystem.FileSystem.of({
+          ...fs,
+          readFile: (file) =>
+            blocked &&
+            operation === "read-secret" &&
+            path.basename(file) === "bitbucket-api-token.bin"
+              ? Effect.fail(denied)
+              : fs.readFile(file),
+          rename: (from, to) =>
+            blocked &&
+            operation === "write-secret" &&
+            path.basename(to) === name("apiToken") + ".bin"
+              ? Effect.fail(denied)
+              : fs.rename(from, to),
+        });
+        yield* Effect.gen(function* () {
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          const encoder = new TextEncoder();
+          yield* store.set("bitbucket-access-token", encoder.encode("access"));
+          yield* store.set("bitbucket-api-token", encoder.encode("api"));
+          const original = JSON.stringify({
+            bitbucket: { accessToken: SECRET_REDACTED, apiToken: SECRET_REDACTED },
+            projectAutoPullOverrides: { legacy: true },
+          });
+          yield* fs.writeFileString(settingsPath, original);
+          assert.equal((yield* Effect.flip(service.getSettings)).operation, operation);
+          assert.equal(yield* fs.readFileString(settingsPath), original);
+          assert.equal(
+            (yield* Effect.flip(service.updateSettings({ defaultAutoPull: true }))).operation,
+            operation,
+          );
+          assert.equal(yield* fs.readFileString(settingsPath), original);
+          assert.isTrue(Option.isNone(yield* store.get(name("accessToken"))));
+          blocked = false;
+          const recovered = yield* service.getSettings;
+          assert.deepEqual(recovered.sourceControlHosts.bitbucket, {
+            accessToken: "access",
+            apiToken: "api",
+          });
+          assert.isTrue(
+            recovered.projectSettingsOverrides[ProjectId.make("legacy")]?.defaultAutoPull,
+          );
+          assert.isTrue(Option.isNone(yield* store.get("bitbucket-api-token")));
+        }).pipe(
+          Effect.provide(layerServerSettingsWithSecrets()),
+          Effect.provideService(FileSystem.FileSystem, failingFs),
+        );
+      }),
+  );
+
   it.effect.each(["inline", "legacy"] as const)(
     "rolls back a rejected %s secret migration before retrying a redacted file",
     (kind) =>
