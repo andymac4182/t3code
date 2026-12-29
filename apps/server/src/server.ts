@@ -443,10 +443,7 @@ const layerHttpServer = Layer.unwrap(
     const settings = yield* ServerSettings.ServerSettingsService;
     const closedSealed: HostSealedSettings = { mode: "only", listen: null, hosted: false };
     const readSealed = Effect.gen(function* () {
-      if (
-        !ManagedLimits.allowsRemoteClients(policy) ||
-        (yield* SealedConnections.isLegacySealedProvider)
-      ) {
+      if (!ManagedLimits.allowsRemoteClients(policy)) {
         return { mode: "off", listen: null, hosted: false } satisfies HostSealedSettings;
       }
       const choice = yield* settings.getConnectionSettings;
@@ -723,7 +720,6 @@ const layerAuth = EnvironmentAuth.layer.pipe(
 const layerCloudManagedEndpointRuntime = Layer.mergeAll(
   layerRelayClient,
   CloudManagedEndpointRuntime.layer.pipe(
-    Layer.provide(SealedConnections.layerChoice.pipe(Layer.provide(layerServerSettings))),
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(layerRelayClient),
     Layer.provide(

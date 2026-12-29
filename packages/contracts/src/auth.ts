@@ -534,8 +534,9 @@ export type RemoveSealedDeviceResult = typeof RemoveSealedDeviceResult.Type;
 
 export const SealedLinkUnavailableReason = Schema.Literals([
   "off",
+  /** Compatibility with hosts that issued pairing links through the relay connector. */
   "no-connector",
-  /** The connector has not started with the setting on yet, or is too old to know it. */
+  /** The host could not issue an invite with a usable address. */
   "not-serving",
   /** The request came by way of a server that could read the link in the answer. */
   "not-at-the-machine",

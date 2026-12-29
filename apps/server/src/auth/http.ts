@@ -43,12 +43,10 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-import * as Path from "effect/Path";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SealedConnections from "../cloud/SealedConnections.ts";
 import { sealedHostRequestRoute } from "../cloud/SealedHostHttp.ts";
@@ -310,11 +308,8 @@ export const layer = HttpApiBuilder.group(
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
-    const connector = yield* Effect.context<
-      | EnvironmentAuth.EnvironmentAuth
-      | ProcessRunner.ProcessRunner
-      | ServerConfig.ServerConfig
-      | Path.Path
+    const sealedHost = yield* Effect.context<
+      EnvironmentAuth.EnvironmentAuth | ServerConfig.ServerConfig
     >();
 
     return handlers
@@ -647,7 +642,7 @@ export const layer = HttpApiBuilder.group(
                 serverSettings.getConnectionSettings,
                 (settings) => settings.sealedConnectionsListen,
               ),
-            }).pipe(Effect.provide(connector));
+            }).pipe(Effect.provide(sealedHost));
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
             failEnvironmentAuthInvalid(
@@ -672,7 +667,7 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.auth.sealedDevices")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthAccessReadScope);
-          return { devices: yield* SealedConnections.listDevices.pipe(Effect.provide(connector)) };
+          return { devices: yield* SealedConnections.listDevices.pipe(Effect.provide(sealedHost)) };
         }),
       )
       .handle(
@@ -682,7 +677,7 @@ export const layer = HttpApiBuilder.group(
           yield* requireEnvironmentScope(AuthAccessWriteScope);
           return {
             removed: yield* SealedConnections.removeDevice(args.payload.id).pipe(
-              Effect.provide(connector),
+              Effect.provide(sealedHost),
             ),
           };
         }),

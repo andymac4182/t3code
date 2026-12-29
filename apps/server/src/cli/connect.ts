@@ -927,7 +927,7 @@ const describeUnavailableLink = (reason: SealedLinkUnavailableReason): string =>
       return RelayConnector.NOT_INSTALLED_REASON;
     case "not-serving":
     case "not-at-the-machine":
-      return "This machine does not take encrypted connections yet. Start T3 Code with T3 Connect linked, and check that its relay connector is up to date.";
+      return "This machine does not take encrypted connections yet. Start T3 Code and configure a private listener or a reachable Connect hostname.";
   }
 };
 
@@ -1025,7 +1025,7 @@ const encryptionListenCommand = Command.make("listen", {
         yield* saveEncryptionSetting("sealedConnectionsListen", listen);
         if (listen === "ask") {
           return yield* Console.log(
-            "Saved `ask` for direct encrypted connections. This requires a compatible relay connector. Run `t3 connect encryption listen off` to turn it off.",
+            "Saved `ask` for direct encrypted connections. Run `t3 connect encryption listen off` to turn it off.",
           );
         }
         yield* Console.log(

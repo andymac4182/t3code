@@ -363,17 +363,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const { settingsPath } = yield* ServerConfig.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
       const settings = yield* ServerSettingsModule.ServerSettingsService;
-      const choice = yield* SealedConnections.SealedConnectionsChoice;
       const mode = SealedConnections.chosenMode(settings);
       assert.isFalse(yield* fs.exists(settingsPath));
-      assert.deepEqual(yield* choice.current, { mode: "off", listen: null });
       assert.equal(yield* mode, "off");
 
       yield* settings.updateSettings({ sealedConnections: "on" });
-      assert.deepEqual(yield* choice.current, {
-        mode: "on",
-        listen: SealedConnections.DEFAULT_DIRECT_LISTEN,
-      });
+      assert.equal(yield* mode, "on");
 
       const listen = "127.0.0.1:7443";
       yield* settings.updateSettings({
@@ -381,11 +376,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         sealedConnectionsListen: listen,
       });
       const saved = yield* fs.readFileString(settingsPath);
-      assert.deepEqual(yield* choice.current, { mode: "only", listen });
 
       yield* fs.writeFileString(settingsPath, '{"sealedConnections":');
-      // A connector can restart before the file watcher refreshes the ordinary cache.
-      assert.isTrue(yield* Effect.isFailure(choice.current));
+      // The sealed listener must read the file even before the settings cache is refreshed.
       assert.isTrue(yield* Effect.isFailure(mode));
       assert.equal((yield* Effect.flip(settings.updateSettings({}))).operation, "read-file");
       const fallback = yield* settings.getSettings;
@@ -396,15 +389,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isTrue(yield* Effect.isFailure(mode));
       assert.isTrue(yield* Effect.isFailure(settings.updateSettings({ defaultAutoPull: true })));
       assert.isFalse(yield* fs.exists(settingsPath));
-      assert.isTrue(yield* Effect.isFailure(choice.current));
 
       yield* fs.makeDirectory(settingsPath);
       assert.isTrue(yield* Effect.isFailure(settings.updateSettings({})));
-      assert.isTrue(yield* Effect.isFailure(choice.current));
       assert.isTrue(yield* Effect.isFailure(mode));
       yield* fs.remove(settingsPath);
       yield* fs.writeFileString(settingsPath, saved);
-      assert.deepEqual(yield* choice.current, { mode: "only", listen });
       assert.equal(yield* mode, "only");
 
       yield* fs.writeFileString(settingsPath, '{"sealedConnections":"invalid"}');
@@ -413,14 +403,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
       yield* settings.updateSettings({ sealedConnections: "on" });
       assert.equal(yield* mode, "on");
-      assert.deepEqual(yield* choice.current, { mode: "on", listen });
       yield* settings.updateSettings({ sealedConnections: "off", sealedConnectionsListen: "" });
       assert.notInclude(yield* fs.readFileString(settingsPath), '"sealedConnections"');
-      assert.deepEqual(yield* choice.current, { mode: "off", listen: null });
       assert.equal(yield* mode, "off");
-    }).pipe(
-      Effect.provide(SealedConnections.layerChoice.pipe(Layer.provideMerge(layerServerSettings()))),
-    ),
+    }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
