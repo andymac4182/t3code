@@ -13,7 +13,7 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as PkiJS from "pkijs";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
-import { readDirectAddresses } from "@t3tools/shared/remote";
+import { readDirectAddresses, SEALED_GATEWAY_OPEN_TIMEOUT_MS } from "@t3tools/shared/remote";
 import type { Network } from "./networkAddresses.ts";
 import { readTickets, ticketOfLink, type SealedTickets } from "./sealedTickets.ts";
 
@@ -32,7 +32,7 @@ const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
 const CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
 // TCP, WebSocket, TLS, welcome and admission take several round trips before the app
 // can send. Leave room for retransmissions on links with seconds of propagation delay.
-export const OPEN_TIMEOUT_MS = 120_000;
+export const OPEN_TIMEOUT_MS = SEALED_GATEWAY_OPEN_TIMEOUT_MS;
 const PING_INTERVAL_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
 const ACTIVE_PING_INTERVAL_MS = 4_000;

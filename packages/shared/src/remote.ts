@@ -9,6 +9,11 @@ const PAIRING_APP_LINK_PARAM = "pairingUrl";
 const APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
 const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 
+/** A sealed route includes both the desktop gateway dial and the app's HTTP/RPC setup. */
+export const SEALED_GATEWAY_OPEN_TIMEOUT_MS = 120_000;
+export const SEALED_ROUTE_OPEN_TIMEOUT_MS = SEALED_GATEWAY_OPEN_TIMEOUT_MS + 60_000;
+export const SEALED_ROUTE_PROBE_TIMEOUT_MS = 75_000;
+
 export const readHashParams = (url: URL): URLSearchParams =>
   new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
 

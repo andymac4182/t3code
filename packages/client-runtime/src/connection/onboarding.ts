@@ -1,3 +1,4 @@
+import { SEALED_ROUTE_PROBE_TIMEOUT_MS } from "@t3tools/shared/remote";
 import { msg } from "gt-i18n";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";
@@ -172,9 +173,11 @@ const preparePairingRegistration = Effect.fn(
 )(function* (input: PairingConnectionInput & { readonly sealed?: SealedMachine }) {
   const target = yield* resolvePairingTarget(input);
   const { sealed } = input;
+  const sealedTimeout = sealed === undefined ? {} : { timeoutMs: SEALED_ROUTE_PROBE_TIMEOUT_MS };
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
     httpBaseUrl: target.httpBaseUrl,
+    ...sealedTimeout,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
   // Checked before redeeming the one-time code, so a wrong link is not spent.
   if (
@@ -231,6 +234,7 @@ const preparePairingRegistration = Effect.fn(
       credential: target.credential,
       clientMetadata: presentation.metadata,
       dpopProof: dpopProof.value,
+      ...sealedTimeout,
     }).pipe(
       // A rejected pairing code carries no DPoP reason; only a reported DPoP failure gets its hint.
       Effect.mapError((error) =>
@@ -253,6 +257,7 @@ const preparePairingRegistration = Effect.fn(
     httpBaseUrl: target.httpBaseUrl,
     credential: target.credential,
     clientMetadata: presentation.metadata,
+    ...sealedTimeout,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
 
   return new BearerConnectionRegistration({

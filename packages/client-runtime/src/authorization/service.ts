@@ -1,3 +1,4 @@
+import { SEALED_ROUTE_PROBE_TIMEOUT_MS } from "@t3tools/shared/remote";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { AuthAccessTokenType, connectDeviceVerificationCode } from "@t3tools/contracts/auth";
@@ -263,12 +264,12 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           : yield* fetchDescriptor(
               input.httpBaseUrl,
               input.connectionMethod,
-              // SSH forwards and sealed gateways listen on loopback but reach a remote host.
-              input.connectionMethod === "direct" &&
-                input.sealedMachineKey === undefined &&
-                isNearbyAddress(input.httpBaseUrl)
-                ? NEARBY_DESCRIPTOR_TIMEOUT_MS
-                : undefined,
+              // A sealed gateway's loopback URL does not reflect the remote path's RTT.
+              input.sealedMachineKey !== undefined
+                ? SEALED_ROUTE_PROBE_TIMEOUT_MS
+                : input.connectionMethod === "direct" && isNearbyAddress(input.httpBaseUrl)
+                  ? NEARBY_DESCRIPTOR_TIMEOUT_MS
+                  : undefined,
             ).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         return yield* environmentMismatchError({
@@ -307,6 +308,9 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
                 bearerToken: input.bearerToken,
                 clientMetadata: presentation.metadata,
                 connectionMethod: input.connectionMethod,
+                ...(input.sealedMachineKey === undefined
+                  ? {}
+                  : { timeoutMs: SEALED_ROUTE_PROBE_TIMEOUT_MS }),
               }).pipe(
                 Effect.mapError(mapRemoteEnvironmentError),
                 Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -698,6 +702,9 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           credential: current.accessToken,
           credentialType: AuthAccessTokenType,
           dpopProof: proof,
+          ...(connection.sealedMachineKey === undefined
+            ? {}
+            : { timeoutMs: SEALED_ROUTE_PROBE_TIMEOUT_MS }),
         }).pipe(
           Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
           Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -768,6 +775,9 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
               ),
           clientMetadata: presentation.metadata,
           connectionMethod: "direct",
+          ...(input.sealedMachineKey === undefined
+            ? {}
+            : { timeoutMs: SEALED_ROUTE_PROBE_TIMEOUT_MS }),
         }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.result);
       let credential = yield* directDpopToken(connection);
       let socket = yield* openSocket(credential);

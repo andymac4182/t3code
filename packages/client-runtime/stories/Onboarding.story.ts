@@ -657,6 +657,61 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
     );
   });
 
+  it.effect(
+    "connects and reconnects to a sealed machine whose socket takes 40 seconds to open",
+    () => {
+      const origin = "http://127.0.0.1:5123";
+      const desk = Story.Host.define("env-slow-sealed", {
+        label: "Slow sealed host",
+        httpBaseUrl: "https://desk.example.test",
+        aliasOrigins: [origin],
+        dpopEnabled: true,
+        capabilities: {
+          repositoryIdentity: true,
+          connectionProbe: true,
+          accessTokenRenewal: true,
+          sessionKeyPairing: true,
+        },
+      });
+
+      return Story.make({ name: "sealed-slow-socket-recovery", hosts: [desk] })(
+        Onboarding.configureSealed({
+          httpBaseUrl: origin + "/",
+          wsBaseUrl: "ws://127.0.0.1:5123/",
+        }),
+        Connection.setEndpoint(desk, { origin, socketOpenDelay: "40 seconds" }),
+        Onboarding.pairSealed(desk, { anew: true }),
+        Story.Client.awaitPhase(desk, "connecting"),
+        Story.do("await the first WebSocket dial", (state) => state.host(desk).awaitSocket(0)),
+        Story.advance("20 seconds"),
+        Connection.expectState(desk, { phase: "connecting", minAttempt: 1 }),
+        Story.advance("21 seconds"),
+        Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+        Connection.expectTransport(desk, { socketCount: 1 }),
+
+        Connection.setEndpoint(desk, { origin, suppressPong: true }),
+        Story.Network.wakeup("application-active-probe"),
+        Story.advance("20 seconds"),
+        Connection.expectState(desk, { phase: "connected", generation: 1 }),
+        Connection.setEndpoint(desk, { origin, suppressPong: false, httpDelay: "12 seconds" }),
+        Story.Host.dropSockets(desk, { code: 1012 }),
+        Story.Client.awaitPhase(desk, "backoff"),
+        Story.advance("2 seconds"),
+        Story.Client.awaitPhase(desk, "connecting"),
+        // Descriptor and WebSocket authorization run as separate HTTP requests.
+        Story.advance("13 seconds"),
+        Story.advance("13 seconds"),
+        Story.advance("13 seconds"),
+        Story.do("await the replacement WebSocket dial", (state) =>
+          state.host(desk).awaitSocket(1),
+        ),
+        Story.advance("41 seconds"),
+        Story.Client.awaitConnected(desk, { minGeneration: 2 }),
+        Connection.expectTransport(desk, { socketCount: 2 }),
+      );
+    },
+  );
+
   it.effect("leaves a sealed machine no way back to a connection that can be read", () => {
     const desk = Story.Host.define("env-sealed", {
       label: "Desk",
