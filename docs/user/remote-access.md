@@ -21,7 +21,7 @@ This experimental option is off by default. On a standard hosted T3 Connect link
 
 Eligible HTTP request and response bodies use zstd compression within the encrypted connection. T3 Code samples bodies of known size and skips compression when the sample barely shrinks. Authentication requests and already compressed bodies are excluded.
 
-Use a desktop app and a T3 Code host that support sealed mutual TLS. Existing custom Agent Uplink hosts continue using their configured relay connector and pairing keys.
+Use a desktop app and a T3 Code host that support sealed mutual TLS. A custom relay can use its own connector and pairing keys.
 
 1. On the host, run `t3 connect encryption set on`. This keeps regular connections available for your other devices. Nearby devices can also reach the host without the T3 Connect server, including when that server is down.
 2. Run `t3 connect encryption link` on the host. For an older hosted link that has no saved public address, use `t3 connect encryption link --host <tunnel-hostname>`. Keep the pairing link private. Anyone with it can use it once within ten minutes.

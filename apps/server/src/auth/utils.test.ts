@@ -79,6 +79,12 @@ describe("isDirectRouteRequest", () => {
     {
       route: "a t3_relay tunnel used from a tailnet",
       peer: "127.0.0.1",
+      headers: { "x-forwarded-for": "100.101.102.103", "x-t3-relay-request": "r-1" },
+      direct: false,
+    },
+    {
+      route: "an older relay tunnel used from a tailnet",
+      peer: "127.0.0.1",
       headers: { "x-forwarded-for": "100.101.102.103", "x-agent-uplink-request": "r-1" },
       direct: false,
     },

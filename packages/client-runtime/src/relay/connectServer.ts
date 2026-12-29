@@ -1,4 +1,4 @@
-import { buildConnectClerkAuthorizeUrl, CONNECT_OAUTH_SCOPES } from "@t3tools/shared/connectAuth";
+import { buildConnectPkceAuthorizeUrl, CONNECT_OAUTH_SCOPES } from "@t3tools/shared/connectAuth";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Clock from "effect/Clock";
@@ -247,7 +247,7 @@ export const makeConnectServerSignInRequest = Effect.fn(
     verifier: Base64Url.encode(yield* random.randomBytes(32)),
   };
   const authorizationUrl = new URL(
-    buildConnectClerkAuthorizeUrl({
+    buildConnectPkceAuthorizeUrl({
       authorizationEndpoint: input.server.authorizationEndpoint,
       clientId: input.clientId,
       redirectUri: input.redirectUri,
@@ -376,8 +376,8 @@ export const refreshConnectServerGrant = Effect.fn("clientRuntime.connectServer.
         SchemaError: (cause) => Effect.fail(unreachable(cause)),
         TimeoutError: (cause) => Effect.fail(unreachable(cause)),
       }),
-      // A lost answer may have spent this refresh token. Servers take it again for a short while
-      // (Agent Uplink: a minute) and later end the sign-in, so every attempt fits in that time.
+      // A lost answer may have spent this refresh token. Servers may take it again for a
+      // short while, such as a minute, and later end the sign-in, so every attempt fits in that.
       Effect.retry({
         while: (error) => error._tag === "ConnectServerUnreachableError",
         schedule: Schedule.exponential("1 second"),

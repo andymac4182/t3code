@@ -532,27 +532,29 @@ describe("ConnectReachability endpoint probe", () => {
 });
 
 describe("ConnectReachability with a t3_relay tunnel", () => {
-  it.effect("reads why the edge answered instead of this server from its header", () =>
-    Effect.gen(function* () {
-      for (const [status, code, cause] of [
-        [503, "device_offline", "no_connector"],
-        [502, "service_unreachable", "origin_unreachable"],
-        [504, "device_timeout", "unexpected_response"],
-      ] as const) {
-        const result = yield* ConnectReachability.ConnectReachability.use(
-          (reachability) => reachability.check,
-        ).pipe(
-          Effect.provide(
-            reachabilityLayer(
-              Effect.succeed({ status, body: "", headers: { "agent-uplink-error": code } }),
-              () => Effect.succeed(false),
-              { connector: { ...connected, providerKind: "t3_relay" } },
+  it.effect.each(["x-t3-relay-error", "agent-uplink-error"])(
+    "reads why the edge answered instead of this server from %s",
+    (header) =>
+      Effect.gen(function* () {
+        for (const [status, code, cause] of [
+          [503, "device_offline", "no_connector"],
+          [502, "service_unreachable", "origin_unreachable"],
+          [504, "device_timeout", "unexpected_response"],
+        ] as const) {
+          const result = yield* ConnectReachability.ConnectReachability.use(
+            (reachability) => reachability.check,
+          ).pipe(
+            Effect.provide(
+              reachabilityLayer(
+                Effect.succeed({ status, body: "", headers: { [header]: code } }),
+                () => Effect.succeed(false),
+                { connector: { ...connected, providerKind: "t3_relay" } },
+              ),
             ),
-          ),
-        );
-        expect(result).toMatchObject({ cause });
-      }
-    }),
+          );
+          expect(result).toMatchObject({ cause });
+        }
+      }),
   );
 
   it.effect("does not blame Cloudflare's edge when the connector is offline", () =>

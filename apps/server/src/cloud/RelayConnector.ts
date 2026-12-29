@@ -21,7 +21,9 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 const PATH_VARIABLE = "T3CODE_RELAY_CONNECTOR_PATH";
 /** Under the server's state directory. */
 export const STATE_DIRECTORY = "relay-connector";
-const EXECUTABLE_NAME = "tunnel-exit-node";
+const EXECUTABLE_NAME = "t3-relay-connector";
+// Keep existing PATH installations working during the executable rename.
+const LEGACY_EXECUTABLE_NAME = "tunnel-exit-node";
 const HEARTBEAT_INTERVAL = Duration.seconds(15);
 const MISSED_HEARTBEATS_BEFORE_RESTART = 3;
 
@@ -89,8 +91,15 @@ export const resolveExecutable = Effect.fn("RelayConnector.resolveExecutable")(f
 ) {
   const platform = yield* HostProcess.Platform;
   const resolve = yield* SpawnExecutableResolution;
-  const command = configuredPath(env) ?? EXECUTABLE_NAME;
-  return (yield* Effect.promise(async () => resolve(command, platform, env))) ?? null;
+  const override = configuredPath(env);
+  return yield* Effect.promise(async () => {
+    if (override !== null) return (await resolve(override, platform, env)) ?? null;
+    return (
+      (await resolve(EXECUTABLE_NAME, platform, env)) ??
+      (await resolve(LEGACY_EXECUTABLE_NAME, platform, env)) ??
+      null
+    );
+  });
 });
 
 /** Whether connections that the relay cannot read are taken, and where besides at the relay. */

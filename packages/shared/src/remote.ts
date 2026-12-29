@@ -14,6 +14,15 @@ export const SEALED_GATEWAY_OPEN_TIMEOUT_MS = 120_000;
 export const SEALED_ROUTE_OPEN_TIMEOUT_MS = SEALED_GATEWAY_OPEN_TIMEOUT_MS + 60_000;
 export const SEALED_ROUTE_PROBE_TIMEOUT_MS = 75_000;
 
+type RelayHeaders = Readonly<Record<string, string | readonly string[] | undefined>>;
+
+// The older edge markers still appear during rolling upgrades.
+export const hasRelayRequestMarker = (headers: RelayHeaders): boolean =>
+  headers["x-t3-relay-request"] !== undefined || headers["x-agent-uplink-request"] !== undefined;
+
+export const readRelayError = (headers: RelayHeaders) =>
+  headers["x-t3-relay-error"] ?? headers["agent-uplink-error"];
+
 export const readHashParams = (url: URL): URLSearchParams =>
   new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
 
