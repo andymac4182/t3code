@@ -6,7 +6,14 @@ import * as NodeTls from "node:tls";
 
 import { expect, it, vi } from "@effect/vitest";
 
-import { generateAppKey, openHttp, openTls, passFor } from "./sealedConnection.ts";
+import {
+  generateAppKey,
+  openHttp,
+  openTls,
+  passFor,
+  probeSealedHttp,
+  setSealedHttpActive,
+} from "./sealedConnection.ts";
 import { MACHINE } from "./testKeys.ts";
 
 /** Lets `use` connect to the machine, and says what reached it inside the encryption. */
@@ -126,6 +133,45 @@ it("can be put away while it opens", async () => {
     vi.advanceTimersByTime(60_000);
     await closed;
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([5_000, 10_000])("keeps a %ims link alive and detects a later silent peer", async (rtt) => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const stream = new NodeStream.Duplex({ read() {}, write: (_chunk, _encoding, done) => done() });
+  const onSilence = vi.fn();
+  const session = openHttp(stream, stream, onSilence, 20);
+  const closed = new Promise((resolve) => session.once("close", resolve));
+  let acknowledge: ((error: null, duration: number) => void) | undefined;
+  const ping = vi.spyOn(session, "ping").mockImplementation((...args: unknown[]) => {
+    acknowledge = args.at(-1) as typeof acknowledge;
+    return true;
+  });
+  try {
+    setSealedHttpActive(session, true);
+    // A cold connection may still be waiting for the server to speak HTTP/2.
+    vi.advanceTimersByTime(25_000);
+    expect(ping).not.toHaveBeenCalled();
+    session.emit("remoteSettings");
+
+    // Moving from a fast path needs time to measure the new RTT.
+    probeSealedHttp(session);
+    vi.advanceTimersByTime(rtt);
+    expect(session.destroyed).toBe(false);
+    acknowledge?.(null, rtt);
+
+    vi.advanceTimersByTime(4_000 + rtt);
+    expect(ping).toHaveBeenCalledTimes(2);
+    expect(session.destroyed).toBe(false);
+    acknowledge?.(null, rtt);
+
+    vi.advanceTimersByTime(4_000 + 4 * rtt + 250);
+    expect(onSilence).toHaveBeenCalledOnce();
+    expect(session.destroyed).toBe(true);
+  } finally {
+    session.destroy();
+    await closed;
     vi.useRealTimers();
   }
 });

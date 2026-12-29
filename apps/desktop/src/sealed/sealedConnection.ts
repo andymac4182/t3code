@@ -30,13 +30,15 @@ const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
 const ALPN = "agentuplink-sealed-mtls/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
 const CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
-export const OPEN_TIMEOUT_MS = 15_000;
+// TCP, WebSocket, TLS, welcome and admission take several round trips before the app
+// can send. Leave room for retransmissions on links with seconds of propagation delay.
+export const OPEN_TIMEOUT_MS = 120_000;
 const PING_INTERVAL_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
 const ACTIVE_PING_INTERVAL_MS = 4_000;
 const ACTIVE_PING_MIN_TIMEOUT_MS = 1_500;
-const ACTIVE_PING_MAX_TIMEOUT_MS = 6_000;
-const ACTIVE_PING_INITIAL_TIMEOUT_MS = 3_500;
+const MAX_PING_TIMEOUT_MS = 60_000;
+const UNMEASURED_PING_TIMEOUT_MS = 45_000;
 const MAX_ANSWER_BYTES = 4_096;
 /** A machine puts a TLS record in a message, or a few. */
 const MAX_MESSAGE_BYTES = 256 * 1024;
@@ -466,7 +468,7 @@ function openWebSocket(
       ...(ticket === undefined ? {} : { [TICKET_HEADER]: ticket }),
     },
     perMessageDeflate: false,
-    handshakeTimeout: OPEN_TIMEOUT_MS,
+    handshakeTimeout: 65_000,
     followRedirects: false,
     maxPayload: MAX_MESSAGE_BYTES,
     autoPong: false,
@@ -538,7 +540,10 @@ async function openOnce(
   carrier.once("close", () => options.signal?.removeEventListener("abort", giveUp));
   way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
+    const started = performance.now();
     const socket = await openTls(carrier, options.machine, options.appKey);
+    // Until the first HTTP/2 PING, time to pinned TLS is a conservative RTT estimate.
+    const handshakeMs = performance.now() - started;
     check();
     const relayHello = way.direct === undefined ? options.onRelayHello?.() : undefined;
     if (relayHello) check();
@@ -555,6 +560,7 @@ async function openOnce(
       new AfterWelcome(socket, settle),
       carrier,
       way.direct === undefined ? undefined : options.onSilence,
+      handshakeMs,
     );
     if (waitForAdmission) {
       await Promise.all([welcomed, admitted(http, options.needsWebSockets)]);
@@ -587,8 +593,9 @@ function admitted(http: NodeHttp2.ClientHttp2Session, needsWebSockets = false) {
     http.once("goaway", fail);
     http.once("remoteSettings", () => {
       if (!ready()) return fail();
-      http.ping((error) => {
+      http.ping((error, duration) => {
         if (error || !ready()) return fail();
+        liveness.get(http)?.sample(duration);
         http.off("close", fail);
         http.off("goaway", fail);
         resolve();
@@ -597,16 +604,28 @@ function admitted(http: NodeHttp2.ClientHttp2Session, needsWebSockets = false) {
   });
 }
 
-const activity = new WeakMap<NodeHttp2.ClientHttp2Session, (active: boolean) => void>();
+const liveness = new WeakMap<
+  NodeHttp2.ClientHttp2Session,
+  {
+    readonly setActive: (active: boolean) => void;
+    readonly sample: (ms: number) => void;
+    readonly networkChanged: () => void;
+  }
+>();
 
 export function setSealedHttpActive(session: NodeHttp2.ClientHttp2Session, active: boolean): void {
-  activity.get(session)?.(active);
+  liveness.get(session)?.setActive(active);
+}
+
+export function probeSealedHttp(session: NodeHttp2.ClientHttp2Session): void {
+  liveness.get(session)?.networkChanged();
 }
 
 export function openHttp(
   stream: NodeStream.Duplex,
   carrier: Pick<NodeStream.Duplex, "destroy">,
   onSilence?: () => void,
+  handshakeMs?: number,
 ): NodeHttp2.ClientHttp2Session {
   const session = NodeHttp2.connect("https://machine.invalid", {
     createConnection: () => stream,
@@ -619,21 +638,28 @@ export function openHttp(
     if (!session.destroyed) session.setLocalWindowSize(CONNECTION_WINDOW);
   });
   let active = false;
-  let elapsed: number | undefined;
+  let ready = false;
+  let elapsed = handshakeMs;
+  let measured = false;
+  const sample = (duration: number) => {
+    elapsed =
+      measured && elapsed !== undefined
+        ? Math.max(duration, elapsed * 0.75 + duration * 0.25)
+        : duration;
+    measured = true;
+  };
   let nextPing: ReturnType<typeof setTimeout> | undefined;
   let nextPingAt = Infinity;
   let waiting: ReturnType<typeof setTimeout> | undefined;
   let pingStarted = 0;
   let expiresAt = Infinity;
-  const activeTimeout = () =>
-    elapsed === undefined
-      ? ACTIVE_PING_INITIAL_TIMEOUT_MS
-      : Math.max(
-          ACTIVE_PING_MIN_TIMEOUT_MS,
-          Math.min(ACTIVE_PING_MAX_TIMEOUT_MS, elapsed * 4 + 250),
-        );
+  const pingTimeout = () => {
+    if (elapsed === undefined) return UNMEASURED_PING_TIMEOUT_MS;
+    const floor = active ? ACTIVE_PING_MIN_TIMEOUT_MS : PING_TIMEOUT_MS;
+    return Math.max(floor, Math.min(MAX_PING_TIMEOUT_MS, elapsed * 4 + 250));
+  };
   const schedule = () => {
-    if (waiting || session.closed || session.destroyed) return;
+    if (!ready || waiting || session.closed || session.destroyed) return;
     const interval = active ? ACTIVE_PING_INTERVAL_MS : PING_INTERVAL_MS;
     const at = Date.now() + interval;
     if (nextPingAt <= at) return;
@@ -644,7 +670,7 @@ export function openHttp(
   };
   const armPingTimeout = (timeout: number) => {
     const at = pingStarted + timeout;
-    if (at >= expiresAt) return;
+    if (at === expiresAt) return;
     clearTimeout(waiting);
     expiresAt = at;
     waiting = setTimeout(
@@ -664,21 +690,40 @@ export function openHttp(
     if (session.closed || session.destroyed) return;
     pingStarted = Date.now();
     expiresAt = Infinity;
-    armPingTimeout(active ? activeTimeout() : PING_TIMEOUT_MS);
+    armPingTimeout(pingTimeout());
     session.ping((error, duration) => {
       clearTimeout(waiting);
       waiting = undefined;
-      if (!error) elapsed = elapsed === undefined ? duration : elapsed * 0.75 + duration * 0.25;
+      if (!error) sample(duration);
       schedule();
     });
   };
-  activity.set(session, (next) => {
-    if (active === next) return;
-    active = next;
-    if (active && waiting) armPingTimeout(activeTimeout());
-    else if (active) schedule();
+  liveness.set(session, {
+    sample,
+    setActive(next) {
+      if (active === next) return;
+      active = next;
+      if (active && waiting) armPingTimeout(pingTimeout());
+      else if (active) schedule();
+    },
+    networkChanged() {
+      elapsed = undefined;
+      measured = false;
+      if (!ready) return;
+      if (waiting) {
+        // This PING may have been queued on the old path. Give the new path its own window.
+        pingStarted = Date.now();
+        armPingTimeout(pingTimeout());
+      } else {
+        clearTimeout(nextPing);
+        ping();
+      }
+    },
   });
-  schedule();
+  session.once("remoteSettings", () => {
+    ready = true;
+    schedule();
+  });
   session.once("goaway", () => {
     clearTimeout(nextPing);
     clearTimeout(waiting);
@@ -686,7 +731,7 @@ export function openHttp(
   session.once("close", () => {
     clearTimeout(nextPing);
     clearTimeout(waiting);
-    activity.delete(session);
+    liveness.delete(session);
     carrier.destroy();
   });
   return session;

@@ -14,7 +14,8 @@ import {
 /** A machine on the same network has answered by then. */
 const HEAD_START_MS = 250;
 /** An address of another network may swallow what is sent there. */
-const DIRECT_TIMEOUT_MS = 4_000;
+const RELAY_HEAD_START_MS = 11_000;
+export const DIRECT_TIMEOUT_MS = OPEN_TIMEOUT_MS - RELAY_HEAD_START_MS;
 
 export interface DirectAddress {
   readonly address: string;

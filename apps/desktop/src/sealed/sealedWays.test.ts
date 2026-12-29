@@ -255,7 +255,7 @@ it.live.each(["HTTP", "WebSocket"] as const)(
         const joined = NodeEvents.EventEmitter.once(listener, "upgrade");
         const socket = upgrade(port);
         await joined;
-        if (failed === "WebSocket") vi.advanceTimersByTime(4_000);
+        if (failed === "WebSocket") pending.drop();
         const sockets = await Promise.race([home.connect(), socket.message]);
         if (typeof sockets === "string") throw new Error(sockets);
         if (failed === "WebSocket") {

@@ -4,9 +4,9 @@ import * as NodeHttp2 from "node:http2";
 
 import { it, vi } from "@effect/vitest";
 
-import { generateAppKey } from "./sealedConnection.ts";
+import { generateAppKey, OPEN_TIMEOUT_MS } from "./sealedConnection.ts";
 import * as SealedMachines from "./SealedMachines.ts";
-import { openBestWay } from "./sealedWays.ts";
+import { DIRECT_TIMEOUT_MS, openBestWay } from "./sealedWays.ts";
 import { MACHINE } from "./testKeys.ts";
 import {
   A,
@@ -169,17 +169,24 @@ it.each(["no admission", "zero capacity"])(
     const relay = await peer("relay");
     const direct = await peer("direct");
     const app = await client(relay.address);
-    await app.pair(relay, { direct: [direct.address], passing: true });
+    const original = await app.pair(relay, { direct: [direct.address], passing: true });
+    let relayClosed = false;
+    void original.closed.then(() => {
+      relayClosed = true;
+    });
     const full = await direct.connect();
     full.welcome();
     if (refusal === "zero capacity") full.admit({ maxConcurrentStreams: 0 });
     else {
-      NodeAssert.equal(await app.ask(), "relay/read");
-      vi.advanceTimersByTime(4_000);
+      // Advance the temporary offer's lease while letting the healthy relay answer its pings.
+      for (let i = 0; i < 6; i++) {
+        vi.advanceTimersByTime(5_000);
+        NodeAssert.equal(await app.ask(), "relay/read");
+      }
     }
     await full.closed;
     NodeAssert.equal(await app.ask(), "relay/read");
-    NodeAssert.equal(relay.attempts(), 1);
+    NodeAssert.equal(relayClosed, false);
     NodeAssert.equal(direct.attempts(), 1);
   },
 );
@@ -841,7 +848,7 @@ it.each(["admitted", "expired"])(
     const backup = await direct.connect();
     backup.welcome();
     if (outcome === "expired") {
-      vi.advanceTimersByTime(4_000);
+      vi.advanceTimersByTime(DIRECT_TIMEOUT_MS);
       await backup.closed;
     } else {
       vi.advanceTimersByTime(3_900);
@@ -894,7 +901,7 @@ it.each([
     const next = await added.connect();
     next.welcome();
     const expired = outcome === "expired";
-    vi.advanceTimersByTime(expired ? 2_750 : 2_650);
+    vi.advanceTimersByTime(DIRECT_TIMEOUT_MS - (expired ? 1_250 : 1_350));
     if (expired) await next.closed;
     else next.admit();
     NodeAssert.equal(await request.status, expired ? 502 : 200);
@@ -933,13 +940,13 @@ it.each([
     const backup = await direct.next();
     backup.drop();
     await backup.closed;
-    vi.advanceTimersByTime(4_000);
+    vi.advanceTimersByTime(DIRECT_TIMEOUT_MS);
     NodeAssert.equal(await early.status, 502);
 
     vi.advanceTimersByTime(1_000);
     const socket = upgrade(app.port);
     const sibling = await relay.connect();
-    // Start late enough that the caller expires before the four-second direct timer.
+    // Start late enough that the caller expires before the direct timer.
     if (expires) vi.advanceTimersByTime(500);
     sibling.welcome({ direct: [added.address] });
     sibling.admit();
@@ -1086,7 +1093,7 @@ it("only a later caller may use a shared replacement after the original deadline
     ? upgrade(app.port, "/live").message
     : localRequest(app.port, "POST", "/live").status;
   await joined;
-  vi.advanceTimersByTime(3_000);
+  vi.advanceTimersByTime(OPEN_TIMEOUT_MS - 12_000);
   NodeAssert.equal(await request.status, waitingForSocket ? 200 : 502);
   NodeAssert.equal(await socket.message, waitingForSocket ? "lost" : "direct");
   await remaining.closed;
@@ -1354,7 +1361,7 @@ it.each([
     NodeAssert.equal(await socket.message, cancelled ? "lost" : viaRelay ? "relay" : "direct");
     if (!viaDirect) await next.closed;
     if (!viaRelay) await stalled.closed;
-    vi.advanceTimersByTime(4_000);
+    vi.advanceTimersByTime(DIRECT_TIMEOUT_MS);
     await kept.closed;
     NodeAssert.equal(added.attempts(), 1);
     NodeAssert.equal(retained.attempts(), 2);
@@ -1388,7 +1395,7 @@ it("an idle relay uses the first upgrade's own replacement deadline", async () =
   NodeAssert.ok(idle);
   const stalled = await idle.accept();
   // The prewarm's original deadline has passed, but the relay started 250 ms later.
-  vi.advanceTimersByTime(14_800);
+  vi.advanceTimersByTime(OPEN_TIMEOUT_MS - 200);
   NodeAssert.equal(added.attempts(), 0);
   const live = upgrade(app.port);
   const next = await added.connect();
@@ -1460,7 +1467,7 @@ it.each(["requests", "sockets"] as const)(
   async (first) => {
     const late = first === "sockets";
     const { app, retained, kept, added, relay, status, message, silent, updated } =
-      await mixedReplacement(first, late ? 3_800 : 1_000);
+      await mixedReplacement(first, late ? DIRECT_TIMEOUT_MS - 200 : 1_000);
     if (!late) vi.advanceTimersByTime(250);
     const next = await added.connect();
     next.welcome();
@@ -2057,7 +2064,7 @@ it("a fixed upgrade gets a fresh probe on a new network with discovery off", asy
   const fresh = fixed.next();
   stalled.drop();
   await disconnected;
-  vi.advanceTimersByTime(2_000);
+  vi.advanceTimersByTime(DIRECT_TIMEOUT_MS - 2_000);
   await original.closed;
   const dial = await Promise.race([fresh, socket.message]);
   NodeAssert.ok(typeof dial !== "string", "the old visit suppressed the new dial");
@@ -2100,6 +2107,7 @@ it.each(["admission", "cancellation", "expiry"])(
     await disconnected;
     original.drop();
     await app.closed[0];
+    vi.advanceTimersByTime(DIRECT_TIMEOUT_MS - 4_000);
 
     const opening = app.open();
     const sibling = await fixed.connect();
@@ -2123,7 +2131,7 @@ it.each(["admission", "cancellation", "expiry"])(
     const kept = await remainingProbe([first, next]);
     if (outcome === "admission") kept.admit();
     else if (outcome === "cancellation") socket.cancel();
-    else vi.advanceTimersByTime(1_000);
+    else vi.advanceTimersByTime(OPEN_TIMEOUT_MS - DIRECT_TIMEOUT_MS);
     const admitted = outcome === "admission";
     if (!admitted) await kept.closed;
     NodeAssert.equal(await socket.message, admitted ? "direct" : "lost");
@@ -2170,7 +2178,7 @@ it.each(["one waiter", "first cancelled", "last cancelled", "probe expired"])(
     for (const lane of lanes) lane.drop();
     await Promise.all(app.closed.slice(0, 2));
     const kept = await remainingProbe(probes);
-    vi.advanceTimersByTime(1_900);
+    vi.advanceTimersByTime(DIRECT_TIMEOUT_MS - 2_100);
     const cancelled = outcome === "last cancelled";
     const expired = outcome === "probe expired";
     if (cancelled) socket.cancel();
@@ -2194,7 +2202,7 @@ it("a retry shares the read's original deadline without expiring a later caller"
   await app.closed[0];
   const earlier = localRequest(app.port, "GET", "/expired");
   const pending = [await relay.next(), await relay.next()];
-  vi.advanceTimersByTime(12_000);
+  vi.advanceTimersByTime(OPEN_TIMEOUT_MS - 3_000);
   for (const attempt of pending) attempt.drop();
   const retry = await relay.next();
   const joined = NodeEvents.EventEmitter.once(app.listener, "request");
@@ -2225,7 +2233,7 @@ it("a waiting upgrade gets one deadline across a relay failure and replacement a
   // The replacement is first learned at 12 seconds, after the initial direct dial timed out.
   vi.advanceTimersByTime(250);
   const fallback = await relay.next();
-  vi.advanceTimersByTime(11_750);
+  vi.advanceTimersByTime(OPEN_TIMEOUT_MS - 3_250);
   await waiting.closed;
   const opening = app.open();
   const winner = await direct.connect();
@@ -2258,7 +2266,7 @@ it("an upgrade waiting for relay SETTINGS expires without closing a later upgrad
   sockets.welcome({ direct: [direct.address] });
   // The direct attempts prove the welcome has arrived and only SETTINGS are outstanding.
   for (const dial of [await direct.next(), await direct.next()]) dial.drop();
-  vi.advanceTimersByTime(12_000);
+  vi.advanceTimersByTime(OPEN_TIMEOUT_MS - 3_000);
   const joined = NodeEvents.EventEmitter.once(app.listener, "upgrade");
   const later = upgrade(app.port, "/live");
   await joined;

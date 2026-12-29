@@ -14,6 +14,7 @@ import { watchNetwork, type Network } from "./networkAddresses.ts";
 import {
   OPEN_TIMEOUT_MS,
   openSealedConnection,
+  probeSealedHttp,
   SealedConnectionError,
   setSealedHttpActive,
   type MachineAbilities,
@@ -79,8 +80,6 @@ interface Session {
   retired: boolean;
   unpacks: boolean;
 }
-/** For a connection to answer after this computer changed networks. */
-const STILL_THERE_MS = 3_000;
 /** Match the head start of an existing direct dial while it still has a chance. */
 const RETAINED_HEAD_START_MS = 250;
 /**
@@ -887,9 +886,7 @@ export async function openSealedGateway(
     serverFirstUntil = 0;
     if (passing?.network !== network) forgetOffer();
     for (const http of sessions.keys()) {
-      if (http.closed || http.destroyed) continue;
-      const late = setTimeout(() => http.destroy(), STILL_THERE_MS);
-      http.ping(() => clearTimeout(late));
+      if (!http.closed && !http.destroyed) probeSealedHttp(http);
     }
     // A hello between polls can already have started the direct connections on this visit.
     if (passing?.network === network) return;

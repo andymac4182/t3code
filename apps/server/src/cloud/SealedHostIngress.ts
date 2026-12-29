@@ -261,7 +261,7 @@ export function installSealedHostIngress(
 
   async function openPrivateListener(host: string, port: number): Promise<NodeHttp.Server> {
     const listener = NodeHttp.createServer(
-      { headersTimeout: 5000, requestTimeout: 5000 },
+      { headersTimeout: 30_000, requestTimeout: 30_000 },
       (_request, response) => refuse(response),
     );
     listener.on("connection", (socket) => {

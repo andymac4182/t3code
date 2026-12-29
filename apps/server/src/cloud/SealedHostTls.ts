@@ -12,7 +12,8 @@ const PASS_LABEL = "agentuplink-sealed-pass-1\0";
 const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
 const MAX_FRAME_BYTES = 4_096;
 const MAX_HERE_ADDRESSES = 32;
-const PHASE_TIMEOUT_MS = 15_000;
+const PHASE_TIMEOUT_MS = 60_000;
+const AUTHORIZATION_TIMEOUT_MS = 15_000;
 
 export interface SealedHostAdmission {
   readonly socket: NodeTls.TLSSocket;
@@ -375,7 +376,7 @@ export async function acceptSealedHostTls(
             here: hello.here,
           }),
         ),
-        PHASE_TIMEOUT_MS,
+        AUTHORIZATION_TIMEOUT_MS,
       );
     } catch {
       decision = { allowed: false, why: "unavailable" };
