@@ -20,8 +20,10 @@ type RelayHeaders = Readonly<Record<string, string | readonly string[] | undefin
 export const hasRelayRequestMarker = (headers: RelayHeaders): boolean =>
   headers["x-t3-relay-request"] !== undefined || headers["x-agent-uplink-request"] !== undefined;
 
-export const readRelayError = (headers: RelayHeaders) =>
-  headers["x-t3-relay-error"] ?? headers["agent-uplink-error"];
+export const readRelayError = (headers: RelayHeaders): string | undefined => {
+  const value = headers["x-t3-relay-error"] ?? headers["agent-uplink-error"];
+  return typeof value === "string" ? value : undefined;
+};
 
 export const readHashParams = (url: URL): URLSearchParams =>
   new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
