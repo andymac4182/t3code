@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- exercise real TLS and HTTP/2 streams in-process.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
@@ -205,6 +206,7 @@ it("rejects a Host value that disagrees with :authority before dispatch", async 
 it("unpacks streamed request bodies and packs eligible responses with the same zstd wire", async () => {
   const expectedUpload = Buffer.alloc(8192, 0x61);
   const expectedDownload = Buffer.alloc(8192, 0x62);
+  const incompressible = NodeCrypto.randomBytes(32 * 1024);
   const uploadSeen = Promise.withResolvers<{
     readonly body: Buffer;
     readonly length: string | undefined;
@@ -250,6 +252,14 @@ it("unpacks streamed request bodies and packs eligible responses with the same z
         "content-length": String(expectedDownload.length),
       });
       response.end(expectedDownload);
+      return;
+    }
+    if (path === "/random") {
+      response.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": String(incompressible.length),
+      });
+      response.end(incompressible);
       return;
     }
 
@@ -348,6 +358,16 @@ it("unpacks streamed request bodies and packs eligible responses with the same z
     const decoded = await readBody(download.pipe(makeTestUnpacker()));
     expect(decoded).toEqual(expectedDownload);
     expect(acceptEncoding.get("/download")).toBe("identity");
+
+    const random = await requestBody(fixture.client, {
+      ":method": "GET",
+      ":scheme": "https",
+      ":authority": "sealed.example.test",
+      ":path": "/random",
+    });
+    expect(random.headers["x-agent-uplink-packed"]).toBeUndefined();
+    expect(random.headers["content-length"]).toBe(String(incompressible.length));
+    expect(random.body).toEqual(incompressible);
 
     for (const [path, extraHeaders] of [
       ["/api/auth/session", {}],

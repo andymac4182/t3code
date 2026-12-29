@@ -6,6 +6,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import type * as NodeNet from "node:net";
 import type * as NodeStream from "node:stream";
+import { sampleSealedCompression } from "@t3tools/shared/sealedCompression";
 
 import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import type { KnownAddresses } from "./sealedAddresses.ts";
@@ -915,13 +916,14 @@ export async function openSealedGateway(
       if (response.headersSent || cancelled()) response.destroy();
       else response.writeHead(502, { "cache-control": "no-store" }).end();
     };
+    const hasBody =
+      asked.headers["content-length"] !== undefined ||
+      asked.headers["transfer-encoding"] !== undefined;
+    const eligible = hasBody && packsRequest(asked.url ?? "/", asked.headers);
+    let worthPacking = eligible;
     const send = (session: NodeHttp2.ClientHttp2Session) => {
-      const hasBody =
-        asked.headers["content-length"] !== undefined ||
-        asked.headers["transfer-encoding"] !== undefined;
       const headers = requestHeaders(asked.headers);
-      const packs =
-        hasBody && sessions.get(session)?.unpacks && packsRequest(asked.url ?? "/", asked.headers);
+      const packs = worthPacking && sessions.get(session)?.unpacks;
       const stream = request(
         session,
         {
@@ -966,12 +968,24 @@ export async function openSealedGateway(
         asked.pipe(packed);
       } else if (hasBody) asked.pipe(stream);
     };
-    follow("requests", {
-      source: response,
-      submit: send,
-      cancelled,
-      read: asked.method === "GET" || asked.method === "HEAD",
-    }).catch(failed);
+    const forward = () => {
+      if (cancelled()) return;
+      void follow("requests", {
+        source: response,
+        submit: send,
+        cancelled,
+        read: asked.method === "GET" || asked.method === "HEAD",
+      }).catch(failed);
+    };
+    const selection = eligible
+      ? sampleSealedCompression(asked, asked.headers["content-length"])
+      : undefined;
+    if (selection) {
+      void selection.then((decision) => {
+        worthPacking = decision;
+        forward();
+      }, failed);
+    } else forward();
   });
 
   // closeAllConnections excludes sockets that have started an upgrade.

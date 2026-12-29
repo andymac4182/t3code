@@ -30,6 +30,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { MachineLists } from "./machineLists.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
+import * as SealedConnection from "./sealedConnection.ts";
 import { generateAppKey, SealedConnectionError } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
 import { captureGatewayListener, client, peer, read, setup, upgrade } from "./test-sealedRoutes.ts";
@@ -214,6 +215,20 @@ it.live.each(["HTTP", "WebSocket"] as const)(
       setup();
       const old = yield* Effect.promise(() => peer("direct"));
       const home = yield* Effect.promise(() => peer("direct"));
+      const requestsArrived = Promise.withResolvers<void>();
+      const connectDirect = SealedConnection.openDirectConnection;
+      const dial = vi
+        .spyOn(SealedConnection, "openDirectConnection")
+        .mockImplementation(async (options, address, signal, current) => {
+          if (address === old.address && options.needsWebSockets) await requestsArrived.promise;
+          return connectDirect(options, address, signal, current);
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          requestsArrived.resolve();
+          dial.mockRestore();
+        }),
+      );
       const machines = yield* savedMachines([old.address]);
       const captured = captureGatewayListener();
       const opening = yield* machines
@@ -224,6 +239,7 @@ it.live.each(["HTTP", "WebSocket"] as const)(
         .pipe(Effect.forkChild({ startImmediately: true }));
       const pending = yield* Effect.promise(async () => {
         const first = await old.connect();
+        requestsArrived.resolve();
         const other = await old.connect();
         if (failed === "HTTP") first.drop();
         const requests = failed === "HTTP" ? await home.connect() : first;

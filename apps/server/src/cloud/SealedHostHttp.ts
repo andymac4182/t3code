@@ -7,6 +7,7 @@ import type * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 import * as NodeZlib from "node:zlib";
+import { sampleSealedCompression } from "@t3tools/shared/sealedCompression";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -483,30 +484,36 @@ function forwardResponse(
 ): void {
   const status = response.statusCode ?? 502;
   const headers = cleanOutgoingHeaders(response.headers);
-  const shouldPack =
+  const eligible =
     options.clientUnpacks &&
     responsePolicyAllowsZstd(options.method, options.path, options.requestHeaders) &&
     responseBodyPolicyAllowsZstd(status, options.requestHeaders, headers);
 
-  let outputHeaders = headers;
-  if (shouldPack) {
-    const length = headerString(headers["content-length"]);
-    outputHeaders = { ...headers, [PACKED]: "zstd" };
-    delete outputHeaders["content-length"];
-    if (length !== undefined) outputHeaders[UNPACKED_LENGTH] = length;
-  }
-
-  responseStarted(stream, status, outputHeaders);
-  if (shouldPack) {
-    const packer = makePacker();
-    NodeStream.pipeline(response, packer, stream, (error) => {
+  const forward = (pack: boolean) => {
+    if (stream.destroyed) {
+      response.destroy();
+      return;
+    }
+    const fail = (error: NodeJS.ErrnoException | null) => {
       if (error && !stream.destroyed) stream.destroy(error);
-    });
-  } else {
-    NodeStream.pipeline(response, stream, (error) => {
-      if (error && !stream.destroyed) stream.destroy(error);
-    });
-  }
+    };
+    if (pack) {
+      const length = headerString(headers["content-length"]);
+      const packed: NodeHttp2.OutgoingHttpHeaders = { ...headers, [PACKED]: "zstd" };
+      delete packed["content-length"];
+      if (length !== undefined) packed[UNPACKED_LENGTH] = length;
+      responseStarted(stream, status, packed);
+      NodeStream.pipeline(response, makePacker(), stream, fail);
+    } else {
+      responseStarted(stream, status, headers);
+      NodeStream.pipeline(response, stream, fail);
+    }
+  };
+  const selection = eligible
+    ? sampleSealedCompression(response, headers["content-length"])
+    : undefined;
+  if (selection) void selection.then(forward).catch((cause) => stream.destroy(cause as Error));
+  else forward(eligible);
 }
 
 function responseStarted(

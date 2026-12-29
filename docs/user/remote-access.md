@@ -19,7 +19,7 @@ While T3 Code is hidden in the tray, it can still notify you when a thread finis
 
 This experimental option is off by default. On a standard hosted T3 Connect link, T3 Code ends the encrypted connection itself. Cloudflare and its local tunnel carry encrypted application data. Direct encrypted connections also end in T3 Code and work without the hosted tunnel when the desktop can reach a saved private address. The desktop verifies the host key from the pairing link, and the host verifies the desktop key against its list of paired devices.
 
-Eligible HTTP request and response bodies use zstd compression within the encrypted connection. Authentication requests and already compressed bodies are excluded.
+Eligible HTTP request and response bodies use zstd compression within the encrypted connection. T3 Code samples bodies of known size and skips compression when the sample barely shrinks. Authentication requests and already compressed bodies are excluded.
 
 Use a desktop app and a T3 Code host that support sealed mutual TLS. Existing custom Agent Uplink hosts continue using their configured relay connector and pairing keys.
 
