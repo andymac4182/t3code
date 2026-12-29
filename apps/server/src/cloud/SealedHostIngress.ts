@@ -150,7 +150,7 @@ export function installSealedHostIngress(
       pending.delete(raw);
       if (!accepted || carrier.destroyed || !allowsCarrier(direct)) return;
       sessions.set(raw, accepted.deviceId);
-      serveSealedHostHttp(accepted.socket, server, accepted.clientUnpacks, direct);
+      serveSealedHostHttp(accepted.socket, server, direct);
     } catch {
       carrier.destroy();
     } finally {

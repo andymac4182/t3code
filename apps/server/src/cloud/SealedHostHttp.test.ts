@@ -1,11 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- exercise real TLS and HTTP/2 streams in-process.
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
-import * as NodeZlib from "node:zlib";
 
 import { expect, it } from "@effect/vitest";
 
@@ -33,7 +31,7 @@ interface Fixture {
 
 async function openFixture(
   server: NodeHttp.Server,
-  options: { readonly clientUnpacks?: boolean; readonly direct?: boolean } = {},
+  options: { readonly direct?: boolean } = {},
 ): Promise<Fixture> {
   const carriers = new Set<NodeTls.TLSSocket>();
   const carrierClosed = Promise.withResolvers<void>();
@@ -48,7 +46,7 @@ async function openFixture(
       carriers.delete(socket);
       carrierClosed.resolve();
     });
-    serveSealedHostHttp(socket, server, options.clientUnpacks ?? false, options.direct ?? false);
+    serveSealedHostHttp(socket, server, options.direct ?? false);
   });
   tlsServer.on("tlsClientError", () => undefined);
   await new Promise<void>((resolve, reject) => {
@@ -203,190 +201,61 @@ it("rejects a Host value that disagrees with :authority before dispatch", async 
   }
 });
 
-it("unpacks streamed request bodies and packs eligible responses with the same zstd wire", async () => {
-  const expectedUpload = Buffer.alloc(8192, 0x61);
-  const expectedDownload = Buffer.alloc(8192, 0x62);
-  const incompressible = NodeCrypto.randomBytes(32 * 1024);
-  const uploadSeen = Promise.withResolvers<{
-    readonly body: Buffer;
-    readonly length: string | undefined;
-    readonly marker: string | undefined;
-  }>();
-  const roundtripSeen = Promise.withResolvers<Buffer>();
-  const acceptEncoding = new Map<string, string | undefined>();
-  const server = NodeHttp.createServer((request, response) => {
-    if (request.url === "/upload" || request.url === "/roundtrip") {
-      const chunks: Buffer[] = [];
-      request.on("data", (chunk: Buffer) => chunks.push(chunk));
-      request.once("end", () => {
-        const body = Buffer.concat(chunks);
-        if (request.url === "/upload") {
-          uploadSeen.resolve({
-            body,
-            length: request.headers["content-length"],
-            marker:
-              typeof request.headers["x-agent-uplink-packed"] === "string"
-                ? request.headers["x-agent-uplink-packed"]
-                : undefined,
-          });
-          response.writeHead(200, { "content-type": "text/plain", "content-length": "2" });
-          response.end("ok");
-        } else {
-          roundtripSeen.resolve(body);
-          response.writeHead(200, {
-            "content-type": "text/plain",
-            "content-length": String(expectedDownload.length),
-            connection: "close",
-          });
-          response.end(expectedDownload);
-        }
-      });
-      return;
-    }
-
-    const path = request.url ?? "/";
-    acceptEncoding.set(path, request.headers["accept-encoding"]);
-    if (path === "/download") {
-      response.writeHead(200, {
-        "content-type": "text/plain",
-        "content-length": String(expectedDownload.length),
-      });
-      response.end(expectedDownload);
-      return;
-    }
-    if (path === "/random") {
-      response.writeHead(200, {
-        "content-type": "application/octet-stream",
-        "content-length": String(incompressible.length),
-      });
-      response.end(incompressible);
-      return;
-    }
-
-    const body = Buffer.alloc(4096, 0x63);
-    if (path === "/range") {
-      response.writeHead(206, {
-        "content-type": "text/plain",
-        "content-length": String(body.length),
-        "content-range": "bytes 0-4095/8192",
-      });
-    } else if (path === "/no-transform") {
-      response.writeHead(200, {
-        "content-type": "text/plain",
-        "content-length": String(body.length),
-        "cache-control": "private, no-transform",
-      });
-    } else if (path === "/encoded") {
-      const encoded = NodeZlib.gzipSync(body);
-      response.writeHead(200, {
-        "content-type": "text/plain",
-        "content-encoding": "gzip",
-        "content-length": String(encoded.length),
-      });
-      response.end(encoded);
-      return;
-    } else {
-      response.writeHead(200, {
-        "content-type": "text/plain",
-        "content-length": String(body.length),
-      });
-    }
-    response.end(body);
-  });
-  const fixture = await openFixture(server, { clientUnpacks: true });
-  try {
-    const upload = fixture.client.request(
-      {
-        ":method": "POST",
-        ":scheme": "https",
-        ":authority": "sealed.example.test",
-        ":path": "/upload",
-        "content-type": "application/octet-stream",
-        "x-agent-uplink-packed": "zstd",
-        "x-agent-uplink-length": String(expectedUpload.length),
-      },
-      { endStream: false },
-    );
-    const uploadResponse = responseHeaders(upload);
-    const uploadBody = readBody(upload);
-    const packer = makeTestPacker();
-    packer.pipe(upload);
-    packer.end(expectedUpload);
-    expect((await uploadResponse)[":status"]).toBe(200);
-    expect((await uploadBody).toString()).toBe("ok");
-    expect(await uploadSeen.promise).toEqual({
-      body: expectedUpload,
-      length: String(expectedUpload.length),
-      marker: undefined,
+it("passes through an HTTP body and its ordinary content negotiation", async () => {
+  const upload = Buffer.alloc(8192, 0x61);
+  const download = Buffer.alloc(8192, 0x62);
+  const observed = Promise.withResolvers<{ body: Buffer; acceptEncoding: string | undefined }>();
+  const server = NodeHttp.createServer(async (request, response) => {
+    observed.resolve({
+      body: await readBody(request),
+      acceptEncoding: request.headers["accept-encoding"],
     });
-
-    const roundtrip = fixture.client.request(
-      {
-        ":method": "POST",
-        ":scheme": "https",
-        ":authority": "sealed.example.test",
-        ":path": "/roundtrip",
-        "content-type": "application/octet-stream",
-        "x-agent-uplink-packed": "zstd",
-        "x-agent-uplink-length": String(expectedUpload.length),
-      },
-      { endStream: false },
-    );
-    const roundtripResponse = responseHeaders(roundtrip);
-    const roundtripBody = readBody(roundtrip.pipe(makeTestUnpacker()));
-    const roundtripPacker = makeTestPacker();
-    roundtripPacker.pipe(roundtrip);
-    roundtripPacker.end(expectedUpload);
-    const roundtripHeaders = await roundtripResponse;
-    expect(roundtripHeaders[":status"]).toBe(200);
-    expect(roundtripHeaders["x-agent-uplink-packed"]).toBe("zstd");
-    expect(await roundtripSeen.promise).toEqual(expectedUpload);
-    expect(await roundtripBody).toEqual(expectedDownload);
-
-    const download = fixture.client.request({
-      ":method": "GET",
+    response.writeHead(200, { "content-length": download.length, connection: "close" });
+    response.end(download);
+  });
+  const fixture = await openFixture(server);
+  try {
+    const stream = fixture.client.request({
+      ":method": "POST",
       ":scheme": "https",
       ":authority": "sealed.example.test",
-      ":path": "/download",
+      ":path": "/upload",
+      "content-length": upload.length,
       "accept-encoding": "gzip, br",
     });
-    const downloadHeaders = await responseHeaders(download);
-    expect(downloadHeaders[":status"]).toBe(200);
-    expect(downloadHeaders["x-agent-uplink-packed"]).toBe("zstd");
-    expect(downloadHeaders["x-agent-uplink-length"]).toBe(String(expectedDownload.length));
-    expect(downloadHeaders["content-length"]).toBeUndefined();
-    const decoded = await readBody(download.pipe(makeTestUnpacker()));
-    expect(decoded).toEqual(expectedDownload);
-    expect(acceptEncoding.get("/download")).toBe("identity");
+    const headers = responseHeaders(stream);
+    const body = readBody(stream);
+    stream.end(upload);
+    expect(await observed.promise).toEqual({ body: upload, acceptEncoding: "gzip, br" });
+    expect(await headers).toMatchObject({
+      ":status": 200,
+      "content-length": String(download.length),
+    });
+    expect((await headers)["x-agent-uplink-packed"]).toBeUndefined();
+    expect(await body).toEqual(download);
+  } finally {
+    await fixture.close();
+  }
+});
 
-    const random = await requestBody(fixture.client, {
-      ":method": "GET",
+it("rejects an old packed request before dispatching its encoded bytes", async () => {
+  let dispatched = false;
+  const server = NodeHttp.createServer((_request, response) => {
+    dispatched = true;
+    response.end();
+  });
+  const fixture = await openFixture(server);
+  try {
+    const result = await requestBody(fixture.client, {
+      ":method": "POST",
       ":scheme": "https",
       ":authority": "sealed.example.test",
-      ":path": "/random",
+      ":path": "/upload",
+      "x-agent-uplink-packed": "zstd",
+      "x-agent-uplink-length": "8192",
     });
-    expect(random.headers["x-agent-uplink-packed"]).toBeUndefined();
-    expect(random.headers["content-length"]).toBe(String(incompressible.length));
-    expect(random.body).toEqual(incompressible);
-
-    for (const [path, extraHeaders] of [
-      ["/api/auth/session", {}],
-      ["/range", { range: "bytes=0-4095" }],
-      ["/no-transform", { "cache-control": "no-transform", "accept-encoding": "gzip, br" }],
-      ["/encoded", {}],
-    ] as const) {
-      const response = await requestBody(fixture.client, {
-        ":method": "GET",
-        ":scheme": "https",
-        ":authority": "sealed.example.test",
-        ":path": path,
-        "accept-encoding": "gzip, br",
-        ...extraHeaders,
-      });
-      expect(response.headers["x-agent-uplink-packed"]).toBeUndefined();
-      if (path === "/encoded") expect(response.headers["content-encoding"]).toBe("gzip");
-      expect(acceptEncoding.get(path)).toBe(path === "/encoded" ? "identity" : "gzip, br");
-    }
+    expect(result.headers[":status"]).toBe(400);
+    expect(dispatched).toBe(false);
   } finally {
     await fixture.close();
   }
@@ -488,19 +357,3 @@ it("cleans up safely when the admitted TLS peer disappears without GOAWAY", asyn
     await fixture.close();
   }
 });
-
-function makeTestPacker(): NodeZlib.ZstdCompress {
-  return NodeZlib.createZstdCompress({
-    flush: NodeZlib.constants.ZSTD_e_flush,
-    params: {
-      [NodeZlib.constants.ZSTD_c_compressionLevel]: 1,
-      [NodeZlib.constants.ZSTD_c_windowLog]: 18,
-    },
-  });
-}
-
-function makeTestUnpacker(): NodeZlib.ZstdDecompress {
-  return NodeZlib.createZstdDecompress({
-    params: { [NodeZlib.constants.ZSTD_d_windowLogMax]: 20 },
-  });
-}

@@ -16,8 +16,6 @@ const PHASE_TIMEOUT_MS = 15_000;
 
 export interface SealedHostAdmission {
   readonly socket: NodeTls.TLSSocket;
-  /** Whether the app offered to unpack zstd-compressed request bodies. */
-  readonly clientUnpacks: boolean;
   /** SHA-256 of the verified, uncompressed P-256 point as base64url. */
   readonly deviceId: string;
 }
@@ -71,7 +69,6 @@ export function sealedHostPreflightPass(
 interface ParsedHello {
   readonly publicPoint: Buffer;
   readonly signature: Buffer;
-  readonly clientUnpacks: boolean;
   readonly invite: string | undefined;
   readonly name: string | undefined;
   readonly here: readonly string[];
@@ -96,7 +93,6 @@ function parseHello(body: Buffer): ParsedHello | undefined {
   const signature = decodeBase64Url(hello.signature, 64);
   if (publicPoint === undefined || publicPoint[0] !== 4 || signature === undefined)
     return undefined;
-  if (hello.zstd !== undefined && typeof hello.zstd !== "boolean") return undefined;
   if (hello.invite !== undefined && typeof hello.invite !== "string") return undefined;
   if (hello.name !== undefined && typeof hello.name !== "string") return undefined;
   if (hello.here !== undefined && !Array.isArray(hello.here)) return undefined;
@@ -105,7 +101,6 @@ function parseHello(body: Buffer): ParsedHello | undefined {
   return {
     publicPoint,
     signature,
-    clientUnpacks: hello.zstd === true,
     invite: hello.invite as string | undefined,
     name: hello.name as string | undefined,
     here: listedHere
@@ -394,7 +389,6 @@ export async function acceptSealedHostTls(
     const direct = readDirectAddresses(decision.direct);
     const welcome = framedJson({
       answer: "welcome",
-      zstd: true,
       tickets: [],
       direct: direct ?? [],
       passing: decision.passing === true,
@@ -413,7 +407,6 @@ export async function acceptSealedHostTls(
     admitted = true;
     return {
       socket,
-      clientUnpacks: hello.clientUnpacks,
       deviceId: NodeCrypto.createHash("sha256").update(hello.publicPoint).digest("base64url"),
     };
   } catch {

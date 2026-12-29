@@ -6,9 +6,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import type * as NodeNet from "node:net";
 import type * as NodeStream from "node:stream";
-import { sampleSealedCompression } from "@t3tools/shared/sealedCompression";
 
-import { packer, packsRequest, unpackedAnswer, unpacker, withPackedBody } from "./packedBodies.ts";
 import type { KnownAddresses } from "./sealedAddresses.ts";
 import { watchNetwork, type Network } from "./networkAddresses.ts";
 import {
@@ -77,7 +75,6 @@ interface Session {
   /** Opening waits for welcome, upgrades for SETTINGS. Retirement wakes either waiter. */
   readonly ready: PromiseWithResolvers<void>;
   retired: boolean;
-  unpacks: boolean;
 }
 /** For a connection to answer after this computer changed networks. */
 const STILL_THERE_MS = 3_000;
@@ -382,7 +379,6 @@ export async function openSealedGateway(
       streams: new Set(),
       ready: Promise.withResolvers<void>(),
       retired: false,
-      unpacks: false,
     };
     sessions.set(http, session);
     const wake = () => {
@@ -402,7 +398,6 @@ export async function openSealedGateway(
         if (lane === "requests") wake();
         if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
         invite = undefined;
-        session.unpacks = said.unpacks;
         if (learn(said, way)) void lookForDirect();
         if (!way.direct) scheduleDirectRecovery();
       },
@@ -919,15 +914,11 @@ export async function openSealedGateway(
     const hasBody =
       asked.headers["content-length"] !== undefined ||
       asked.headers["transfer-encoding"] !== undefined;
-    const eligible = hasBody && packsRequest(asked.url ?? "/", asked.headers);
-    let worthPacking = eligible;
     const send = (session: NodeHttp2.ClientHttp2Session) => {
-      const headers = requestHeaders(asked.headers);
-      const packs = worthPacking && sessions.get(session)?.unpacks;
       const stream = request(
         session,
         {
-          ...(packs ? withPackedBody(headers) : headers),
+          ...requestHeaders(asked.headers),
           ":method": asked.method,
           ":scheme": "http",
           ":authority": address(),
@@ -940,52 +931,29 @@ export async function openSealedGateway(
         answered: NodeHttp2.IncomingHttpHeaders & NodeHttp2.IncomingHttpStatusHeader,
       ) => {
         if (cancelled()) return;
-        let answer;
-        try {
-          answer = unpackedAnswer(responseHeaders(answered));
-        } catch (error) {
-          stream.destroy(error as Error);
+        if (
+          answered["x-agent-uplink-packed"] !== undefined ||
+          answered["x-agent-uplink-length"] !== undefined
+        ) {
+          stream.destroy(new Error("Unexpected sealed body encoding"));
           return;
         }
-        response.writeHead(answered[":status"] ?? 502, answer.headers);
+        response.writeHead(answered[":status"] ?? 502, responseHeaders(answered));
         // The windows wait for the head of an event stream before its first event.
         response.flushHeaders();
-        if (!answer.packed) {
-          stream.pipe(response);
-          return;
-        }
-        const unpacked = unpacker();
-        unpacked.once("error", failed);
-        unpacked.pipe(response);
-        stream.pipe(unpacked);
+        stream.pipe(response);
       };
       // What came whole may still be on its way out.
       whenAnswered(stream, pass, failed, () => response.writableEnded);
-      if (packs) {
-        const packed = packer();
-        packed.once("error", () => stream.destroy());
-        packed.pipe(stream);
-        asked.pipe(packed);
-      } else if (hasBody) asked.pipe(stream);
+      if (hasBody) asked.pipe(stream);
     };
-    const forward = () => {
-      if (cancelled()) return;
-      void follow("requests", {
-        source: response,
-        submit: send,
-        cancelled,
-        read: asked.method === "GET" || asked.method === "HEAD",
-      }).catch(failed);
-    };
-    const selection = eligible
-      ? sampleSealedCompression(asked, asked.headers["content-length"])
-      : undefined;
-    if (selection) {
-      void selection.then((decision) => {
-        worthPacking = decision;
-        forward();
-      }, failed);
-    } else forward();
+    if (cancelled()) return;
+    void follow("requests", {
+      source: response,
+      submit: send,
+      cancelled,
+      read: asked.method === "GET" || asked.method === "HEAD",
+    }).catch(failed);
   });
 
   // closeAllConnections excludes sockets that have started an upgrade.
