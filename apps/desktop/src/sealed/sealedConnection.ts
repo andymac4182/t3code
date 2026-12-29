@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/extends-native-error -- the encryption is Node's own TLS and HTTP/2 over a socket of our own, and `SealedMachines` is where Effect begins.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/extends-native-error -- transport runs below the Effect runtime.
 // One connection to a machine that the T3 Connect server between them carries and cannot read:
 // a WebSocket, TLS 1.3 to the machine's own key inside it, and HTTP/2 inside that. The protocol is
 // agentuplink's, version 0 (docs/end-to-end-encryption.md there), and was not reviewed by anyone
@@ -8,7 +8,9 @@ import * as NodeHttp2 from "node:http2";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 
+import * as Asn1js from "asn1js";
 import * as NodeWS from "@effect/platform-node/NodeWS";
+import * as PkiJS from "pkijs";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
 import { readDirectAddresses } from "@t3tools/shared/remote";
@@ -25,11 +27,16 @@ const ERROR_HEADER = "agent-uplink-error";
 const NO_PLACE_LEFT = "busy";
 const PASS_LABEL = "agentuplink-sealed-pass-1\0";
 const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
-const ALPN = "agentuplink-sealed/0";
+const ALPN = "agentuplink-sealed-mtls/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
+const CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
 export const OPEN_TIMEOUT_MS = 15_000;
 const PING_INTERVAL_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
+const ACTIVE_PING_INTERVAL_MS = 4_000;
+const ACTIVE_PING_MIN_TIMEOUT_MS = 1_500;
+const ACTIVE_PING_MAX_TIMEOUT_MS = 6_000;
+const ACTIVE_PING_INITIAL_TIMEOUT_MS = 3_500;
 const MAX_ANSWER_BYTES = 4_096;
 /** A machine puts a TLS record in a message, or a few. */
 const MAX_MESSAGE_BYTES = 256 * 1024;
@@ -38,7 +45,7 @@ const STREAM_WINDOW = 8 * 1024 * 1024;
 const CONNECTION_WINDOW = 16 * 1024 * 1024;
 
 export type SealedFailure =
-  /** Whoever answered does not hold the machine's key. Nothing was sent to it. */
+  /** Whoever answered does not hold the machine's key. No application data was sent to it. */
   | "wrong-key"
   /** The machine does not know this app, or removed it. */
   | "not-approved"
@@ -95,6 +102,73 @@ const readAppKey = (appKey: string) =>
     type: "pkcs8",
     format: "der",
   });
+
+function pem(label: string, bytes: ArrayBuffer): string {
+  const encoded = Buffer.from(bytes).toString("base64");
+  const lines = encoded.match(/.{1,64}/g)?.join("\n") ?? "";
+  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----\n`;
+}
+
+/** A short-lived, self-signed client certificate carrying the same key used by Hello. */
+// oxlint-disable effecttsgo/global-date -- X.509 validity is a wall-clock Date field consumed by Node TLS.
+async function clientCertificate(privateKey: NodeCrypto.KeyObject): Promise<string> {
+  const privateKeyDer = privateKey.export({ type: "pkcs8", format: "der" });
+  const publicKeyDer = NodeCrypto.createPublicKey(privateKey).export({
+    type: "spki",
+    format: "der",
+  });
+  const webCrypto = globalThis.crypto;
+  // PKIjs and Node ship different WebCrypto type definitions for the same runtime API.
+  const engine = new PkiJS.CryptoEngine({
+    name: "node",
+    crypto: webCrypto,
+  }) as unknown as NonNullable<ReturnType<typeof PkiJS.getCrypto>>;
+  const signingKey = await webCrypto.subtle.importKey(
+    "pkcs8",
+    Uint8Array.from(privateKeyDer).buffer,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  );
+  const publicKey = await webCrypto.subtle.importKey(
+    "spki",
+    Uint8Array.from(publicKeyDer).buffer,
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["verify"],
+  );
+
+  const name = new PkiJS.RelativeDistinguishedNames({
+    typesAndValues: [
+      new PkiJS.AttributeTypeAndValue({
+        type: "2.5.4.3",
+        value: new Asn1js.Utf8String({ value: "T3 Code sealed client" }),
+      }),
+    ],
+  });
+  const certificate = new PkiJS.Certificate();
+  certificate.version = 2;
+  certificate.serialNumber = new Asn1js.Integer({ value: NodeCrypto.randomInt(1, 2 ** 31) });
+  certificate.issuer = name;
+  certificate.subject = name;
+  const now = new Date();
+  certificate.notBefore.value = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  certificate.notAfter.value = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  certificate.extensions = [
+    new PkiJS.Extension({
+      extnID: "2.5.29.19",
+      critical: true,
+      extnValue: new PkiJS.BasicConstraints({ cA: false }).toSchema().toBER(false),
+    }),
+    new PkiJS.Extension({
+      extnID: "2.5.29.37",
+      extnValue: new PkiJS.ExtKeyUsage({ keyPurposes: [CLIENT_AUTH] }).toSchema().toBER(false),
+    }),
+  ];
+  await certificate.subjectPublicKeyInfo.importKey(publicKey, engine);
+  await certificate.sign(signingKey, "SHA-256", engine);
+  return pem("CERTIFICATE", certificate.toSchema(true).toBER(false));
+}
 
 /** The app's public key as an uncompressed point. */
 function publicPoint(privateKey: NodeCrypto.KeyObject): Buffer {
@@ -244,13 +318,22 @@ function machineKeyDigest(socket: NodeTls.TLSSocket): string | null {
 }
 
 /** Resolves once the far end of `carrier` has proved that it holds the machine's key. */
-export function openTls(
+export async function openTls(
   carrier: NodeStream.Duplex,
   machine: SealedMachine,
+  appKey: string,
 ): Promise<NodeTls.TLSSocket> {
-  return new Promise((resolve, reject) => {
+  const privateKey = readAppKey(appKey);
+  const certificate = await clientCertificate(privateKey);
+  if (carrier.destroyed) throw new SealedConnectionError("unreachable");
+  return new Promise<NodeTls.TLSSocket>((resolve, reject) => {
+    // TLS sends the client certificate before this endpoint can be pinned. A wrong-pin peer
+    // that negotiates this ALPN can learn the app's public key, but no Hello, invite, or other
+    // application data is sent before the server key is checked below.
     const socket = NodeTls.connect({
       socket: carrier,
+      key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      cert: certificate,
       ALPNProtocols: [ALPN],
       minVersion: "TLSv1.3",
       maxVersion: "TLSv1.3",
@@ -455,7 +538,7 @@ async function openOnce(
   carrier.once("close", () => options.signal?.removeEventListener("abort", giveUp));
   way.signal?.addEventListener("abort", giveUp, { once: true });
   try {
-    const socket = await openTls(carrier, options.machine);
+    const socket = await openTls(carrier, options.machine, options.appKey);
     check();
     const relayHello = way.direct === undefined ? options.onRelayHello?.() : undefined;
     if (relayHello) check();
@@ -514,6 +597,12 @@ function admitted(http: NodeHttp2.ClientHttp2Session, needsWebSockets = false) {
   });
 }
 
+const activity = new WeakMap<NodeHttp2.ClientHttp2Session, (active: boolean) => void>();
+
+export function setSealedHttpActive(session: NodeHttp2.ClientHttp2Session, active: boolean): void {
+  activity.get(session)?.(active);
+}
+
 export function openHttp(
   stream: NodeStream.Duplex,
   carrier: Pick<NodeStream.Duplex, "destroy">,
@@ -529,18 +618,75 @@ export function openHttp(
   session.once("connect", () => {
     if (!session.destroyed) session.setLocalWindowSize(CONNECTION_WINDOW);
   });
-  // A link that dies without a word, as when a laptop sleeps, is only seen by asking.
-  const pings = setInterval(() => {
-    if (session.destroyed) return;
-    const late = setTimeout(() => {
-      // First, because what it carried may open another one at once.
-      onSilence?.();
-      session.destroy();
-    }, PING_TIMEOUT_MS);
-    session.ping(() => clearTimeout(late));
-  }, PING_INTERVAL_MS);
+  let active = false;
+  let elapsed: number | undefined;
+  let nextPing: ReturnType<typeof setTimeout> | undefined;
+  let nextPingAt = Infinity;
+  let waiting: ReturnType<typeof setTimeout> | undefined;
+  let pingStarted = 0;
+  let expiresAt = Infinity;
+  const activeTimeout = () =>
+    elapsed === undefined
+      ? ACTIVE_PING_INITIAL_TIMEOUT_MS
+      : Math.max(
+          ACTIVE_PING_MIN_TIMEOUT_MS,
+          Math.min(ACTIVE_PING_MAX_TIMEOUT_MS, elapsed * 4 + 250),
+        );
+  const schedule = () => {
+    if (waiting || session.closed || session.destroyed) return;
+    const interval = active ? ACTIVE_PING_INTERVAL_MS : PING_INTERVAL_MS;
+    const at = Date.now() + interval;
+    if (nextPingAt <= at) return;
+    clearTimeout(nextPing);
+    nextPingAt = at;
+    nextPing = setTimeout(ping, interval);
+    nextPing.unref();
+  };
+  const armPingTimeout = (timeout: number) => {
+    const at = pingStarted + timeout;
+    if (at >= expiresAt) return;
+    clearTimeout(waiting);
+    expiresAt = at;
+    waiting = setTimeout(
+      () => {
+        waiting = undefined;
+        if (session.closed || session.destroyed) return;
+        // Set the route preference before closing the session and waking callers.
+        onSilence?.();
+        session.destroy();
+      },
+      Math.max(0, at - Date.now()),
+    );
+    waiting.unref();
+  };
+  const ping = () => {
+    nextPingAt = Infinity;
+    if (session.closed || session.destroyed) return;
+    pingStarted = Date.now();
+    expiresAt = Infinity;
+    armPingTimeout(active ? activeTimeout() : PING_TIMEOUT_MS);
+    session.ping((error, duration) => {
+      clearTimeout(waiting);
+      waiting = undefined;
+      if (!error) elapsed = elapsed === undefined ? duration : elapsed * 0.75 + duration * 0.25;
+      schedule();
+    });
+  };
+  activity.set(session, (next) => {
+    if (active === next) return;
+    active = next;
+    if (active && waiting) armPingTimeout(activeTimeout());
+    else if (active) schedule();
+  });
+  schedule();
+  session.once("goaway", () => {
+    clearTimeout(nextPing);
+    clearTimeout(waiting);
+  });
   session.once("close", () => {
-    clearInterval(pings);
+    clearTimeout(nextPing);
+    clearTimeout(waiting);
+    activity.delete(session);
     carrier.destroy();
   });
   return session;

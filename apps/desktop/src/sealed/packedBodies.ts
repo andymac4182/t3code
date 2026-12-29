@@ -40,7 +40,7 @@ export function packsRequest(path: string, headers: NodeHttp.IncomingHttpHeaders
   return (
     (length === undefined || Number(length) >= SHORTEST_BYTES) &&
     headers["content-encoding"] === undefined &&
-    !/no-store/i.test(headers["cache-control"] ?? "") &&
+    !/(?:^|,)\s*(?:no-store|no-transform)\s*(?:,|=|$)/i.test(headers["cache-control"] ?? "") &&
     !PACKED_TYPE.test(headers["content-type"] ?? "") &&
     !isPrivatePath(path)
   );

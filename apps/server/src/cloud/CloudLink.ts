@@ -80,6 +80,7 @@ import * as CloudMintKeys from "./CloudMintKeys.ts";
 import {
   AGENT_ACTIVITY_PENDING_REMOVALS_SECRET,
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
+  CLOUD_ENDPOINT_PUBLIC_URL,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
   CLOUD_LINKED_USER_ID,
@@ -858,6 +859,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       yield* endpointRuntime.applyConfig(null);
       yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
       yield* secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG);
+      yield* secrets.remove(CLOUD_ENDPOINT_PUBLIC_URL);
 
       // Written together, so mint key requests never send one relay the other's credential.
       yield* mintKeys.replaceLink(
@@ -883,6 +885,15 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       );
       if (endpointRuntimeJson !== null) {
         yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(endpointRuntimeJson));
+        if (
+          payload.endpoint?.providerKind === payload.endpointRuntime?.providerKind &&
+          payload.endpoint
+        ) {
+          yield* secrets.set(
+            CLOUD_ENDPOINT_PUBLIC_URL,
+            stringToBytes(payload.endpoint.httpBaseUrl),
+          );
+        }
       }
       // The linked user goes last: it marks a complete link that startup can recover. After a
       // partial write the machine stays unlinked, recovery skips it, and `--for` can ask again.
@@ -964,6 +975,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         cloudUserId: link.cloudUserId,
         environmentCredential: link.environmentCredential,
         cloudMintPublicKey: link.cloudMintPublicKey,
+        endpoint: link.endpoint,
         endpointRuntime: link.endpointRuntime,
       },
       { lockHeld: true, ...options },
@@ -1341,6 +1353,10 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
           return false;
         }
         yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(encoded));
+        yield* secrets.set(
+          CLOUD_ENDPOINT_PUBLIC_URL,
+          stringToBytes(recovered.endpoint.httpBaseUrl),
+        );
         yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
         yield* secrets.remove(CLOUD_LINK_REVOKED);
         return true;
@@ -1539,6 +1555,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
                   .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
               ),
               secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+              secrets.remove(CLOUD_ENDPOINT_PUBLIC_URL),
               secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
               secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
               secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),

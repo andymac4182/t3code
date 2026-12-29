@@ -369,6 +369,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.deepEqual(yield* choice.current, { mode: "off", listen: null });
       assert.equal(yield* mode, "off");
 
+      yield* settings.updateSettings({ sealedConnections: "on" });
+      assert.deepEqual(yield* choice.current, {
+        mode: "on",
+        listen: SealedConnections.DEFAULT_DIRECT_LISTEN,
+      });
+
       const listen = "127.0.0.1:7443";
       yield* settings.updateSettings({
         sealedConnections: "only",
@@ -407,6 +413,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
       yield* settings.updateSettings({ sealedConnections: "on" });
       assert.equal(yield* mode, "on");
+      assert.deepEqual(yield* choice.current, { mode: "on", listen });
       yield* settings.updateSettings({ sealedConnections: "off", sealedConnectionsListen: "" });
       assert.notInclude(yield* fs.readFileString(settingsPath), '"sealedConnections"');
       assert.deepEqual(yield* choice.current, { mode: "off", listen: null });

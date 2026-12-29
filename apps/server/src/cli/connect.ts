@@ -989,6 +989,11 @@ const encryptionSetCommand = Command.make("set", {
       Effect.gen(function* () {
         yield* saveEncryptionSetting("sealedConnections", flags.mode);
         yield* Console.log(`Encrypted connections: ${flags.mode}.`);
+        if (flags.mode !== "off") {
+          yield* Console.log(
+            "Nearby devices can also reach this machine without the T3 Connect server. Run `t3 connect encryption listen off` to stop that.",
+          );
+        }
       }),
     ),
   ),
@@ -1009,8 +1014,8 @@ const encryptionListenCommand = Command.make("listen", {
     runCloudCommand(
       flags,
       Effect.gen(function* () {
-        const listen = flags.address === "off" ? "" : flags.address;
-        if (listen !== "" && !SealedConnections.isDirectListener(listen)) {
+        const listen = flags.address === "off" ? "off" : flags.address;
+        if (listen !== "off" && !SealedConnections.isDirectListener(listen)) {
           return yield* new CliError.UserError({
             cause: flags.address,
             userMessage:
@@ -1024,7 +1029,7 @@ const encryptionListenCommand = Command.make("listen", {
           );
         }
         yield* Console.log(
-          listen === ""
+          listen === "off"
             ? "Direct encrypted connections are off."
             : `Encrypted connections also come to ${listen}, once they are on.\n\nOn a café's or a hotel's Wi-Fi, strangers there can try to connect too. They can't get in or read anything, but they can keep this machine busy. For a computer that travels, take its Tailscale address, or turn this off with \`t3 connect encryption listen off\`.`,
         );
@@ -1033,7 +1038,13 @@ const encryptionListenCommand = Command.make("listen", {
   ),
 );
 
-const encryptionLinkCommand = Command.make("link", projectLocationFlags).pipe(
+const encryptionLinkCommand = Command.make("link", {
+  ...projectLocationFlags,
+  host: Flag.String("host").pipe(
+    Flag.withDescription("Public HTTPS hostname of an existing T3 Connect tunnel."),
+    Flag.optional,
+  ),
+}).pipe(
   Command.withDescription("Make a link that lets one device in, once, within ten minutes."),
   Command.withHandler((flags) =>
     runCloudCommand(
@@ -1042,6 +1053,8 @@ const encryptionLinkCommand = Command.make("link", projectLocationFlags).pipe(
         const file = yield* ServerSettings.openSettingsFileForEdit;
         const made = yield* SealedConnections.createLink({
           readMode: Effect.map(file.read, (settings) => settings.sealedConnections),
+          readListen: Effect.map(file.read, (settings) => settings.sealedConnectionsListen),
+          ...(Option.isSome(flags.host) ? { hostname: flags.host.value } : {}),
         });
         if (made.type === "unavailable") {
           return yield* new CliError.UserError({
@@ -1090,7 +1103,7 @@ const encryptionRemoveCommand = Command.make("remove", {
   ),
 );
 
-const connectEncryptionCommand = Command.make("encryption").pipe(
+export const connectEncryptionCommand = Command.make("encryption").pipe(
   Command.withDescription(
     "Connections that the T3 Connect server cannot read. Experimental: nobody outside has reviewed them.",
   ),

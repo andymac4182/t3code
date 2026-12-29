@@ -32,6 +32,7 @@ import { saveUptime } from "./alwaysOn.ts";
 import {
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
+  SEALED_REQUIRED_HEADER,
   decodeRuntimeConfig,
 } from "./config.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
@@ -75,6 +76,7 @@ export type EndpointProbe =
       readonly kind: "status";
       readonly status: number;
       readonly cloudflareError?: string;
+      readonly sealedRequired?: true;
       /** Why a `t3_relay` tunnel's edge answered instead of this server, such as `device_offline`. */
       readonly relayError?: string;
     }
@@ -84,6 +86,10 @@ export type EndpointProbe =
       readonly existsPublicly?: boolean;
     }
   | { readonly kind: "timeout" | "network_error" | "network_unreachable" };
+
+const endpointAnswered = (endpoint: EndpointProbe | null): boolean =>
+  endpoint?.kind === "status" &&
+  (endpoint.status === 200 || (endpoint.status === 403 && endpoint.sealedRequired === true));
 
 /** Everything one check learned. `null` means that step did not run. */
 export interface ReachabilityFacts {
@@ -140,7 +146,7 @@ export function classifyReachability(
   const hint = exitNodeHint(exitNode, relayRun ? "the T3 Connect address" : undefined);
   const status = endpoint?.kind === "status" ? endpoint.status : null;
   const relayError = endpoint?.kind === "status" ? endpoint.relayError : undefined;
-  if (status === 200) {
+  if (endpointAnswered(endpoint)) {
     return {
       status: "reachable",
       checkedAt,
@@ -483,6 +489,9 @@ const make = Effect.gen(function* () {
       if (relayError !== undefined) {
         return { kind: "status", status, relayError } satisfies EndpointProbe;
       }
+      if (status === 403 && headers[SEALED_REQUIRED_HEADER] === "1") {
+        return { kind: "status", status, sealedRequired: true } satisfies EndpointProbe;
+      }
       if (status !== 530) return { kind: "status", status } satisfies EndpointProbe;
       // Cloudflare's error page is HTML unless the client accepts JSON, which carries
       // `"error_code":1033`. Clients that send no User-Agent get `error code: 1033`.
@@ -538,7 +547,7 @@ const make = Effect.gen(function* () {
     if (
       connector === null ||
       endpoint?.kind === "network_unreachable" ||
-      (endpoint?.kind === "status" && endpoint.status === 200)
+      endpointAnswered(endpoint)
     ) {
       return facts;
     }

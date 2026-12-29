@@ -1535,6 +1535,8 @@ describe("CloudManagedEndpointRuntime", () => {
           yield* settings.updateSettings({ sealedConnectionsListen: "[::1]:7443" });
           expect((yield* next)?.RELAY_CONNECTOR_DIRECT).toBe("[::1]:7443");
           yield* settings.updateSettings({ sealedConnectionsListen: "" });
+          expect((yield* next)?.RELAY_CONNECTOR_DIRECT).toBe("0.0.0.0:7443");
+          yield* settings.updateSettings({ sealedConnectionsListen: "off" });
           expect((yield* next)?.RELAY_CONNECTOR_DIRECT).toBeUndefined();
           yield* settings.updateSettings({
             sealedConnections: "on",
@@ -1762,6 +1764,7 @@ describe("CloudManagedEndpointRuntime", () => {
             yield* runtime.applyConfig(relayConfig);
             expect(yield* Queue.take(fixture.started)).toBe(0);
             expect(fixture.spawned[0]?.options.env?.RELAY_CONNECTOR_SEALED).toBe("on");
+            expect(fixture.spawned[0]?.options.env?.RELAY_CONNECTOR_DIRECT).toBe("0.0.0.0:7443");
 
             yield* fs.remove(settingsPath);
             yield* notify("Remove");

@@ -51,6 +51,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SealedConnections from "../cloud/SealedConnections.ts";
+import { sealedHostRequestRoute } from "../cloud/SealedHostHttp.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata, isDirectRouteRequest } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
@@ -632,12 +633,20 @@ export const layer = HttpApiBuilder.group(
             for (const scope of AuthStandardClientScopes) {
               if (!session.scopes.has(scope)) return yield* failEnvironmentScopeRequired(scope);
             }
-            // The server between would read the link, and could use it first.
-            if (!isDirectRouteRequest(yield* HttpServerRequest.HttpServerRequest)) {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            // Only deliver this credential over a direct route or inside the host's sealed TLS.
+            if (
+              !isDirectRouteRequest(request) &&
+              sealedHostRequestRoute(request.source) === undefined
+            ) {
               return { type: "unavailable", reason: "not-at-the-machine" } as const;
             }
             return yield* SealedConnections.createLink({
               readMode: SealedConnections.chosenMode(serverSettings),
+              readListen: Effect.map(
+                serverSettings.getConnectionSettings,
+                (settings) => settings.sealedConnectionsListen,
+              ),
             }).pipe(Effect.provide(connector));
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>

@@ -15,6 +15,7 @@ it("leaves sign-in, small and already packed bodies as they are", () => {
   }
   expect(packsRequest("/", { "content-length": "511" })).toBe(false);
   expect(packsRequest("/", { "content-encoding": "gzip" })).toBe(false);
+  expect(packsRequest("/", { "cache-control": "private, no-transform" })).toBe(false);
   expect(packsRequest("/", { "content-type": "image/png" })).toBe(false);
   expect(packsRequest("/", { "content-type": "image/svg+xml" })).toBe(true);
 });

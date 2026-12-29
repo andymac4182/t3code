@@ -553,6 +553,9 @@ importers:
       '@t3tools/tailscale':
         specifier: workspace:*
         version: link:../../packages/tailscale
+      asn1js:
+        specifier: 3.0.10
+        version: 3.0.10
       dbus-next:
         specifier: 0.10.2
         version: 0.10.2(patch_hash=106e4eb30a91772bdbd43527c94c8b69e4a6fd487119a572f9c9b7c68a0fe86a)
@@ -580,6 +583,9 @@ importers:
       koffi:
         specifier: 3.3.6
         version: 3.3.6
+      pkijs:
+        specifier: 3.4.0
+        version: 3.4.0
       playwright-core:
         specifier: 1.64.1
         version: 1.64.1
@@ -1241,6 +1247,9 @@ importers:
       '@t3tools/source-control-tanstack-source':
         specifier: workspace:*
         version: link:../../packages/source-control-tanstack-source
+      asn1js:
+        specifier: 3.0.10
+        version: 3.0.10
       character-entities:
         specifier: 2.0.2
         version: 2.0.2
@@ -1271,6 +1280,9 @@ importers:
       onnxruntime-node:
         specifier: 1.31.1
         version: 1.31.1
+      pkijs:
+        specifier: 3.4.0
+        version: 3.4.0
       playwright-core:
         specifier: 1.64.1
         version: 1.64.1

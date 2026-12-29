@@ -14,6 +14,7 @@ import {
   OPEN_TIMEOUT_MS,
   openSealedConnection,
   SealedConnectionError,
+  setSealedHttpActive,
   type MachineAbilities,
   type SealedConnectionOptions,
 } from "./sealedConnection.ts";
@@ -58,6 +59,7 @@ interface Pending {
 
 interface Opening {
   readonly way: Promise<Way>;
+  acceptedUpgrades?: boolean;
   /** Until admission or the first submission, the last waiter can still stop the lane. */
   pending?: Pending;
   handoff?: PromiseWithResolvers<void> & { moved?: boolean; offered?: boolean };
@@ -85,6 +87,8 @@ const RETAINED_HEAD_START_MS = 250;
  * After one that died without a word the server's way comes first for so long.
  */
 const SERVER_FIRST_MS = 5 * 60_000;
+const DIRECT_RECOVERY_MIN_MS = 5_000;
+const DIRECT_RECOVERY_MAX_MS = 60_000;
 /** The machine may close an unused listener after 30 seconds. Count from the hello. */
 const OFFER_MS = 30_000;
 
@@ -154,7 +158,7 @@ export async function openSealedGateway(
   },
 ): Promise<SealedGateway> {
   const { addresses } = options;
-  const onRequest = process.env.T3CODE_SEALED_DIRECT_ON_REQUEST === "1";
+  const onRequest = process.env.T3CODE_SEALED_DIRECT_ON_REQUEST !== "0";
   const lifetime = new AbortController();
   let sent = 0;
   let learned = 0;
@@ -175,7 +179,11 @@ export async function openSealedGateway(
         expiresAt: number;
       }
     | undefined;
+  let receivedTemporaryOffer = false;
   let expiry: NodeJS.Timeout | undefined;
+  let directRecovery: NodeJS.Timeout | undefined;
+  let recoveringDirect = false;
+  let recoveryDelay = DIRECT_RECOVERY_MIN_MS;
   let closed = false;
   let serverFirstUntil = 0;
   const serverFirst = () => options.machine.hostname !== "" && Date.now() < serverFirstUntil;
@@ -300,6 +308,7 @@ export async function openSealedGateway(
         passing.at.join() === said.direct.join();
       if (!same) forgetOffer();
       if (said.direct.length === 0) return false;
+      receivedTemporaryOffer = true;
       passing ??= {
         at: said.direct,
         network,
@@ -376,7 +385,11 @@ export async function openSealedGateway(
     };
     sessions.set(http, session);
     const wake = () => {
-      if (lane === "requests" || canUpgrade(http, opening)) admitted(opening);
+      if (lane === "requests") admitted(opening);
+      else if (canUpgrade(http, opening)) {
+        opening.acceptedUpgrades = true;
+        admitted(opening);
+      }
       session.ready.resolve();
     };
     if (lane === "sockets") {
@@ -390,6 +403,7 @@ export async function openSealedGateway(
         invite = undefined;
         session.unpacks = said.unpacks;
         if (learn(said, way)) void lookForDirect();
+        if (!way.direct) scheduleDirectRecovery();
       },
       (error: unknown) => {
         session.retired = true;
@@ -415,9 +429,12 @@ export async function openSealedGateway(
       throw new SealedConnectionError("unreachable");
     const stream = http.request(headers, { endStream });
     session.streams.add(stream);
+    setSealedHttpActive(http, true);
     stream.once("close", () => {
       session.streams.delete(stream);
-      if (session.streams.size === 0 && session.retired) http.close();
+      if (session.streams.size !== 0) return;
+      setSealedHttpActive(http, false);
+      if (session.retired) http.close();
     });
     return stream;
   };
@@ -710,7 +727,9 @@ export async function openSealedGateway(
           if (alternative?.length) {
             move(open(lane, deadline, "replacement", alternative));
           } else {
-            if (!changed && !caller?.read) throw error;
+            // A previously usable WebSocket lane can close between SETTINGS and submission.
+            const lostUpgradeLane = lane === "sockets" && opening.acceptedUpgrades;
+            if (!changed && !caller?.read && !lostUpgradeLane) throw error;
             move(open(lane, deadline, changed ? "replacement" : "retry"));
           }
           continue;
@@ -736,70 +755,127 @@ export async function openSealedGateway(
     }
   };
 
-  const lookForDirect = (network?: Network) =>
-    Promise.all(
-      LANES.map(async (lane) => {
-        const opening = lanes.get(lane);
-        if (!opening) return;
-        const way = await opening.way.catch(() => undefined);
-        const { handoff, pending } = opening;
-        if (
-          closed ||
-          lanes.get(lane) !== opening ||
-          network?.signal.aborted ||
-          (handoff && (!pending || !timeLeft(pending))) ||
-          !way ||
-          way.direct ||
-          invite !== undefined ||
-          serverFirst()
-        )
-          return;
-        const targets = directAddresses(opening.probes.signal).filter((probe) => {
-          if (probing(opening, probe.address)) return false;
-          if (probe.fixedRevision === undefined) return !handoff?.offered;
-          if (network) return !handoff?.moved;
-          return !handoff && !pending?.replacement;
-        });
-        if (targets.length === 0) return;
-        // A disconnected waiter can try one new visit and one fresh temporary offer.
-        if (handoff) {
-          if (targets.some((probe) => probe.fixedRevision === undefined)) handoff.offered = true;
-          if (targets.some((probe) => probe.fixedRevision !== undefined)) handoff.moved = true;
-        }
-        const promotion = openDirectWay(known(lane), targets).then(
-          (better) => improve(lane, opening, better),
-          () => undefined,
-        );
-        retain(lane, opening, targets, promotion);
-        await promotion;
-      }),
+  const promoteDirect = async (lane: Lane, network?: Network, recovery = false) => {
+    const opening = lanes.get(lane);
+    if (!opening) return "skipped";
+    const way = await opening.way.catch(() => undefined);
+    const { handoff, pending } = opening;
+    if (
+      closed ||
+      lanes.get(lane) !== opening ||
+      network?.signal.aborted ||
+      (handoff && (!pending || !timeLeft(pending))) ||
+      !way ||
+      way.direct ||
+      invite !== undefined ||
+      (serverFirst() && !recovery) ||
+      (recovery && (pending !== undefined || opening.promotions.size > 0))
+    )
+      return "skipped";
+    const targets = directAddresses(opening.probes.signal).filter((probe) => {
+      if (probing(opening, probe.address)) return false;
+      if (probe.fixedRevision === undefined) return !handoff?.offered;
+      if (network) return !handoff?.moved;
+      return !handoff && !pending?.replacement;
+    });
+    if (targets.length === 0) return "skipped";
+    // A disconnected waiter can try one new visit and one fresh temporary offer.
+    if (handoff) {
+      if (targets.some((probe) => probe.fixedRevision === undefined)) handoff.offered = true;
+      if (targets.some((probe) => probe.fixedRevision !== undefined)) handoff.moved = true;
+    }
+    const promotion = openDirectWay(known(lane), targets).then(
+      (better) => improve(lane, opening, better),
+      () => undefined,
     );
+    retain(lane, opening, targets, promotion);
+    await promotion;
+    return lanes.get(lane) === opening ? "failed" : "moved";
+  };
+
+  const lookForDirect = (network?: Network) =>
+    Promise.all(LANES.map((lane) => promoteDirect(lane, network)));
+
+  // A host or its private route can recover while the desktop's interfaces stay unchanged.
+  // While a relay is carrying traffic, share one backed-off recovery loop across both lanes.
+  const scheduleDirectRecovery = () => {
+    const canRequestOffer = onRequest && receivedTemporaryOffer;
+    if (
+      closed ||
+      directRecovery !== undefined ||
+      recoveringDirect ||
+      (!addresses.get().length && !canRequestOffer)
+    )
+      return;
+    const delay = Math.min(
+      DIRECT_RECOVERY_MAX_MS,
+      recoveryDelay + NodeCrypto.randomInt(Math.ceil(recoveryDelay / 5)),
+    );
+    directRecovery = setTimeout(() => {
+      directRecovery = undefined;
+      recoveringDirect = true;
+      const recover = async () => {
+        let outcome = await promoteDirect("requests", undefined, true);
+        if (outcome === "skipped") outcome = await promoteDirect("sockets", undefined, true);
+        if (outcome === "skipped" && canRequestOffer && !passing && !addresses.get().length) {
+          if (await askForDirect(watch.read(), true).catch(() => true)) outcome = "failed";
+        }
+        recoveryDelay =
+          outcome === "failed"
+            ? Math.min(DIRECT_RECOVERY_MAX_MS, recoveryDelay * 2)
+            : DIRECT_RECOVERY_MIN_MS;
+        // A lane can still be opening or promoting in response to a network change.
+        const routes = await Promise.all(
+          Array.from(lanes.values(), ({ way }) => way.catch(() => undefined)),
+        );
+        return routes.some((route) => route && !route.direct && !route.connection.http.destroyed);
+      };
+      void recover()
+        .catch(() => false)
+        .then((tryAgain) => {
+          recoveringDirect = false;
+          if (tryAgain) scheduleDirectRecovery();
+        });
+    }, delay);
+    directRecovery.unref();
+  };
 
   /** Ask over a connection of its own, because one that is open has asked on another network. */
-  const askForDirect = async (network: Network) => {
-    const opening = lanes.get("requests");
-    if (!opening) return;
-    const byServer = await opening.way.catch(() => undefined);
-    if (!byServer || byServer.direct) return;
+  const askForDirect = async (network: Network, recovery = false) => {
+    const relayOn = async (lane: Lane) => {
+      const opening = lanes.get(lane);
+      const way = await opening?.way.catch(() => undefined);
+      return opening && way && !way.direct && !way.connection.http.destroyed
+        ? { lane, opening, way }
+        : undefined;
+    };
+    const relay = (await relayOn("requests")) ?? (recovery ? await relayOn("sockets") : undefined);
+    if (!relay) return false;
+    const { lane, opening, way: byServer } = relay;
     if (invite !== undefined) await byServer.connection.welcomed;
     if (
       invite !== undefined ||
       closed ||
-      askedOn === network ||
+      (!recovery && askedOn === network) ||
+      network.here.length === 0 ||
       network.signal.aborted ||
-      lanes.get("requests") !== opening
+      lanes.get(lane) !== opening
     )
-      return;
+      return false;
     const signal = AbortSignal.any([network.signal, opening.probes.signal]);
-    const discovery = await openSealedConnection(known("requests", signal));
+    const discovery = await openSealedConnection(known(lane, signal));
     try {
       const said = await discovery.welcomed;
       if (
         !signal.aborted &&
-        lanes.get("requests") === opening &&
+        lanes.get(lane) === opening &&
         learn(said, { connection: discovery, direct: false })
-      )
-        void lookForDirect();
+      ) {
+        if (recovery) await promoteDirect(lane, network, true);
+        else void lookForDirect();
+        scheduleDirectRecovery();
+      }
+      return true;
     } finally {
       discovery.http.destroy();
     }
@@ -928,7 +1004,10 @@ export async function openSealedGateway(
   const watch = watchNetwork(onNetworkChange);
   return {
     port: (server.address() as NodeNet.AddressInfo).port,
-    addressesChanged: () => replaceFixed(addresses.get()),
+    addressesChanged: () => {
+      replaceFixed(addresses.get());
+      scheduleDirectRecovery();
+    },
     open: async () => {
       await follow("requests");
       if (closed) throw new SealedConnectionError("unreachable");
@@ -937,6 +1016,7 @@ export async function openSealedGateway(
       if (closed) return;
       closed = true;
       lifetime.abort();
+      clearTimeout(directRecovery);
       watch.stop();
       forgetOffer();
       for (const opening of lanes.values()) opening.pending?.replacement?.cancel();

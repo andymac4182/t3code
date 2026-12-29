@@ -1594,9 +1594,9 @@ export const ServerSettings = Schema.Struct({
   ),
   /**
    * Where this machine takes those connections itself, from its own networks and with no server
-   * between, such as `0.0.0.0:7443`. Empty for nowhere. On a café's or a hotel's Wi-Fi everybody
-   * there can try to connect, so a computer that travels is better off with its Tailscale address,
-   * or without this.
+   * between, such as `0.0.0.0:7443`. Empty uses that address while encryption is on. `off` listens
+   * nowhere. On a café's or a hotel's Wi-Fi everybody there can try to connect, so a computer that
+   * travels is better off with its Tailscale address, or `off`.
    */
   sealedConnectionsListen: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 

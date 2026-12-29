@@ -60,11 +60,19 @@ const facts = (overrides: Partial<ReachabilityFacts>): ReachabilityFacts => ({
 describe("classifyReachability", () => {
   it.each([
     [{ kind: "status", status: 502 }, "origin_unreachable"],
+    [{ kind: "status", status: 403 }, "unexpected_response"],
     [{ kind: "network_error" }, "timeout"],
   ] as const)("maps endpoint result %o to %s", (endpoint, cause) => {
     expect(classifyReachability(facts({ endpoint, edgeReachable: true }), checkedAt)).toMatchObject(
       { status: "unreachable", cause },
     );
+  });
+
+  it("recognizes the host's sealed-only response as reachable", () => {
+    const endpoint = { kind: "status", status: 403, sealedRequired: true } as const;
+    expect(classifyReachability(facts({ endpoint }), checkedAt)).toMatchObject({
+      status: "reachable",
+    });
   });
 });
 

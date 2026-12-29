@@ -441,6 +441,7 @@ const linkEnvironmentToCloud = Effect.fn("linkEnvironment.linkEnvironmentToCloud
             cloudUserId: link.cloudUserId,
             environmentCredential: link.environmentCredential,
             cloudMintPublicKey: link.cloudMintPublicKey,
+            endpoint: link.endpoint,
             endpointRuntime: link.endpointRuntime,
           },
         }),

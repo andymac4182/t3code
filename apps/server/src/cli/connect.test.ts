@@ -34,6 +34,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { runCliWith } from "../binCli.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "../cloud/CliState.ts";
+import { CLOUD_ENDPOINT_RUNTIME_CONFIG } from "../cloud/config.ts";
 import * as SealedConnections from "../cloud/SealedConnections.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -205,7 +206,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
         assert.isTrue(yield* Effect.isFailure(run("listen", "ask:7443")));
         assert.equal((yield* saved).sealedConnectionsListen, "ask");
         yield* run("listen", "off");
-        assert.equal((yield* saved).sealedConnectionsListen, "");
+        assert.equal((yield* saved).sealedConnectionsListen, "off");
         assert.equal((yield* saved).sealedConnections, "only");
         yield* run("set", "on");
         yield* run("listen", "127.0.0.1:7443");
@@ -219,8 +220,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
       "withholds a pending invitation after a settings change (%s)",
       (state) =>
         Effect.gen(function* () {
-          const { fs, settingsPath, run } = yield* setup();
+          const { fs, baseDir, settingsPath, run } = yield* setup();
           yield* fs.writeFileString(settingsPath, '{"sealedConnections":"only"}');
+          yield* ServerSecretStore.ServerSecretStore.pipe(
+            Effect.flatMap((secrets) =>
+              secrets.set(
+                CLOUD_ENDPOINT_RUNTIME_CONFIG,
+                new TextEncoder().encode(
+                  JSON.stringify({ providerKind: "t3_relay", connectorToken: "test-connector" }),
+                ),
+              ),
+            ),
+            Effect.provide(
+              ServerSecretStore.layer.pipe(
+                Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+              ),
+            ),
+          );
           const started = yield* Deferred.make<boolean>();
           const resume = yield* Deferred.make<void>();
           const pending = yield* run("link").pipe(
@@ -420,12 +436,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, 
           yield* run("listen", "off");
           yield* deliver(edited);
           yield* Stream.runHead(changes);
-          assert.equal((yield* service.getSettings).sealedConnectionsListen, "");
+          assert.equal((yield* service.getSettings).sealedConnectionsListen, "off");
           assert.equal((yield* service.getConnectionSettings).sealedConnections, "only");
           const saved = yield* decodeSettings(
             yield* fs.readFileString(path.join(canonical, "settings.json")),
           );
-          assert.equal(saved.sealedConnectionsListen, "");
+          assert.equal(saved.sealedConnectionsListen, "off");
           assert.equal(
             yield* fs.readFileString(path.join(config(first), "settings.json")),
             original,

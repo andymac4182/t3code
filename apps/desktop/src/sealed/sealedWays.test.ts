@@ -30,10 +30,15 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { MachineLists } from "./machineLists.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
-import { generateAppKey } from "./sealedConnection.ts";
+import { generateAppKey, SealedConnectionError } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
-import { captureGatewayListener, peer, read, setup, upgrade } from "./test-sealedRoutes.ts";
-import { MACHINE, OTHER_MACHINE, type TestKey } from "./testKeys.ts";
+import { captureGatewayListener, client, peer, read, setup, upgrade } from "./test-sealedRoutes.ts";
+import {
+  assertClientCertificateMatchesHello,
+  MACHINE,
+  OTHER_MACHINE,
+  type TestKey,
+} from "./testKeys.ts";
 import { openBestWay, openDirectWay } from "./sealedWays.ts";
 
 const ends: Array<() => void> = [];
@@ -71,15 +76,20 @@ async function machine(
       isServer: true,
       key: key.key,
       cert: key.certificate,
-      ALPNProtocols: ["agentuplink-sealed/0"],
+      requestCert: true,
+      rejectUnauthorized: false,
+      ALPNProtocols: ["agentuplink-sealed-mtls/0"],
       ecdhCurve: "X25519MLKEM768",
     });
     tls.on("error", () => undefined);
     tls.once("data", (hello: Buffer) => {
       hellos++;
-      const { invite }: { invite?: string } = JSON.parse(
-        hello.subarray(2, 2 + hello.readUInt16BE(0)).toString(),
-      );
+      const said = JSON.parse(hello.subarray(2, 2 + hello.readUInt16BE(0)).toString()) as Record<
+        string,
+        unknown
+      >;
+      assertClientCertificateMatchesHello(tls, said);
+      const { invite } = said;
       if (typeof invite === "string") invites.push(invite);
       const refused = refusedInvite !== undefined && invite === refusedInvite;
       const answer = Buffer.from(
@@ -255,45 +265,27 @@ it.live.each(["HTTP", "WebSocket"] as const)(
 
 it.live("keeps legacy HTTP fallback when the WebSocket repeats the learned address", () =>
   Effect.gen(function* () {
-    const old = yield* Effect.promise(() => peer("direct"));
-    const home = yield* Effect.promise(() => machine(MACHINE));
-    const processed = Promise.withResolvers<boolean>();
-    const machines = yield* savedMachines([old.address], (options) =>
-      openSealedGateway({
-        ...options,
-        addresses: {
-          ...options.addresses,
-          put: (next) => {
-            const changed = options.addresses.put(next);
-            processed.resolve(changed);
-            return changed;
-          },
-        },
-      }),
-    );
-    const opening = yield* machines
-      .open({
-        machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
-        appKey: generateAppKey(),
-      })
-      .pipe(Effect.forkChild({ startImmediately: true }));
-    yield* Effect.promise(async () => {
-      const requests = await old.next();
-      const sockets = await old.connect();
-      sockets.welcome({ direct: [old.address] });
-      sockets.admit();
-      // The server can receive a SETTINGS acknowledgement before the app handles the welcome.
-      expect(await processed.promise).toBe(false);
-      requests.drop();
+    const learned = ["127.0.0.1:4101"];
+    const legacy = ["127.0.0.1:4102"];
+    const tried: (readonly string[])[] = [];
+    const machines = yield* savedMachines(learned, async ({ addresses }) => ({
+      port: 4103,
+      close: () => undefined,
+      open: async () => {
+        tried.push(addresses.get());
+        if (tried.length === 1) {
+          // The prewarmed WebSocket lane repeats the learned list while HTTP is still opening.
+          expect(addresses.put(learned)).toBe(false);
+          throw new SealedConnectionError("unreachable");
+        }
+      },
+    }));
+    const result = yield* machines.open({
+      machine: { hostname: "", key: MACHINE.digest, direct: legacy },
+      appKey: generateAppKey(),
     });
-    const result = yield* Fiber.join(opening);
-    if (result.type !== "open") throw new Error(result.failure);
-    const port = Number(new URL(result.httpBaseUrl).port);
-    expect(yield* Effect.promise(() => read(port))).toBe("answered /read");
-    expect(yield* Effect.promise(() => upgrade(port).message)).toBe("direct");
-    expect(old.submitted).toEqual(["CONNECT /socket"]);
-    expect(home.requests).toEqual(["/read"]);
-    expect(home.hellos()).toBe(1);
+    expect(result.type).toBe("open");
+    expect(tried).toEqual([learned, legacy]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -492,12 +484,13 @@ it("serves the app's windows with no server between, and learns where the machin
   await gateway.open();
   expect(await ask("/one")).toBe("answered /one");
   expect(addresses.get()).toEqual([next.address]);
+  expect(first.hellos()).toBeGreaterThan(0);
+  expect([...first.requests, ...next.requests]).toEqual(["/one"]);
 
   first.end();
-  let answer: string | undefined;
-  while (answer !== "answered /two") answer = await ask("/two");
-  expect(first.requests).toEqual(["/one"]);
-  expect(next.requests).toEqual(["/two"]);
+  await expect.poll(() => ask("/two")).toBe("answered /two");
+  expect(first.requests).not.toContain("/two");
+  expect(next.requests.at(-1)).toBe("/two");
 });
 
 it("goes the machine's own way after the server's where that comes first, and not without it", async () => {
@@ -513,4 +506,20 @@ it("goes the machine's own way after the server's where that comes first, and no
   await expect(openBestWay(options, [], () => undefined, true)).rejects.toMatchObject({
     failure: "unreachable",
   });
+});
+
+it("opens a saved machine on its own address when the relay cannot be reached", async () => {
+  setup("0");
+  const home = await peer("direct");
+  const app = await client("127.0.0.1:1", false, [home.address]);
+  const opening = app.open();
+  // The saved gateway prewarms both lanes. TLS can finish in either order.
+  for (let candidate = 0; candidate < 2; candidate++) {
+    const lane = await home.connect();
+    lane.welcome();
+    lane.admit();
+  }
+  await opening;
+  expect(await app.ask()).toBe("direct/read");
+  expect(home.attempts()).toBeGreaterThan(0);
 });

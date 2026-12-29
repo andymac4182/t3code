@@ -17,19 +17,27 @@ While T3 Code is hidden in the tray, it can still notify you when a thread finis
 
 ### Pair a desktop with end-to-end encryption
 
-This experimental option is off by default. It requires a running T3 Connect host with a compatible relay connector and a desktop app that supports encrypted pairing.
+This experimental option is off by default. On a standard hosted T3 Connect link, T3 Code ends the encrypted connection itself. Cloudflare and its local tunnel carry encrypted application data. Direct encrypted connections also end in T3 Code and work without the hosted tunnel when the desktop can reach a saved private address. The desktop verifies the host key from the pairing link, and the host verifies the desktop key against its list of paired devices.
 
-1. On the host, run `t3 connect encryption set on`. This keeps regular connections available for your other devices.
-2. Run `t3 connect encryption link` on the host. Keep the link private. Anyone with it can use it once within ten minutes.
+Eligible HTTP request and response bodies use zstd compression within the encrypted connection. Authentication requests and already compressed bodies are excluded.
+
+Use a desktop app and a T3 Code host that support sealed mutual TLS. Existing custom Agent Uplink hosts continue using their configured relay connector and pairing keys.
+
+1. On the host, run `t3 connect encryption set on`. This keeps regular connections available for your other devices. Nearby devices can also reach the host without the T3 Connect server, including when that server is down.
+2. Run `t3 connect encryption link` on the host. For an older hosted link that has no saved public address, use `t3 connect encryption link --host <tunnel-hostname>`. Keep the pairing link private. Anyone with it can use it once within ten minutes.
 3. In the other desktop app, choose **Add environment** and paste the link. Run `t3 connect encryption devices` on the host to check the paired device.
 
-To require encryption for T3 Connect, run `t3 connect encryption set only`. Check that your devices can use encrypted connections first. To remove one device, run `t3 connect encryption remove <id>` with the ID from `devices`.
+To require encryption, run `t3 connect encryption set only`. For a standard hosted or direct-only host, this restricts HTTP and WebSocket access to sealed sessions. Keep the host CLI available to issue links, manage devices, or change the setting. To remove one device, run `t3 connect encryption remove <id>` with the ID from `devices`.
 
-#### Allow a direct connection on request
+#### Direct connections
 
-The encrypted connection can use the relay. To try a direct connection, run `t3 connect encryption listen ask` on the host and start the connecting desktop app with `T3CODE_SEALED_DIRECT_ON_REQUEST=1` in its environment. This lets the desktop share its local network addresses with the host to find a route.
+You can use encrypted direct access without signing in to T3 Connect. Enable encryption on the host and share its encrypted pairing link with the desktop.
 
-Run `t3 connect encryption listen off` to stop offering direct connections. Remove the environment variable and restart the desktop app to stop requesting them. To turn off encrypted connections, run `t3 connect encryption set off` on the host.
+While encryption is on, the host listens on `0.0.0.0:7443` for nearby devices. The desktop app tries those addresses first and uses T3 Connect when direct access is unavailable. New requests return to direct access after the desktop verifies that a saved private address works again. If T3 Connect becomes unreachable, a paired desktop can reconnect on a saved private address.
+
+To listen only when a desktop asks, run `t3 connect encryption listen ask`. That path needs the server for the first request. To stop offering direct connections, run `t3 connect encryption listen off`. Start the desktop app with `T3CODE_SEALED_DIRECT_ON_REQUEST=0` to stop it asking. To turn off encrypted connections, run `t3 connect encryption set off` on the host.
+
+On a café's or a hotel's Wi-Fi, strangers there can try the open port. They cannot get in or read anything. For a computer that travels, listen on its Tailscale address, or turn direct connections off.
 
 ### Add a machine without signing in on it
 

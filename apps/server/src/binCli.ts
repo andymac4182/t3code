@@ -40,6 +40,7 @@ import type { traceCommand } from "./cli/trace.ts";
 import type { triageCommand } from "./cli/triage.ts";
 import type { uninstallCommand } from "./cli/uninstall.ts";
 import type { connectCommand, statusCommand, upCommand } from "./cli/up.ts";
+import type { connectEncryptionCommand } from "./cli/connect.ts";
 import type { updateCommand } from "./cli/update.ts";
 import type { usageCommand } from "./cli/usage.ts";
 import type { workflowCommand } from "./cli/workflow.ts";
@@ -81,6 +82,13 @@ const connectUnavailableCommand = Command.make("connect", {
     ),
   ),
 );
+
+const connectPrivateCommand = (encryption: typeof connectEncryptionCommand) =>
+  Command.make("connect").pipe(
+    Command.withDescription("Manage private encrypted connections."),
+    Command.withSubcommands([encryption]),
+    Command.unlisted,
+  );
 
 const helpCommand = Command.make("help").pipe(
   Command.withDescription("Show command help."),
@@ -152,7 +160,8 @@ type LoadedCliSubcommand =
   | typeof policyCommand
   | typeof triageCommand
   | typeof connectCommand
-  | typeof connectUnavailableCommand;
+  | typeof connectUnavailableCommand
+  | ReturnType<typeof connectPrivateCommand>;
 
 type CliSubcommand = LoadedCliSubcommand | ReturnType<typeof makeSubcommandStub>;
 
@@ -166,6 +175,7 @@ interface LazySubcommandDescriptor {
 
 function makeSubcommandEntries(
   cloudEnabled: boolean,
+  args?: ReadonlyArray<string>,
 ): ReadonlyArray<CliSubcommand | LazySubcommandDescriptor> {
   return [
     helpCommand,
@@ -340,7 +350,16 @@ function makeSubcommandEntries(
             "Set up T3 Connect for this machine. Same as `t3 up --connect`. With --for, ask a signed-in device to add it instead of signing in here.",
           load: () => import("./cli/up.ts").then((m) => m.connectCommand),
         }
-      : connectUnavailableCommand,
+      : args === undefined || args.includes("encryption")
+        ? {
+            name: "connect",
+            unlisted: true,
+            load: () =>
+              import("./cli/connect.ts").then((m) =>
+                connectPrivateCommand(m.connectEncryptionCommand),
+              ),
+          }
+        : connectUnavailableCommand,
   ];
 }
 
@@ -365,7 +384,7 @@ async function buildCli({
   readonly cloudEnabled?: boolean;
   readonly args?: ReadonlyArray<string>;
 } = {}) {
-  const entries = makeSubcommandEntries(cloudEnabled);
+  const entries = makeSubcommandEntries(cloudEnabled, args);
   const selection = args === undefined ? "all" : subcommandsToLoad(args);
 
   const subcommands: ReadonlyArray<CliSubcommand> = await Promise.all(

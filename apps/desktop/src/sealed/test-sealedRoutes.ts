@@ -25,7 +25,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
 import * as SealedMachines from "./SealedMachines.ts";
-import { MACHINE } from "./testKeys.ts";
+import { assertClientCertificateMatchesHello, MACHINE } from "./testKeys.ts";
 
 const FLAG = "T3CODE_SEALED_DIRECT_ON_REQUEST";
 export const A = "127.0.0.10";
@@ -34,7 +34,7 @@ export const C = "127.0.0.12";
 export const invite = { name: "test", secret: "s".repeat(43) };
 
 export function setup(flag?: string) {
-  vi.stubEnv(FLAG, flag);
+  vi.stubEnv(FLAG, flag ?? "0");
   const network = { addresses: [A], unavailable: false, relayDials: 0, relaySetupMs: 0 };
   const builtin = NodeModule.createRequire(import.meta.url);
   const interfaces = NodeTest.mock.method(
@@ -122,7 +122,9 @@ export async function peer(route: "relay" | "direct") {
         isServer: true,
         key: MACHINE.key,
         cert: MACHINE.certificate,
-        ALPNProtocols: ["agentuplink-sealed/0"],
+        requestCert: true,
+        rejectUnauthorized: false,
+        ALPNProtocols: ["agentuplink-sealed-mtls/0"],
         ecdhCurve: "X25519MLKEM768",
       });
       tls.on("error", () => undefined);
@@ -143,7 +145,9 @@ export async function peer(route: "relay" | "direct") {
           if (packet.length < 2) return;
           const end = 2 + packet.readUInt16BE(0);
           if (packet.length < end) return;
-          resolve(JSON.parse(packet.subarray(2, end).toString()));
+          const said = JSON.parse(packet.subarray(2, end).toString()) as Record<string, unknown>;
+          assertClientCertificateMatchesHello(tls, said);
+          resolve(said);
           inside.push(packet.subarray(end));
           packet = undefined;
         });

@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the other end of Node's own TLS.
+import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
@@ -12,8 +13,10 @@ import { MACHINE } from "./testKeys.ts";
 async function heardBy(
   use: (carrier: NodeNet.Socket) => Promise<unknown>,
   between?: (carrier: NodeNet.Socket) => void,
-): Promise<string> {
+  alpn: readonly string[] | null = ["agentuplink-sealed-mtls/0"],
+): Promise<{ readonly data: string; readonly clientKeyDigest: string | undefined }> {
   const heard: Buffer[] = [];
+  let clientKeyDigest: string | undefined;
   const server = NodeNet.createServer();
   const ended = new Promise<void>((resolve) => {
     server.once("connection", (carrier) => {
@@ -21,11 +24,22 @@ async function heardBy(
         isServer: true,
         key: MACHINE.key,
         cert: MACHINE.certificate,
-        ALPNProtocols: ["agentuplink-sealed/0"],
+        requestCert: true,
+        rejectUnauthorized: false,
+        ...(alpn === null ? {} : { ALPNProtocols: [...alpn] }),
         ecdhCurve: "X25519MLKEM768",
       });
       socket.on("data", (chunk: Buffer) => heard.push(chunk));
       socket.on("error", () => undefined);
+      socket.once("secure", () => {
+        const publicKey = socket.getPeerX509Certificate()?.publicKey.export({
+          type: "spki",
+          format: "der",
+        });
+        if (publicKey !== undefined) {
+          clientKeyDigest = NodeCrypto.createHash("sha256").update(publicKey).digest("base64url");
+        }
+      });
       if (between !== undefined) socket.once("secure", () => between(carrier));
       carrier.once("close", () => resolve());
     });
@@ -35,28 +49,64 @@ async function heardBy(
   await use(NodeNet.connect(port, "127.0.0.1"));
   await ended;
   await new Promise((resolve) => server.close(resolve));
-  return Buffer.concat(heard).toString();
+  return { data: Buffer.concat(heard).toString(), clientKeyDigest };
 }
 
-it("sends nothing to a machine whose key is another one than the link said", async () => {
+function appKeyDigest(appKey: string): string {
+  const privateKey = NodeCrypto.createPrivateKey({
+    key: Buffer.from(appKey, "base64url"),
+    type: "pkcs8",
+    format: "der",
+  });
+  const publicKey = NodeCrypto.createPublicKey(privateKey).export({ type: "spki", format: "der" });
+  return NodeCrypto.createHash("sha256").update(publicKey).digest("base64url");
+}
+
+it("sends no application data to a machine whose key differs from the link", async () => {
+  const appKey = generateAppKey();
   const toOther = await heardBy((carrier) =>
     expect(
-      openTls(carrier, { hostname: "machine.invalid", key: "k".repeat(43) }),
+      openTls(carrier, { hostname: "machine.invalid", key: "k".repeat(43) }, appKey),
     ).rejects.toMatchObject({ failure: "wrong-key" }),
   );
-  expect(toOther).toBe("");
+  expect(toOther.data).toBe("");
 
+  const trustedAppKey = generateAppKey();
   const toKnown = await heardBy(async (carrier) =>
-    (await openTls(carrier, { hostname: "machine.invalid", key: MACHINE.digest })).end("hello"),
+    (
+      await openTls(carrier, { hostname: "machine.invalid", key: MACHINE.digest }, trustedAppKey)
+    ).end("hello"),
   );
-  expect(toKnown).toBe("hello");
+  expect(toKnown.data).toBe("hello");
+  expect(toKnown.clientKeyDigest).toBe(appKeyDigest(trustedAppKey));
+});
+
+it.each([
+  { server: "without ALPN", protocols: null },
+  { server: "legacy ALPN", protocols: ["agentuplink-sealed/0"] },
+])("rejects a $server before sending application data", async ({ protocols }) => {
+  const appKey = generateAppKey();
+  const result = await heardBy(
+    (carrier) =>
+      expect(
+        openTls(carrier, { hostname: "machine.invalid", key: MACHINE.digest }, appKey),
+      ).rejects.toMatchObject({ failure: "unreachable" }),
+    undefined,
+    protocols,
+  );
+  expect(result.data).toBe("");
 });
 
 it("survives a broken connection that nobody reads yet", async () => {
   let closed: Promise<unknown> | undefined;
+  const appKey = generateAppKey();
   await heardBy(
     async (carrier) => {
-      const socket = await openTls(carrier, { hostname: "machine.invalid", key: MACHINE.digest });
+      const socket = await openTls(
+        carrier,
+        { hostname: "machine.invalid", key: MACHINE.digest },
+        appKey,
+      );
       // An error without a listener would end the app, and this test.
       closed = new Promise((resolve) => socket.once("close", resolve));
     },

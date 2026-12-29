@@ -30,7 +30,7 @@ it.each([
 ])(
   "opens a desktop session with pairing=$pairing and discovery=$opted",
   async ({ pairing, opted }) => {
-    const network = setup(opted ? "1" : undefined);
+    const network = setup(opted ? "1" : "0");
     const relay = await peer("relay");
     await using runtime = desktop();
     const app = await runtime.runPromise(SealedMachines.SealedMachines);
@@ -70,6 +70,19 @@ it.each([
   },
 );
 
+it("asks for a direct route unless the desktop is told not to", async () => {
+  setup();
+  vi.unstubAllEnvs();
+  const relay = await peer("relay");
+  const app = await client(relay.address);
+  const opening = app.open();
+  const lane = await relay.connect();
+  NodeAssert.equal("here" in lane.hello, true);
+  lane.welcome();
+  lane.admit();
+  await opening;
+});
+
 it("an unsolicited temporary offer never becomes a saved or dialled route", async () => {
   const network = setup("0");
   const relay = await peer("relay");
@@ -93,7 +106,7 @@ it.each([
   { legacy: true, answer: "an old welcome" },
   { legacy: false, answer: "an empty address list" },
 ])("a fixed direct-only link survives $answer", async ({ legacy }) => {
-  setup(legacy ? "1" : undefined);
+  setup(legacy ? "1" : "0");
   const direct = await peer("direct");
   const app = await client("", true, [direct.address]);
   const opening = app.open();
@@ -170,6 +183,79 @@ it.each(["no admission", "zero capacity"])(
     NodeAssert.equal(direct.attempts(), 1);
   },
 );
+
+it("returns to fixed direct access on the same network while the relay still works", async () => {
+  setup("0");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const opening = app.open();
+  (await direct.next()).drop();
+  const relayed = await relay.connect();
+  relayed.welcome();
+  relayed.admit();
+  await opening;
+  NodeAssert.equal(await app.ask(), "relay/read");
+
+  vi.advanceTimersByTime(6_000);
+  const recovered = await direct.connect();
+  recovered.welcome();
+  NodeAssert.equal(await app.ask(), "relay/read");
+  recovered.admit();
+  await relayed.closed;
+  NodeAssert.equal(await app.ask(), "direct/read");
+  NodeAssert.equal(direct.attempts(), 2);
+  NodeAssert.equal(relay.attempts(), 1);
+});
+
+it("retries a temporary direct offer on the same network before its lease expires", async () => {
+  setup("1");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address);
+  const relayed = await app.pair(relay, { direct: [direct.address], passing: true });
+  const first = await direct.next();
+  first.drop();
+  await first.closed;
+  NodeAssert.equal(await app.ask(), "relay/read");
+
+  vi.advanceTimersByTime(6_000);
+  const recovered = await direct.connect();
+  recovered.welcome();
+  recovered.admit();
+  await relayed.closed;
+  NodeAssert.equal(await app.ask(), "direct/read");
+  NodeAssert.deepEqual(app.addresses.get(), []);
+});
+
+it("detects an active stalled direct request and reconnects without resubmitting it", async () => {
+  setup("0");
+  const direct = await peer("direct");
+  const relay = await peer("relay");
+  const app = await client(relay.address, true, [direct.address]);
+  const opening = app.open();
+  const lane = await direct.connect();
+  const submitted = Promise.withResolvers<void>();
+  lane.welcome();
+  lane.admit(undefined, () => submitted.resolve());
+  await opening;
+
+  const write = localRequest(app.port, "POST", "/once");
+  await submitted.promise;
+  vi.advanceTimersByTime(8_000);
+  await lane.closed;
+  NodeAssert.equal(await write.status, 502);
+
+  const next = app.ask();
+  for (let lane = 0; lane < 2; lane++) {
+    const backup = await relay.connect();
+    backup.welcome();
+    backup.admit();
+  }
+  NodeAssert.equal(await next, "relay/read");
+  NodeAssert.deepEqual(direct.submitted, ["POST /once"]);
+  NodeAssert.deepEqual(relay.submitted, ["GET /read"]);
+});
 
 it("delayed relay failure resolves direct addresses on the new network", async () => {
   const network = setup("1");
@@ -450,7 +536,7 @@ it("a network change during a direct handshake stops it before hello even betwee
 it.each([false, true])(
   "only the newest relay reply updates routes with discovery=%s",
   async (opted) => {
-    setup(opted ? "1" : undefined);
+    setup(opted ? "1" : "0");
     const relay = await peer("relay");
     const stale = await peer("direct");
     const app = await client(relay.address, false);
