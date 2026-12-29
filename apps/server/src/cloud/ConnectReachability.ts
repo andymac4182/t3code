@@ -6,6 +6,7 @@ import {
   type EnvironmentConnectReachability,
 } from "@t3tools/contracts/environmentHttp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readRelayError } from "@t3tools/shared/remote";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { readTailscaleExitNode, type TailscaleExitNode } from "@t3tools/tailscale";
 import * as Clock from "effect/Clock";
@@ -103,9 +104,6 @@ export interface ReachabilityFacts {
 }
 
 type Unreachable = Extract<EnvironmentConnectReachability, { status: "unreachable" }>;
-
-// The edge of a `t3_relay` tunnel names its own failures here, so its status is not needed.
-const RELAY_ERROR_HEADER = "agent-uplink-error";
 
 function exitNodeHint(exitNode: TailscaleExitNode | null, edge = "Cloudflare"): string | null {
   if (!exitNode) return null;
@@ -485,7 +483,7 @@ const make = Effect.gen(function* () {
         );
       if (Option.isNone(response)) return { kind: "timeout" } satisfies EndpointProbe;
       const { status, headers } = response.value;
-      const relayError = headers[RELAY_ERROR_HEADER];
+      const relayError = readRelayError(headers);
       if (relayError !== undefined) {
         return { kind: "status", status, relayError } satisfies EndpointProbe;
       }

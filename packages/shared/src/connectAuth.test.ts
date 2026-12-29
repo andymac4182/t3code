@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   CONNECT_DESKTOP_SIGN_IN_CLIENT_ID,
   buildConnectAuthorizeRequestUrl,
-  buildConnectClerkAuthorizeUrl,
+  buildConnectPkceAuthorizeUrl,
   connectDesktopSignInRequest,
   connectLoopbackRedirectUri,
   readConnectAuthorizeRequest,
@@ -54,7 +54,7 @@ describe("connectAuth", () => {
 
   it("receives a desktop sign-in only at its own loopback address", () => {
     const authorizationUrl = (overrides: { redirectUri?: string; endpoint?: string } = {}) =>
-      buildConnectClerkAuthorizeUrl({
+      buildConnectPkceAuthorizeUrl({
         authorizationEndpoint: overrides.endpoint ?? "https://home.t3.example.test/oauth/authorize",
         clientId: CONNECT_DESKTOP_SIGN_IN_CLIENT_ID,
         redirectUri: overrides.redirectUri ?? connectLoopbackRedirectUri(23_456),

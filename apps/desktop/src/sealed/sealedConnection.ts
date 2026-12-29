@@ -1,8 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/extends-native-error -- transport runs below the Effect runtime.
 // One connection to a machine that the T3 Connect server between them carries and cannot read:
-// a WebSocket, TLS 1.3 to the machine's own key inside it, and HTTP/2 inside that. The protocol is
-// agentuplink's, version 0 (docs/end-to-end-encryption.md there), and was not reviewed by anyone
-// outside yet.
+// a WebSocket, TLS 1.3 to the machine's own key inside it, and HTTP/2 inside that.
+// Protocol version 0 keeps stable channel identifiers for existing sealed peers.
 import * as NodeCrypto from "node:crypto";
 import * as NodeHttp2 from "node:http2";
 import * as NodeStream from "node:stream";
@@ -13,7 +12,7 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as PkiJS from "pkijs";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
-import { readDirectAddresses } from "@t3tools/shared/remote";
+import { readDirectAddresses, readRelayError } from "@t3tools/shared/remote";
 import type { Network } from "./networkAddresses.ts";
 import { readTickets, ticketOfLink, type SealedTickets } from "./sealedTickets.ts";
 
@@ -22,8 +21,6 @@ const PATH = "/agentuplink/sealed/0";
 const FIRST_MESSAGE_HEADER = "x-sealed-hello";
 const PASS_HEADER = "x-sealed-pass";
 const TICKET_HEADER = "x-sealed-ticket";
-/** The server between has no place left for this machine. */
-const ERROR_HEADER = "agent-uplink-error";
 const NO_PLACE_LEFT = "busy";
 const PASS_LABEL = "agentuplink-sealed-pass-1\0";
 const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
@@ -419,7 +416,7 @@ class Carrier extends NodeStream.Duplex {
       read = answer.headers[FIRST_MESSAGE_HEADER] === "read";
     });
     webSocket.once("unexpected-response", (request, answer) => {
-      this.noPlaceLeft = answer.headers[ERROR_HEADER] === NO_PLACE_LEFT;
+      this.noPlaceLeft = readRelayError(answer.headers) === NO_PLACE_LEFT;
       request.destroy();
       this.destroy(new Error(`The server between answered ${answer.statusCode}`));
     });

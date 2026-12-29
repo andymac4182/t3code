@@ -13,6 +13,7 @@ import {
   isTailnetHost,
   normalizeHostname,
 } from "@t3tools/shared/hostClassification";
+import { hasRelayRequestMarker } from "@t3tools/shared/remote";
 import * as Mac from "effect/crypto/Mac";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
@@ -199,10 +200,7 @@ export function isDirectRouteRequest(request: HttpServerRequest.HttpServerReques
   if (sealedRoute !== undefined) return sealedRoute === "direct";
   // Public tunnels can look like loopback even with no forwarded address. Each edge marks every
   // request it carries: Cloudflare with one header, a `t3_relay` tunnel with the other.
-  if (
-    request.headers["cf-ray"] !== undefined ||
-    request.headers["x-agent-uplink-request"] !== undefined
-  ) {
+  if (request.headers["cf-ray"] !== undefined || hasRelayRequestMarker(request.headers)) {
     return false;
   }
   const address = resolveClientIpAddress(request);
