@@ -210,7 +210,6 @@ function hello(
     JSON.stringify({
       key: point.toString("base64url"),
       signature: signature.toString("base64url"),
-      zstd: true,
       ...(here === undefined ? {} : { here }),
       ...(options.invite === undefined
         ? {}
@@ -233,7 +232,6 @@ function readAnswer(answer: Buffer): MachineAbilities | SealedFailure {
   if (typeof said !== "object" || said === null) return "unreachable";
   if ("answer" in said && said.answer === "welcome") {
     return {
-      unpacks: "zstd" in said && said.zstd === true,
       tickets: readTickets("tickets" in said ? said.tickets : undefined),
       direct: readDirectAddresses("direct" in said ? said.direct : undefined) ?? undefined,
       passing: "passing" in said && said.passing === true,
@@ -368,8 +366,6 @@ export async function openTls(
 
 /** What a machine says it can do, once it lets the app in. One from before says nothing. */
 export interface MachineAbilities {
-  /** It takes bodies that are packed with zstd. */
-  readonly unpacks: boolean;
   /** For the next time that the server between has no place left. */
   readonly tickets: readonly string[];
   /** An older machine may say nothing about its addresses. */

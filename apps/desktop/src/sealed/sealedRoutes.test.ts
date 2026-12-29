@@ -46,10 +46,11 @@ it.each([
       const lane = await relay.connect();
       closed.push(lane.closed);
       NodeAssert.equal("invite" in lane.hello, pairing);
+      NodeAssert.equal("zstd" in lane.hello, false);
       if (pairing) NodeAssert.equal(lane.hello.name, "test");
       NodeAssert.equal("here" in lane.hello, opted);
       if (opted) NodeAssert.deepEqual(lane.hello.here, [A]);
-      lane.welcome({ tickets: ["a".repeat(22)] });
+      lane.welcome({ tickets: ["a".repeat(22)], zstd: true });
       await NodeEvents.EventEmitter.once(lane.admit(), "localSettings");
     }
     const result = await opening;

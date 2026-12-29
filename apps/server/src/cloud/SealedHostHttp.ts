@@ -6,8 +6,6 @@ import * as NodeHttp2 from "node:http2";
 import type * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
-import * as NodeZlib from "node:zlib";
-import { sampleSealedCompression } from "@t3tools/shared/sealedCompression";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -21,9 +19,9 @@ const HOP_BY_HOP = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
+// Reserve the retired body-packing headers so encoded bytes never reach an HTTP handler.
 const PACKED = "x-agent-uplink-packed";
 const UNPACKED_LENGTH = "x-agent-uplink-length";
-const MIN_PACKED_BYTES = 512;
 const MAX_SEALED_HTTP2_SESSIONS = 64;
 const MAX_STREAMS_PER_SESSION = 32;
 const UPLOAD_STREAM_WINDOW = 512 * 1024;
@@ -31,14 +29,6 @@ const UPLOAD_STREAM_WINDOW = 512 * 1024;
 const UPLOAD_SESSION_WINDOW = 2 * UPLOAD_STREAM_WINDOW;
 const MAX_HEADER_LIST_SIZE = 32 * 1024;
 
-const PRIVATE_ANYWHERE =
-  /token|passw|secret|credential|oauth|signin|signup|login|logon|apikey|authent|authori[sz]/;
-const PRIVATE_WORD =
-  /(^|[^a-z0-9])(auth|sign|sso|saml|oidc|otp|totp|mfa|keys?|jwt|callback|connect|pair|redeem|approve)([^a-z0-9]|$)/;
-const PACKED_TYPE =
-  /^(image\/(?!svg\+xml)|video\/|audio\/|font\/woff|application\/(zip|gzip|zstd|x-7z-compressed|x-xz|x-bzip2|pdf)(;|\s|$))/i;
-
-const constants = NodeZlib.constants;
 const admittedSockets = new Set<NodeTls.TLSSocket>();
 const sealedSockets = new WeakSet<object>();
 const sealedRequests = new WeakSet<object>();
@@ -64,13 +54,11 @@ export function sealedHostRequestRoute(request: unknown): "direct" | "hosted" | 
 
 /**
  * Serves HTTP/2 from an admitted TLS socket through the existing Node HTTP server.
- * `clientUnpacks` is the authenticated client's negotiated zstd response capability.
  * `direct` records whether admission came through the private direct listener.
  */
 export function serveSealedHostHttp(
   socket: NodeTls.TLSSocket,
   server: NodeHttp.Server,
-  clientUnpacks = false,
   direct = false,
 ): void {
   if (socket.destroyed || admittedSockets.has(socket)) return;
@@ -127,7 +115,7 @@ export function serveSealedHostHttp(
       rejectStream(stream, 400);
       return;
     }
-    bridgeRequest(stream, headers, authority, method, path, server, clientUnpacks, direct);
+    bridgeRequest(stream, headers, authority, method, path, server, direct);
   });
 
   const cleanup = () => {
@@ -242,40 +230,13 @@ function bridgeRequest(
   method: string,
   path: string,
   server: NodeHttp.Server,
-  clientUnpacks: boolean,
   direct: boolean,
 ): void {
-  const incoming = toIncomingHeaders(headers, authority.value);
-  const packed = headerString(headers[PACKED]);
-  const packedLength = headerString(headers[UNPACKED_LENGTH]);
-
-  let expectedLength: number | undefined;
-  if (packed !== undefined) {
-    if (packed !== "zstd" || incoming["content-encoding"] !== undefined) {
-      rejectStream(stream, 400);
-      return;
-    }
-    if (packedLength !== undefined) {
-      if (!/^\d+$/.test(packedLength) || !Number.isSafeInteger(Number(packedLength))) {
-        rejectStream(stream, 400);
-        return;
-      }
-      expectedLength = Number(packedLength);
-      incoming["content-length"] = packedLength;
-    }
-    if (!bodyPolicyAllows(path, incoming)) {
-      rejectStream(stream, 400);
-      return;
-    }
-  } else if (packedLength !== undefined) {
+  if (headers[PACKED] !== undefined || headers[UNPACKED_LENGTH] !== undefined) {
     rejectStream(stream, 400);
     return;
   }
-
-  if (clientUnpacks && responsePolicyAllowsZstd(method, path, incoming)) {
-    // Compression is negotiated inside the sealed carrier; let the server return the plain body.
-    incoming["accept-encoding"] = "identity";
-  }
+  const incoming = toIncomingHeaders(headers, authority.value);
 
   const pair = NodeStream.duplexPair();
   const [inside, outside] = pair;
@@ -339,12 +300,7 @@ function bridgeRequest(
       return;
     }
     responseStarted = true;
-    forwardResponse(response, stream, {
-      method,
-      path,
-      requestHeaders: incoming,
-      clientUnpacks,
-    });
+    forwardResponse(response, stream);
   });
   request.once("upgrade", (response, upgradedSocket, head) => {
     if (stream.destroyed) {
@@ -365,17 +321,7 @@ function bridgeRequest(
   });
 
   request.flushHeaders();
-  if (packed === "zstd") {
-    const unpacker = makeUnpacker();
-    const verifier = exactLengthVerifier(expectedLength);
-    // An HTTP/1 response can close its socket while the inner response is still streaming.
-    verifier.pipe(request);
-    NodeStream.pipeline(stream, unpacker, verifier, (error) => {
-      if (error && !stream.destroyed) stream.close(NodeHttp2.constants.NGHTTP2_PROTOCOL_ERROR);
-    });
-  } else {
-    stream.pipe(request);
-  }
+  stream.pipe(request);
 }
 
 function bridgeWebSocket(
@@ -391,8 +337,6 @@ function bridgeWebSocket(
     return;
   }
   const incoming = toIncomingHeaders(headers, authority.value);
-  delete incoming[PACKED];
-  delete incoming[UNPACKED_LENGTH];
   incoming.connection = "Upgrade";
   incoming.upgrade = "websocket";
   incoming["sec-websocket-key"] = NodeCrypto.randomBytes(16).toString("base64");
@@ -475,45 +419,11 @@ function bridgeWebSocket(
 function forwardResponse(
   response: NodeHttp.IncomingMessage,
   stream: NodeHttp2.ServerHttp2Stream,
-  options: {
-    readonly method: string;
-    readonly path: string;
-    readonly requestHeaders: NodeHttp.IncomingHttpHeaders;
-    readonly clientUnpacks: boolean;
-  },
 ): void {
-  const status = response.statusCode ?? 502;
-  const headers = cleanOutgoingHeaders(response.headers);
-  const eligible =
-    options.clientUnpacks &&
-    responsePolicyAllowsZstd(options.method, options.path, options.requestHeaders) &&
-    responseBodyPolicyAllowsZstd(status, options.requestHeaders, headers);
-
-  const forward = (pack: boolean) => {
-    if (stream.destroyed) {
-      response.destroy();
-      return;
-    }
-    const fail = (error: NodeJS.ErrnoException | null) => {
-      if (error && !stream.destroyed) stream.destroy(error);
-    };
-    if (pack) {
-      const length = headerString(headers["content-length"]);
-      const packed: NodeHttp2.OutgoingHttpHeaders = { ...headers, [PACKED]: "zstd" };
-      delete packed["content-length"];
-      if (length !== undefined) packed[UNPACKED_LENGTH] = length;
-      responseStarted(stream, status, packed);
-      NodeStream.pipeline(response, makePacker(), stream, fail);
-    } else {
-      responseStarted(stream, status, headers);
-      NodeStream.pipeline(response, stream, fail);
-    }
-  };
-  const selection = eligible
-    ? sampleSealedCompression(response, headers["content-length"])
-    : undefined;
-  if (selection) void selection.then(forward).catch((cause) => stream.destroy(cause as Error));
-  else forward(eligible);
+  responseStarted(stream, response.statusCode ?? 502, cleanOutgoingHeaders(response.headers));
+  NodeStream.pipeline(response, stream, (error) => {
+    if (error && !stream.destroyed) stream.destroy(error);
+  });
 }
 
 function responseStarted(
@@ -689,111 +599,4 @@ function connectionTokens(value: string | string[] | undefined): Set<string> {
 
 function headerString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
-}
-
-function bodyPolicyAllows(path: string, headers: NodeHttp.IncomingHttpHeaders): boolean {
-  const length = headers["content-length"];
-  return (
-    (length === undefined || Number(length) >= MIN_PACKED_BYTES) &&
-    headers["content-encoding"] === undefined &&
-    !hasCacheDirective(headers["cache-control"], "no-store") &&
-    !hasCacheDirective(headers["cache-control"], "no-transform") &&
-    !PACKED_TYPE.test(headerString(headers["content-type"]) ?? "") &&
-    !isPrivatePath(path)
-  );
-}
-
-function responsePolicyAllowsZstd(
-  method: string,
-  path: string,
-  requestHeaders: NodeHttp.IncomingHttpHeaders,
-): boolean {
-  return (
-    method !== "HEAD" &&
-    requestHeaders.range === undefined &&
-    !hasCacheDirective(requestHeaders["cache-control"], "no-store") &&
-    !hasCacheDirective(requestHeaders["cache-control"], "no-transform") &&
-    !isPrivatePath(path)
-  );
-}
-
-function responseBodyPolicyAllowsZstd(
-  status: number,
-  requestHeaders: NodeHttp.IncomingHttpHeaders,
-  responseHeaders: NodeHttp2.OutgoingHttpHeaders,
-): boolean {
-  const lengthValue = headerString(responseHeaders["content-length"]);
-  const length = lengthValue === undefined ? undefined : Number(lengthValue);
-  return (
-    status >= 200 &&
-    status !== 204 &&
-    status !== 304 &&
-    requestHeaders.range === undefined &&
-    !hasCacheDirective(requestHeaders["cache-control"], "no-transform") &&
-    !hasCacheDirective(responseHeaders["cache-control"], "no-store") &&
-    !hasCacheDirective(responseHeaders["cache-control"], "no-transform") &&
-    responseHeaders["content-encoding"] === undefined &&
-    !PACKED_TYPE.test(headerString(responseHeaders["content-type"]) ?? "") &&
-    (length === undefined || length >= MIN_PACKED_BYTES)
-  );
-}
-
-function hasCacheDirective(
-  value: string | readonly string[] | number | undefined,
-  directive: string,
-): boolean {
-  const items: readonly string[] =
-    value === undefined
-      ? []
-      : typeof value === "number" || typeof value === "string"
-        ? [String(value)]
-        : value;
-  return items.some((item) =>
-    item.split(",").some((part) => part.trim().split("=", 1)[0]?.toLowerCase() === directive),
-  );
-}
-
-function isPrivatePath(url: string): boolean {
-  const path = url
-    .split("?", 1)[0]!
-    .replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
-    .toLowerCase();
-  return PRIVATE_ANYWHERE.test(path) || PRIVATE_WORD.test(path);
-}
-
-function makePacker(): NodeZlib.ZstdCompress {
-  return NodeZlib.createZstdCompress({
-    flush: constants.ZSTD_e_flush,
-    params: {
-      [constants.ZSTD_c_compressionLevel]: 1,
-      [constants.ZSTD_c_windowLog]: 18,
-    },
-  });
-}
-
-function makeUnpacker(): NodeZlib.ZstdDecompress {
-  return NodeZlib.createZstdDecompress({
-    params: { [constants.ZSTD_d_windowLogMax]: 20 },
-  });
-}
-
-function exactLengthVerifier(expected: number | undefined): NodeStream.Transform {
-  let length = 0;
-  return new NodeStream.Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      length += chunk.length;
-      if (expected !== undefined && length > expected) {
-        callback(new Error("The unpacked body exceeds its declared length"));
-        return;
-      }
-      callback(null, chunk);
-    },
-    flush(callback) {
-      if (expected !== undefined && length !== expected) {
-        callback(new Error("The unpacked body does not match its declared length"));
-        return;
-      }
-      callback();
-    },
-  });
 }

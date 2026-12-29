@@ -49,7 +49,7 @@ function hello(
     JSON.stringify({
       key: point.toString("base64url"),
       signature: signature.toString("base64url"),
-      zstd: options.zstd ?? true,
+      ...(options.zstd === undefined ? {} : { zstd: options.zstd }),
       ...(options.invite === undefined ? {} : { invite: options.invite }),
       ...(options.name === undefined ? {} : { name: options.name }),
       ...(options.here === undefined ? {} : { here: options.here }),
@@ -185,14 +185,12 @@ it("accepts the desktop mutual-TLS Hello, bounds here, and returns negotiated id
     expect(authorized?.invite).toBeUndefined();
     expect(authorized?.name).toBeUndefined();
     expect(authorized?.here).toEqual(addresses.slice(0, 32));
-    expect(accepted?.clientUnpacks).toBe(true);
     expect(accepted?.deviceId).toBe(
       NodeCrypto.createHash("sha256").update(publicPoint(APP_KEY)).digest("base64url"),
     );
     const welcome = JSON.parse((await readFrame(pair.client)).toString("utf8"));
     expect(welcome).toEqual({
       answer: "welcome",
-      zstd: true,
       tickets: [],
       direct: ["192.168.1.4:7443"],
       passing: true,
@@ -225,16 +223,15 @@ it("sends a typed refusal for an authorization result", async () => {
   }
 });
 
-it("reports a client without zstd while advertising the host capability", async () => {
+it("admits an older client offering body compression without negotiating it", async () => {
   const pair = await openPair({ authorize: async () => ({ allowed: true, direct: [] }) });
   try {
     await pair.ready;
-    pair.client.write(hello(pair.client, { zstd: false }));
+    pair.client.write(hello(pair.client, { zstd: true }));
     const accepted = await pair.accepted;
-    expect(accepted?.clientUnpacks).toBe(false);
+    expect(accepted).toBeDefined();
     expect(JSON.parse((await readFrame(pair.client)).toString("utf8"))).toEqual({
       answer: "welcome",
-      zstd: true,
       tickets: [],
       direct: [],
       passing: false,
