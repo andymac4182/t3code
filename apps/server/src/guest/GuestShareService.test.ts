@@ -85,6 +85,7 @@ const layerConnect = (getHostname: Effect.Effect<string | null>) =>
     CloudManagedEndpointRuntime.of({
       applyConfig: () => Effect.succeed({ status: "disabled" }),
       inspectConnector: Effect.map(getHostname, (value) => ({
+        providerKind: "cloudflare_tunnel" as const,
         pid: 1,
         readyConnections: 1,
         hostname: value,

@@ -9,6 +9,17 @@ const PAIRING_APP_LINK_PARAM = "pairingUrl";
 const APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
 const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 
+type RelayHeaders = Readonly<Record<string, string | readonly string[] | undefined>>;
+
+// The older edge markers still appear during rolling upgrades.
+export const hasRelayRequestMarker = (headers: RelayHeaders): boolean =>
+  headers["x-t3-relay-request"] !== undefined || headers["x-agent-uplink-request"] !== undefined;
+
+export const readRelayError = (headers: RelayHeaders): string | undefined => {
+  const value = headers["x-t3-relay-error"] ?? headers["agent-uplink-error"];
+  return typeof value === "string" ? value : undefined;
+};
+
 export const readHashParams = (url: URL): URLSearchParams =>
   new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
 

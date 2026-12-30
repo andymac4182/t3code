@@ -55,6 +55,7 @@ const makeHost = () => {
         withLinkStateLock: (effect) => effect,
         inspectConnector: Effect.suspend(() => world.onTunnelCheck).pipe(
           Effect.map(() => ({
+            providerKind: "cloudflare_tunnel" as const,
             pid: 1,
             readyConnections: world.tunnelConnections,
             hostname: null,

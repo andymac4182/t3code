@@ -30,6 +30,7 @@ import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 
 const checkedAt = "2026-10-19T00:00:00.000Z";
 const connected = {
+  providerKind: "cloudflare_tunnel" as const,
   pid: 1,
   readyConnections: 4,
   hostname: "env.example.test",
@@ -38,6 +39,7 @@ const connected = {
   connectedOrConfiguredAt: Effect.succeed(0),
 };
 const notConnected = {
+  providerKind: "cloudflare_tunnel" as const,
   pid: 1,
   readyConnections: 0,
   hostname: null,
@@ -58,16 +60,25 @@ const facts = (overrides: Partial<ReachabilityFacts>): ReachabilityFacts => ({
 describe("classifyReachability", () => {
   it.each([
     [{ kind: "status", status: 502 }, "origin_unreachable"],
+    [{ kind: "status", status: 403 }, "unexpected_response"],
     [{ kind: "network_error" }, "timeout"],
   ] as const)("maps endpoint result %o to %s", (endpoint, cause) => {
     expect(classifyReachability(facts({ endpoint, edgeReachable: true }), checkedAt)).toMatchObject(
       { status: "unreachable", cause },
     );
   });
+
+  it("recognizes the host's sealed-only response as reachable", () => {
+    const endpoint = { kind: "status", status: 403, sealedRequired: true } as const;
+    expect(classifyReachability(facts({ endpoint }), checkedAt)).toMatchObject({
+      status: "reachable",
+    });
+  });
 });
 
 interface ServedResponse {
   readonly status: number;
+  readonly headers?: Record<string, string>;
   readonly body: string | { readonly cloudflareError: number };
 }
 
@@ -129,14 +140,14 @@ const reachabilityLayer = (
             HttpClient.HttpClient,
             HttpClient.make((request) =>
               (Effect.isEffect(respond) ? respond : respond(request)).pipe(
-                Effect.map(({ status, body }) =>
+                Effect.map(({ status, body, headers = {} }) =>
                   HttpClientResponse.fromWeb(
                     request,
                     new Response(
                       typeof body === "object" && "cloudflareError" in body
                         ? cloudflareErrorPage(request, body.cloudflareError)
                         : body,
-                      { status },
+                      { status, headers },
                     ),
                   ),
                 ),
@@ -516,6 +527,52 @@ describe("ConnectReachability endpoint probe", () => {
       );
       expect(redirectModes).toEqual(["manual"]);
       expect(result.status).not.toBe("reachable");
+    }),
+  );
+});
+
+describe("ConnectReachability with a t3_relay tunnel", () => {
+  it.effect.each(["x-t3-relay-error", "agent-uplink-error"])(
+    "reads why the edge answered instead of this server from %s",
+    (header) =>
+      Effect.gen(function* () {
+        for (const [status, code, cause] of [
+          [503, "device_offline", "no_connector"],
+          [502, "service_unreachable", "origin_unreachable"],
+          [504, "device_timeout", "unexpected_response"],
+        ] as const) {
+          const result = yield* ConnectReachability.ConnectReachability.use(
+            (reachability) => reachability.check,
+          ).pipe(
+            Effect.provide(
+              reachabilityLayer(
+                Effect.succeed({ status, body: "", headers: { [header]: code } }),
+                () => Effect.succeed(false),
+                { connector: { ...connected, providerKind: "t3_relay" } },
+              ),
+            ),
+          );
+          expect(result).toMatchObject({ cause });
+        }
+      }),
+  );
+
+  it.effect("does not blame Cloudflare's edge when the connector is offline", () =>
+    Effect.gen(function* () {
+      const result = yield* ConnectReachability.ConnectReachability.use(
+        (reachability) => reachability.check,
+      ).pipe(
+        Effect.provide(
+          reachabilityLayer(Effect.die("unused"), () => Effect.succeed(false), {
+            connector: { ...notConnected, providerKind: "t3_relay" },
+            edgeReachable: false,
+          }),
+        ),
+      );
+      expect(result).toMatchObject({
+        cause: "connector_not_ready",
+        reason: "The tunnel client has not connected to the relay yet.",
+      });
     }),
   );
 });

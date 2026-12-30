@@ -5,6 +5,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import {
   AGENT_ACTIVITY_PENDING_REMOVALS_SECRET,
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
+  CLOUD_ENDPOINT_PUBLIC_URL,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
   CLOUD_LINKED_USER_ID,
@@ -76,6 +77,7 @@ export const dropRevokedCloudLink = Effect.gen(function* () {
         .remove(CLOUD_MINT_PUBLIC_KEY)
         .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
       secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+      secrets.remove(CLOUD_ENDPOINT_PUBLIC_URL),
       secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
       secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
     ],
@@ -100,6 +102,7 @@ export const clearPersistedCloudLink = Effect.gen(function* () {
         .remove(CLOUD_MINT_PUBLIC_KEY)
         .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
       secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+      secrets.remove(CLOUD_ENDPOINT_PUBLIC_URL),
       secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
       secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
       secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),

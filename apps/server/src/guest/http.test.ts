@@ -97,6 +97,7 @@ const makeLayerGuest = () => {
       ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
         ...real,
         inspectConnector: Effect.succeed({
+          providerKind: "cloudflare_tunnel",
           pid: 1,
           readyConnections: 1,
           hostname: "env.t3.test",

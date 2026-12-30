@@ -174,6 +174,17 @@ export const RelayManagedEndpointProviderKind = Schema.Literals([
 ]);
 export type RelayManagedEndpointProviderKind = typeof RelayManagedEndpointProviderKind.Type;
 
+export type RelayManagedTunnelProviderKind = Exclude<RelayManagedEndpointProviderKind, "manual">;
+
+/**
+ * Whether the relay runs a tunnel for the endpoint; a `manual` one only publishes activity. Link
+ * requests ask for any tunnel as `cloudflare_tunnel`, which every version accepts, and the relay's
+ * answer names the kind the host runs.
+ */
+export const isManagedTunnelProvider = (
+  kind: RelayManagedEndpointProviderKind | undefined,
+): kind is RelayManagedTunnelProviderKind => kind === "cloudflare_tunnel" || kind === "t3_relay";
+
 export const RelayManagedEndpoint = Schema.Struct({
   httpBaseUrl: TrimmedNonEmptyString,
   wsBaseUrl: TrimmedNonEmptyString,
@@ -240,6 +251,7 @@ export const RelayEnvironmentConfigRequest = Schema.Struct({
   cloudUserId: Schema.String,
   environmentCredential: Schema.String,
   cloudMintPublicKey: Schema.String,
+  endpoint: Schema.optionalKey(RelayManagedEndpoint),
   endpointRuntime: Schema.NullOr(RelayManagedEndpointRuntimeConfig),
 });
 export type RelayEnvironmentConfigRequest = typeof RelayEnvironmentConfigRequest.Type;

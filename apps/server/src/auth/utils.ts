@@ -13,6 +13,7 @@ import {
   isTailnetHost,
   normalizeHostname,
 } from "@t3tools/shared/hostClassification";
+import { hasRelayRequestMarker } from "@t3tools/shared/remote";
 import * as Mac from "effect/crypto/Mac";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
@@ -193,8 +194,11 @@ function isForwarded(request: HttpServerRequest.HttpServerRequest): boolean {
 }
 
 export function isDirectRouteRequest(request: HttpServerRequest.HttpServerRequest): boolean {
-  // Cloudflare tunnels can look like loopback even with no forwarded address.
-  if (request.headers["cf-ray"] !== undefined) return false;
+  // Public tunnels can look like loopback even with no forwarded address. Each edge marks every
+  // request it carries: Cloudflare with one header, a `t3_relay` tunnel with the other.
+  if (request.headers["cf-ray"] !== undefined || hasRelayRequestMarker(request.headers)) {
+    return false;
+  }
   const address = resolveClientIpAddress(request);
   if (address === undefined || NodeNet.isIP(address) === 0) return false;
   // A proxy can carry public traffic even on loopback. Tailscale Serve forwards a tailnet IP.

@@ -22,6 +22,7 @@ import {
   type RelayManagedEndpointRecoveryProofPayload,
   RelayManagedEndpointRecoveryRegistrationResponse,
   RelayManagedEndpointRecoveryResponse,
+  isManagedTunnelProvider,
   type RelayManagedEndpointRuntimeConfig,
   RelayOkResponse,
 } from "@t3tools/contracts/relay";
@@ -80,6 +81,7 @@ import * as CloudMintKeys from "./CloudMintKeys.ts";
 import {
   AGENT_ACTIVITY_PENDING_REMOVALS_SECRET,
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
+  CLOUD_ENDPOINT_PUBLIC_URL,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
   CLOUD_LINKED_USER_ID,
@@ -778,7 +780,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         ]);
         if (Option.isNone(runtimeBytes)) return false;
         const config = Option.getOrNull(decodeRuntimeConfig(bytesToString(runtimeBytes.value)));
-        if (config === null || config.providerKind !== "cloudflare_tunnel") return false;
+        if (config === null || !isManagedTunnelProvider(config.providerKind)) return false;
         // The tunnel's ingress targets the origin the relay confirmed, and another process can
         // hold any other port, so only a confirmed match for this config and listener starts it.
         if (Option.isNone(markerBytes)) return false;
@@ -817,7 +819,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       // Reject unsupported runtimes before they can stop a healthy tunnel.
       if (
         payload.endpointRuntime !== null &&
-        payload.endpointRuntime.providerKind !== "cloudflare_tunnel"
+        !isManagedTunnelProvider(payload.endpointRuntime.providerKind)
       ) {
         return yield* new CloudLinkEndpointUnavailableError({
           reason: "runtime-not-started",
@@ -858,6 +860,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       yield* endpointRuntime.applyConfig(null);
       yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
       yield* secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG);
+      yield* secrets.remove(CLOUD_ENDPOINT_PUBLIC_URL);
 
       // Written together, so mint key requests never send one relay the other's credential.
       yield* mintKeys.replaceLink(
@@ -885,6 +888,15 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       );
       if (endpointRuntimeJson !== null) {
         yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(endpointRuntimeJson));
+        if (
+          payload.endpoint?.providerKind === payload.endpointRuntime?.providerKind &&
+          payload.endpoint
+        ) {
+          yield* secrets.set(
+            CLOUD_ENDPOINT_PUBLIC_URL,
+            stringToBytes(payload.endpoint.httpBaseUrl),
+          );
+        }
       }
       // The linked user goes last: it marks a complete link that startup can recover. After a
       // partial write the machine stays unlinked, recovery skips it, and `--for` can ask again.
@@ -966,6 +978,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         cloudUserId: link.cloudUserId,
         environmentCredential: link.environmentCredential,
         cloudMintPublicKey: link.cloudMintPublicKey,
+        endpoint: link.endpoint,
         endpointRuntime: link.endpointRuntime,
       },
       { lockHeld: true, ...options },
@@ -1178,7 +1191,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
     }
 
     const config = Option.getOrNull(decodeRuntimeConfig(bytesToString(runtimeConfig.value)));
-    if (config?.providerKind !== "cloudflare_tunnel") {
+    if (config === null || !isManagedTunnelProvider(config.providerKind)) {
       return { status: "not_linked" as const };
     }
 
@@ -1338,7 +1351,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         error.rejection === "unauthorized" ? markLinkRevoked(credential, error) : Effect.void,
       ),
     );
-    if (recovered.endpointRuntime.providerKind !== "cloudflare_tunnel") {
+    if (!isManagedTunnelProvider(recovered.endpointRuntime.providerKind)) {
       return yield* new CloudLinkInternalError({ operation: "unsupported-recovered-tunnel" });
     }
 
@@ -1362,6 +1375,10 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
           return false;
         }
         yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(encoded));
+        yield* secrets.set(
+          CLOUD_ENDPOINT_PUBLIC_URL,
+          stringToBytes(recovered.endpoint.httpBaseUrl),
+        );
         yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
         yield* secrets.remove(CLOUD_LINK_REVOKED);
         return true;
@@ -1382,7 +1399,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
   const applyRelayConfig = Effect.fn("environment.cloud.relayConfig")(
     function* (payload: RelayEnvironmentConfigRequest) {
       const result = yield* applyCloudRelayConfig(payload, { replaceRevokedLink: true });
-      if (payload.endpointRuntime?.providerKind === "cloudflare_tunnel") {
+      if (isManagedTunnelProvider(payload.endpointRuntime?.providerKind)) {
         const address = httpServer.address;
         if (typeof address === "string" || !("port" in address)) {
           return yield* new CloudLinkInternalError({ operation: "resolve-server-origin" });
@@ -1560,6 +1577,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
                   .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
               ),
               secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+              secrets.remove(CLOUD_ENDPOINT_PUBLIC_URL),
               secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
               secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
               secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),

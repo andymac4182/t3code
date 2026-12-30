@@ -6,6 +6,7 @@ import {
   type EnvironmentConnectReachability,
 } from "@t3tools/contracts/environmentHttp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readRelayError } from "@t3tools/shared/remote";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { readTailscaleExitNode, type TailscaleExitNode } from "@t3tools/tailscale";
 import * as Clock from "effect/Clock";
@@ -32,6 +33,7 @@ import { saveUptime } from "./alwaysOn.ts";
 import {
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
+  SEALED_REQUIRED_HEADER,
   decodeRuntimeConfig,
 } from "./config.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
@@ -71,13 +73,24 @@ const MISSING_DNS_RECOVER_AFTER = Duration.minutes(5);
 const MISSING_DNS_RECOVER_AGAIN_AFTER = Duration.minutes(30);
 
 export type EndpointProbe =
-  | { readonly kind: "status"; readonly status: number; readonly cloudflareError?: string }
+  | {
+      readonly kind: "status";
+      readonly status: number;
+      readonly cloudflareError?: string;
+      readonly sealedRequired?: true;
+      /** Why a `t3_relay` tunnel's edge answered instead of this server, such as `device_offline`. */
+      readonly relayError?: string;
+    }
   | {
       readonly kind: "dns_failed";
       /** Whether public DNS has the name; absent when it could not be asked. */
       readonly existsPublicly?: boolean;
     }
   | { readonly kind: "timeout" | "network_error" | "network_unreachable" };
+
+const endpointAnswered = (endpoint: EndpointProbe | null): boolean =>
+  endpoint?.kind === "status" &&
+  (endpoint.status === 200 || (endpoint.status === 403 && endpoint.sealedRequired === true));
 
 /** Everything one check learned. `null` means that step did not run. */
 export interface ReachabilityFacts {
@@ -92,10 +105,10 @@ export interface ReachabilityFacts {
 
 type Unreachable = Extract<EnvironmentConnectReachability, { status: "unreachable" }>;
 
-function exitNodeHint(exitNode: TailscaleExitNode | null): string | null {
+function exitNodeHint(exitNode: TailscaleExitNode | null, edge = "Cloudflare"): string | null {
   if (!exitNode) return null;
   const name = exitNode.name ? ` "${exitNode.name}"` : "";
-  return `Tailscale exit node${name} is on. Traffic to Cloudflare goes through it.`;
+  return `Tailscale exit node${name} is on. Traffic to ${edge} goes through it.`;
 }
 
 /** Turns what one check learned into the answer every surface shows. */
@@ -123,12 +136,15 @@ export function classifyReachability(
   if (connector === null) {
     return fail(
       "connector_not_running",
-      "The tunnel client (cloudflared) is not running.",
+      "The tunnel client is not running.",
       "Restart T3 Code. If it stays down, check the server log for relay client errors.",
     );
   }
+  const relayRun = connector.providerKind === "t3_relay";
+  const hint = exitNodeHint(exitNode, relayRun ? "the T3 Connect address" : undefined);
   const status = endpoint?.kind === "status" ? endpoint.status : null;
-  if (status === 200) {
+  const relayError = endpoint?.kind === "status" ? endpoint.relayError : undefined;
+  if (endpointAnswered(endpoint)) {
     return {
       status: "reachable",
       checkedAt,
@@ -157,10 +173,10 @@ export function classifyReachability(
       exitNode
         ? `tailscale set --exit-node=   (or allow outbound ${TUNNEL_EDGE_PORT} on that network)`
         : `Allow outbound TCP and UDP port ${TUNNEL_EDGE_PORT}, or turn off the VPN or firewall that blocks it.`,
-      exitNodeHint(exitNode) ?? "A VPN, proxy, or firewall may block it.",
+      hint ?? "A VPN, proxy, or firewall may block it.",
     );
   }
-  if (status === 502) {
+  if (status === 502 || relayError === "service_unreachable") {
     return fail(
       "origin_unreachable",
       "The tunnel is up, but it cannot reach the T3 server on this machine.",
@@ -178,8 +194,17 @@ export function classifyReachability(
   if (endpoint === null || connector.readyConnections === 0) {
     return fail(
       "connector_not_ready",
-      "cloudflared has not connected to Cloudflare yet.",
+      relayRun
+        ? "The tunnel client has not connected to the relay yet."
+        : "cloudflared has not connected to Cloudflare yet.",
       "Wait a minute. If it stays, check the network and the server log.",
+    );
+  }
+  if (relayError === "device_offline") {
+    return fail(
+      "no_connector",
+      "The relay has no live connection from this machine for the tunnel.",
+      restart,
     );
   }
   const cloudflareError = endpoint.kind === "status" ? endpoint.cloudflareError : undefined;
@@ -200,7 +225,12 @@ export function classifyReachability(
     );
   }
   if (status !== null) {
-    const code = cloudflareError === undefined ? "" : ` (Cloudflare error ${cloudflareError})`;
+    const code =
+      cloudflareError !== undefined
+        ? ` (Cloudflare error ${cloudflareError})`
+        : relayError !== undefined
+          ? ` (${relayError})`
+          : "";
     return fail(
       "unexpected_response",
       `The T3 Connect address answered with HTTP ${status}${code}.`,
@@ -215,7 +245,7 @@ export function classifyReachability(
         "dns_failed",
         "The T3 Connect address resolves in public DNS, but this network's DNS still has an old cached answer that it does not exist.",
         "Wait. The cached answer usually clears within about 30 minutes.",
-        exitNodeHint(exitNode),
+        hint,
       );
     }
     if (endpoint.existsPublicly === false) {
@@ -229,14 +259,14 @@ export function classifyReachability(
       "dns_failed",
       "The T3 Connect address does not resolve from this machine.",
       "Check the DNS settings on this machine or its VPN.",
-      exitNodeHint(exitNode),
+      hint,
     );
   }
   return fail(
     "timeout",
     "The T3 Connect address did not answer from this machine.",
     "Check the network, VPN, or proxy on this machine.",
-    exitNodeHint(exitNode),
+    hint,
   );
 }
 
@@ -452,7 +482,14 @@ const make = Effect.gen(function* () {
           Effect.timeoutOption(ENDPOINT_REQUEST_TIMEOUT),
         );
       if (Option.isNone(response)) return { kind: "timeout" } satisfies EndpointProbe;
-      const { status } = response.value;
+      const { status, headers } = response.value;
+      const relayError = readRelayError(headers);
+      if (relayError !== undefined) {
+        return { kind: "status", status, relayError } satisfies EndpointProbe;
+      }
+      if (status === 403 && headers[SEALED_REQUIRED_HEADER] === "1") {
+        return { kind: "status", status, sealedRequired: true } satisfies EndpointProbe;
+      }
       if (status !== 530) return { kind: "status", status } satisfies EndpointProbe;
       // Cloudflare's error page is HTML unless the client accepts JSON, which carries
       // `"error_code":1033`. Clients that send no User-Agent get `error code: 1033`.
@@ -508,14 +545,18 @@ const make = Effect.gen(function* () {
     if (
       connector === null ||
       endpoint?.kind === "network_unreachable" ||
-      (endpoint?.kind === "status" && endpoint.status === 200)
+      endpointAnswered(endpoint)
     ) {
       return facts;
     }
     // Run only the probes classifyReachability can use for this endpoint result.
     const status = endpoint?.kind === "status" ? endpoint.status : null;
+    // The edge hosts are Cloudflare's; a `t3_relay` connector says itself whether it is connected.
     const needsEdgeProbe =
-      status !== 502 && (connector.readyConnections ?? 0) === 0 && endpoint?.kind !== "dns_failed";
+      connector.providerKind === "cloudflare_tunnel" &&
+      status !== 502 &&
+      (connector.readyConnections ?? 0) === 0 &&
+      endpoint?.kind !== "dns_failed";
     const endpointUsesExitNode =
       endpoint?.kind === "timeout" ||
       endpoint?.kind === "network_error" ||

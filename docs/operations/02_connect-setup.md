@@ -17,6 +17,12 @@ T3CODE_RELAY_URL=https://relay.example.com
 
 If you change the relay URL, token endpoint, or CLI OAuth client ID, run `t3 connect login` for the new server. An upgrade from a release that did not record the sign-in server also requires one fresh CLI sign-in.
 
+## Tunnel connector
+
+The relay decides which kind of managed tunnel an environment runs. For `cloudflare_tunnel` the server uses cloudflared, which it can download. For `t3_relay` it runs the relay's own connector, which must already be installed on the environment's machine: set `T3CODE_RELAY_CONNECTOR_PATH` to its path in the server's environment, or put `t3-relay-connector` on the server's `PATH`. `t3 service install` does not copy the variable from your shell, so add it to the service's own environment. The variable also stops linking from asking to download cloudflared; an install found only on `PATH` does not, because linking checks before the relay has answered.
+
+The connector runs with the `connector` subcommand. The host passes `RELAY_CONNECTOR_TOKEN` and `RELAY_CONNECTOR_STATE_DIR` in its environment and reads newline-delimited JSON events from standard output. The edge marks forwarded requests with `x-t3-relay-request` and reports transport errors with `x-t3-relay-error`. See [the relay API contract](../../packages/contracts/src/relay.ts) for the tunnel payloads and [the connector protocol](../../apps/server/src/cloud/RelayConnector.ts) for the current process contract. Previously installed connectors remain discoverable. Use `T3CODE_RELAY_CONNECTOR_PATH` to select a specific binary.
+
 ## Clerk setup
 
 ### CLI OAuth application
