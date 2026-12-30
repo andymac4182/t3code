@@ -107,6 +107,7 @@ function startupPage(migration: DatabaseMigrationProgress | null): string {
 export function rejectRequestsUntilServing<T extends NodeHttp.Server>(
   server: T,
   migrationProgress: () => DatabaseMigrationProgress | null = () => null,
+  onServing?: () => void,
 ): T {
   const rejectRequest = (request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
     const migration = migrationProgress();
@@ -142,6 +143,8 @@ export function rejectRequestsUntilServing<T extends NodeHttp.Server>(
       !server.listeners("upgrade").includes(rejectUpgrade)
     ) {
       server.off("newListener", onNewListener);
+      // newListener runs just before Node installs the last handler.
+      if (onServing) queueMicrotask(onServing);
     }
   });
   return server;

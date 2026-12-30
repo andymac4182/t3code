@@ -28,6 +28,7 @@ import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -236,6 +237,10 @@ import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as AccountSignIn from "./cloud/AccountSignIn.ts";
 import * as CloudConnectRenewal from "./cloud/ConnectRenewal.ts";
+import * as SealedConnections from "./cloud/SealedConnections.ts";
+import { installSealedHostIngress, type HostSealedSettings } from "./cloud/SealedHostIngress.ts";
+import { isSealedHostSocket } from "./cloud/SealedHostHttp.ts";
+import { SealedHostStore } from "./cloud/SealedHostStore.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
 import {
@@ -422,6 +427,10 @@ const layerFileSystem = WatchWorker.layer.pipe(
   Layer.provide(NodeServices.layer),
 );
 
+class SealedListenerError extends Schema.TaggedError<SealedListenerError>()("SealedListenerError", {
+  cause: Schema.Defect(),
+}) {}
+
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -437,6 +446,21 @@ const layerHttpServer = Layer.unwrap(
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     let httpServer: NodeHttp.Server | undefined;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const closedSealed: HostSealedSettings = { mode: "only", listen: null, hosted: false };
+    const readSealed = Effect.gen(function* () {
+      if (!ManagedLimits.allowsRemoteClients(policy)) {
+        return { mode: "off", listen: null, hosted: false } satisfies HostSealedSettings;
+      }
+      const choice = yield* settings.getConnectionSettings;
+      return {
+        mode: choice.sealedConnections,
+        listen: SealedConnections.listenIn(choice.sealedConnectionsListen),
+        hosted: ManagedLimits.allowsConnect(policy),
+      } satisfies HostSealedSettings;
+    });
+    const firstSealed = yield* readSealed.pipe(Effect.orElseSucceed(() => closedSealed));
+    let sealedHost: ReturnType<typeof installSealedHostIngress> | undefined;
     const layerListen = NodeHttpServer.layer(
       () => {
         const server = rejectRequestsUntilServing(
@@ -444,11 +468,17 @@ const layerHttpServer = Layer.unwrap(
             keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
           ),
           () => Ref.getUnsafe(migrationProgress.current),
+          () => sealedHost?.routesReady(),
         );
         if (config.privateNetworkOnly) {
-          runSync(closeNonPrivateNetworkConnections(server));
+          runSync(closeNonPrivateNetworkConnections(server, isSealedHostSocket));
         }
         httpServer = server;
+        sealedHost = installSealedHostIngress(
+          server,
+          new SealedHostStore(config.stateDir),
+          firstSealed,
+        );
         return server;
       },
       {
@@ -467,7 +497,37 @@ const layerHttpServer = Layer.unwrap(
           Layer.provideMerge(layerListen),
         )
       : layerListen;
-    return PrivateNetworkListener.layer(() => httpServer!).pipe(
+    const watchSealed = Layer.effectDiscard(
+      Effect.gen(function* () {
+        if (!sealedHost) return;
+        const host = sealedHost;
+        yield* Effect.addFinalizer(() => Effect.sync(host.close));
+        const changes = yield* settings.subscribeConnectionChanges;
+        const refresh = (state: HostSealedSettings) =>
+          Effect.tryPromise({
+            try: () => host.refresh(state),
+            catch: (cause) => new SealedListenerError({ cause }),
+          }).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not start sealed direct listener", { cause }),
+            ),
+          );
+        yield* refresh(firstSealed);
+        yield* Stream.merge(changes, Stream.tick("5 seconds")).pipe(
+          Stream.runForEach(() =>
+            readSealed.pipe(
+              Effect.flatMap(refresh),
+              Effect.catch(() => refresh(closedSealed)),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+      }),
+    );
+    return Layer.merge(
+      PrivateNetworkListener.layer(() => httpServer!),
+      watchSealed,
+    ).pipe(
       Layer.provideMerge(layerServe),
       Layer.merge(SpawnWorker.layerServer),
       Layer.merge(layerFileSystem),
@@ -475,6 +535,8 @@ const layerHttpServer = Layer.unwrap(
   }),
 ).pipe(
   Layer.provide(ManagedPolicy.layer),
+  Layer.provide(layerServerSettings),
+  Layer.provide(ServerSecretStore.layer),
   // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
   (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
 );

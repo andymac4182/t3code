@@ -45,7 +45,7 @@ export type SealedHostTlsOptions = (HostPem | { readonly secureContext: NodeTls.
   >;
 };
 
-function makeSealedHostContext(identity: HostPem): NodeTls.SecureContext {
+export function makeSealedHostContext(identity: HostPem): NodeTls.SecureContext {
   return NodeTls.createSecureContext({
     key: identity.privateKey,
     cert: identity.certificate,

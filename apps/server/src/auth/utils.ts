@@ -18,6 +18,8 @@ import * as Mac from "effect/crypto/Mac";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 
+import { sealedHostRequestRoute } from "../cloud/SealedHostHttp.ts";
+
 const SESSION_COOKIE_NAME = "t3_session";
 
 /** Cookies span ports; use separate names for servers sharing a hostname. */
@@ -194,6 +196,8 @@ function isForwarded(request: HttpServerRequest.HttpServerRequest): boolean {
 }
 
 export function isDirectRouteRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  const sealedRoute = sealedHostRequestRoute(request.source);
+  if (sealedRoute !== undefined) return sealedRoute === "direct";
   // Public tunnels can look like loopback even with no forwarded address. Each edge marks every
   // request it carries: Cloudflare with one header, a `t3_relay` tunnel with the other.
   if (request.headers["cf-ray"] !== undefined || hasRelayRequestMarker(request.headers)) {

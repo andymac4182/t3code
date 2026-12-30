@@ -186,6 +186,13 @@ export const PanelAnimationDurationMs = Schema.Int.check(
 export type PanelAnimationDurationMs = typeof PanelAnimationDurationMs.Type;
 const DEFAULT_PANEL_ANIMATION_DURATION_MS: PanelAnimationDurationMs = 0;
 
+/**
+ * Connections that the T3 Connect server between a device and this machine cannot read. `only`
+ * refuses all others, so the server cannot reach T3 Code on its own word.
+ */
+export const SealedConnectionsMode = Schema.Literals(["off", "on", "only"]);
+export type SealedConnectionsMode = typeof SealedConnectionsMode.Type;
+
 export const MIN_INTERFACE_FONT_SIZE = 12;
 export const MAX_INTERFACE_FONT_SIZE = 20;
 export const InterfaceFontSize = Schema.Int.check(
@@ -1587,6 +1594,16 @@ export const ServerSettings = Schema.Struct({
   requireConnectDeviceApproval: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  sealedConnections: SealedConnectionsMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("off" as const)),
+  ),
+  /**
+   * Where this machine takes those connections itself, from its own networks and with no server
+   * between, such as `0.0.0.0:7443`. Empty uses that address while encryption is on. `off` listens
+   * nowhere. On a café's or a hotel's Wi-Fi everybody there can try to connect, so a computer that
+   * travels is better off with its Tailscale address, or `off`.
+   */
+  sealedConnectionsListen: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 
   enableAgentBrowserAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
@@ -2401,6 +2418,8 @@ export const ServerSettingsPatch = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
+  sealedConnections: Schema.optionalKey(SealedConnectionsMode),
+  sealedConnectionsListen: Schema.optionalKey(Schema.String),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),
   enablePreviewTunnel: Schema.optionalKey(Schema.Boolean),
   cloudSpeechCredentials: Schema.optionalKey(
@@ -2611,7 +2630,12 @@ export function requiredScopesForServerSettingsPatch(
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
-    if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
+    if (
+      key === "requireConnectDeviceApproval" ||
+      key === "sealedConnections" ||
+      key === "sealedConnectionsListen" ||
+      key === "enablePreviewTunnel"
+    ) {
       changesAccess = true;
     } else if (
       key === "providers" ||

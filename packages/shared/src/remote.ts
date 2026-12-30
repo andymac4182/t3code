@@ -219,7 +219,7 @@ const MOST_DIRECT_ADDRESSES = 8;
 const DIRECT_ADDRESS = /^(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):(\d{1,5})$/i;
 
 /** Where a machine takes connections itself: a host and a port, such as `192.168.1.5:7443`. */
-const isDirectAddress = (value: string): boolean => {
+export const isDirectAddress = (value: string): boolean => {
   const port = Number(DIRECT_ADDRESS.exec(value)?.[1] ?? 0);
   return port > 0 && port <= 65_535;
 };
@@ -266,6 +266,9 @@ export const readSealedPairingLink = (value: string): SealedPairingLink | null =
 /** What to call the place of such a machine. */
 export const sealedMachineAddress = (machine: SealedPairingLink["machine"]): string =>
   machine.hostname || (machine.direct?.[0] ?? "");
+
+export const buildSealedPairingLink = (invite: string, pairingCode: string): string =>
+  `${invite.trim()}#${new URLSearchParams([[PAIRING_TOKEN_PARAM, pairingCode]])}`;
 
 export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;

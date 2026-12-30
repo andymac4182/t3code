@@ -1875,12 +1875,14 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         return yield* new CloudLinkProofReplayedError({ request: "mint" });
       }
 
-      const settings = yield* serverSettings.getSettings.pipe(
+      const settings = yield* serverSettings.getConnectionSettings.pipe(
         Effect.catch(internalError("issue-credential")),
       );
       const issued = yield* environmentAuth.issueConnectCredential({
         proofKeyThumbprint: proof.clientProofKeyThumbprint,
-        requireApproval: settings.requireConnectDeviceApproval,
+        // The server between asks for this credential, so by itself it proves no device of the user's.
+        requireApproval:
+          settings.requireConnectDeviceApproval || settings.sealedConnections !== "off",
       });
       const responsePayload = {
         iss: `t3-env:${environmentId}`,

@@ -445,6 +445,12 @@ function makeMutableServerSettingsService(
       start: Effect.void,
       ready: Effect.void,
       getSettings: Ref.get(settingsRef),
+      getConnectionSettings: Ref.get(settingsRef),
+      subscribeConnectionChanges: PubSub.subscribe(changes).pipe(
+        Effect.map((subscription) =>
+          Stream.fromSubscription(subscription).pipe(Stream.as(undefined)),
+        ),
+      ),
       updateSettings: (patch) =>
         Effect.gen(function* () {
           const current = yield* Ref.get(settingsRef);

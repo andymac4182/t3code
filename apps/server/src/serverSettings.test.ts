@@ -298,6 +298,119 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     ),
   );
 
+  it.effect.each(["cached", "verified"])(
+    "rechecks a slow %s read after a newer settings read",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const read = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const off = '{"sealedConnections":"off"}';
+        const required = '{"sealedConnections":"only"}';
+        const delayed = kind === "verified" ? required : off;
+        const delayedFs = FileSystem.FileSystem.of({
+          ...fs,
+          readFileString: (path, encoding) =>
+            fs
+              .readFileString(path, encoding)
+              .pipe(
+                Effect.tap((raw) =>
+                  raw === delayed
+                    ? Deferred.succeed(read, undefined).pipe(
+                        Effect.andThen(Deferred.await(release)),
+                      )
+                    : Effect.void,
+                ),
+              ),
+        });
+        yield* Effect.gen(function* () {
+          const { settingsPath } = yield* ServerConfig.ServerConfig;
+          const settings = yield* ServerSettingsModule.ServerSettingsService;
+          yield* fs.writeFileString(settingsPath, off);
+          if (kind === "verified") {
+            assert.equal((yield* settings.getConnectionSettings).sealedConnections, "off");
+            yield* fs.writeFileString(settingsPath, required);
+            const verified = yield* Effect.forkChild(Effect.result(settings.getConnectionSettings));
+            yield* Deferred.await(read);
+            yield* fs.writeFileString(settingsPath, '{"sealedConnections":');
+            yield* settings.getSettings;
+            yield* Deferred.succeed(release, undefined);
+            assert.equal((yield* Fiber.join(verified))._tag, "Failure");
+            return;
+          }
+          const cached = yield* Effect.forkChild(settings.getSettings);
+          yield* Deferred.await(read);
+          yield* fs.writeFileString(settingsPath, required);
+          assert.equal((yield* settings.getConnectionSettings).sealedConnections, "only");
+          yield* Deferred.succeed(release, undefined);
+          assert.equal((yield* Fiber.join(cached)).sealedConnections, "only");
+          yield* fs.remove(settingsPath);
+          assert.equal((yield* Effect.flip(settings.getConnectionSettings)).operation, "read-file");
+          assert.isTrue(
+            yield* Effect.isFailure(settings.updateSettings({ defaultAutoPull: true })),
+          );
+          assert.isFalse(yield* fs.exists(settingsPath));
+        }).pipe(
+          Effect.provide(layerServerSettings()),
+          Effect.provideService(FileSystem.FileSystem, delayedFs),
+        );
+      }),
+  );
+
+  it.effect("distinguishes first run and a saved opt-out from lost sealed settings", () =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const settings = yield* ServerSettingsModule.ServerSettingsService;
+      const mode = Effect.map(
+        settings.getConnectionSettings,
+        (current) => current.sealedConnections,
+      );
+      assert.isFalse(yield* fs.exists(settingsPath));
+      assert.equal(yield* mode, "off");
+
+      yield* settings.updateSettings({ sealedConnections: "on" });
+      assert.equal(yield* mode, "on");
+
+      const listen = "127.0.0.1:7443";
+      yield* settings.updateSettings({
+        sealedConnections: "only",
+        sealedConnectionsListen: listen,
+      });
+      const saved = yield* fs.readFileString(settingsPath);
+
+      yield* fs.writeFileString(settingsPath, '{"sealedConnections":');
+      // The sealed listener must read the file even before the settings cache is refreshed.
+      assert.isTrue(yield* Effect.isFailure(mode));
+      assert.equal((yield* Effect.flip(settings.updateSettings({}))).operation, "read-file");
+      const fallback = yield* settings.getSettings;
+      assert.equal(fallback.sealedConnections, "only");
+      assert.equal(fallback.sealedConnectionsListen, listen);
+
+      yield* fs.remove(settingsPath);
+      assert.isTrue(yield* Effect.isFailure(mode));
+      assert.isTrue(yield* Effect.isFailure(settings.updateSettings({ defaultAutoPull: true })));
+      assert.isFalse(yield* fs.exists(settingsPath));
+
+      yield* fs.makeDirectory(settingsPath);
+      assert.isTrue(yield* Effect.isFailure(settings.updateSettings({})));
+      assert.isTrue(yield* Effect.isFailure(mode));
+      yield* fs.remove(settingsPath);
+      yield* fs.writeFileString(settingsPath, saved);
+      assert.equal(yield* mode, "only");
+
+      yield* fs.writeFileString(settingsPath, '{"sealedConnections":"invalid"}');
+      assert.isTrue(yield* Effect.isFailure(mode));
+      yield* fs.writeFileString(settingsPath, saved);
+
+      yield* settings.updateSettings({ sealedConnections: "on" });
+      assert.equal(yield* mode, "on");
+      yield* settings.updateSettings({ sealedConnections: "off", sealedConnectionsListen: "" });
+      assert.notInclude(yield* fs.readFileString(settingsPath), '"sealedConnections"');
+      assert.equal(yield* mode, "off");
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
@@ -2737,6 +2850,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* fileSystem.writeFileString(serverConfig.settingsPath, broken);
 
       const settings = yield* serverSettings.getSettings;
+      assert.isTrue(yield* Effect.isFailure(serverSettings.getConnectionSettings));
       assert.isFalse(settings.projectSettingsFolded);
       assert.isFalse(settings.continueThreadsAfterServerUpdate);
       assert.equal(settings.usageHistoryRetentionDays, "unlimited");
@@ -2748,6 +2862,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.deepEqual(settings.projectSettingsOverrides, {});
 
       assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), broken);
+      yield* fileSystem.remove(serverConfig.settingsPath);
+      assert.isTrue(yield* Effect.isFailure(serverSettings.getConnectionSettings));
     }).pipe(Effect.provide(layerServerSettings())),
   );
 });

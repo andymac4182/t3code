@@ -1,6 +1,7 @@
 import {
   authScopeRequiredResponse,
   AuthAccessTokenType,
+  AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   AuthGrantScope,
@@ -46,8 +47,12 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ConnectRenewal from "./ConnectRenewal.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as SealedConnections from "../cloud/SealedConnections.ts";
+import { sealedHostRequestRoute } from "../cloud/SealedHostHttp.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
-import { deriveAuthClientMetadata } from "./utils.ts";
+import { deriveAuthClientMetadata, isDirectRouteRequest } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
 
@@ -314,6 +319,10 @@ export const layer = HttpApiBuilder.group(
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
     const connectRenewal = yield* ConnectRenewal.ConnectRenewal;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const sealedHost = yield* Effect.context<
+      EnvironmentAuth.EnvironmentAuth | ServerConfig.ServerConfig
+    >();
 
     return handlers
       .handle(
@@ -641,6 +650,70 @@ export const layer = HttpApiBuilder.group(
             failEnvironmentInternal("connect_device_approve_failed", error),
           ),
         ),
+      )
+      .handle(
+        "createSealedLink",
+        Effect.fn("environment.auth.createSealedLink")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.identifier);
+            yield* appendCredentialResponseHeaders;
+            const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
+            for (const scope of AuthStandardClientScopes) {
+              if (!session.scopes.has(scope)) return yield* failEnvironmentScopeRequired(scope);
+            }
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            // Only deliver this credential over a direct route or inside the host's sealed TLS.
+            if (
+              !isDirectRouteRequest(request) &&
+              sealedHostRequestRoute(request.source) === undefined
+            ) {
+              return { type: "unavailable", reason: "not-at-the-machine" } as const;
+            }
+            return yield* SealedConnections.createLink({
+              readMode: SealedConnections.chosenMode(serverSettings),
+              readListen: Effect.map(
+                serverSettings.getConnectionSettings,
+                (settings) => settings.sealedConnectionsListen,
+              ),
+            }).pipe(Effect.provide(sealedHost));
+          },
+          Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+            failEnvironmentAuthInvalid(
+              EnvironmentAuth.serverAuthCredentialReason(error),
+              EnvironmentAuth.serverAuthDpopFailureReason(error),
+              EnvironmentAuth.serverAuthCredentialFailureReason(error),
+            ),
+          ),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("pairing_credential_issuance_failed", error),
+          ),
+          Effect.catchTags({
+            ServerSettingsError: (error) =>
+              failEnvironmentInternal("pairing_credential_issuance_failed", error),
+            ManagedPolicyRefusedError: (error) =>
+              Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
+          }),
+        ),
+      )
+      .handle(
+        "sealedDevices",
+        Effect.fn("environment.auth.sealedDevices")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthAccessReadScope);
+          return { devices: yield* SealedConnections.listDevices.pipe(Effect.provide(sealedHost)) };
+        }),
+      )
+      .handle(
+        "removeSealedDevice",
+        Effect.fn("environment.auth.removeSealedDevice")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthAccessWriteScope);
+          return {
+            removed: yield* SealedConnections.removeDevice(args.payload.id).pipe(
+              Effect.provide(sealedHost),
+            ),
+          };
+        }),
       )
       .handle(
         "revokeConnectDevice",
