@@ -27,7 +27,8 @@ import {
   sanitizeAgentActivityAggregateState,
   sanitizeApnsNotificationPayload,
 } from "./agentActivityPayloads.ts";
-import { makeAggregateState, statusForPhase } from "./agentActivityAggregate.ts";
+import { makeAggregateState } from "./agentActivityAggregate.ts";
+import { alertForActivityRows, statusForPhase } from "@t3tools/shared/agentAlerts";
 import * as Apns from "./ApnsClient.ts";
 import {
   ApnsDeliveryJobLiveActivityAggregateMissing,
@@ -48,7 +49,6 @@ import { withSpanAttributes } from "../observability.ts";
 
 import {
   alertForAttentionTransition,
-  alertForActivityRows,
   alertForFirstResult,
   alertForNewlyTerminal,
   alertForTerminalAggregate,
@@ -57,7 +57,7 @@ import {
 } from "./agentActivityAlerts.ts";
 const MIN_LIVE_ACTIVITY_UPDATE_INTERVAL_MS = 15_000;
 const FRESHLY_ARMED_GRACE_MS = 2 * 60 * 1_000;
-const PERMANENT_APNS_TOKEN_REASONS = new Set([
+export const PERMANENT_APNS_TOKEN_REASONS = new Set([
   "BadDeviceToken",
   "DeviceTokenNotForTopic",
   "Unregistered",
