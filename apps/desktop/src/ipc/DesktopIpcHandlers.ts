@@ -15,6 +15,11 @@ import * as DesktopThreadNotifications from "../app/DesktopThreadNotifications.t
 import { getClientSettings, setClientSettings } from "./methods/clientSettings.ts";
 import { getConnectionCatalog, setConnectionCatalog } from "./methods/connectionCatalog.ts";
 import {
+  getConnectServerRecord,
+  receiveConnectServerCallback,
+  setConnectServerRecord,
+} from "./methods/connectServer.ts";
+import {
   getHostEnvironmentId,
   getLocalEnvironmentEnabled,
   setLocalEnvironmentEnabled,
@@ -188,6 +193,9 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(writeClipboardPng);
   yield* ipc.handle(receiveProviderAuthCallback);
   yield* ipc.handle(cancelProviderAuthCallback);
+  yield* ipc.handleSync(getConnectServerRecord);
+  yield* ipc.handle(setConnectServerRecord);
+  yield* ipc.handle(receiveConnectServerCallback);
   yield* ipc.handle(openSystemSettings);
   yield* ipc.handle(checkSystemPermission);
   yield* ipc.handle(appleSpeechAvailable);

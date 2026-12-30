@@ -23,6 +23,20 @@ The relay decides which kind of managed tunnel an environment runs. For `cloudfl
 
 The connector runs with the `connector` subcommand. The host passes `RELAY_CONNECTOR_TOKEN` and `RELAY_CONNECTOR_STATE_DIR` in its environment and reads newline-delimited JSON events from standard output. The edge marks forwarded requests with `x-t3-relay-request` and reports transport errors with `x-t3-relay-error`. See [the relay API contract](../../packages/contracts/src/relay.ts) for the tunnel payloads and [the connector protocol](../../apps/server/src/cloud/RelayConnector.ts) for the current process contract. Previously installed connectors remain discoverable. Use `T3CODE_RELAY_CONNECTOR_PATH` to select a specific binary.
 
+## Implementing a custom T3 Connect server
+
+Publish an OpenID configuration document at `/.well-known/openid-configuration` on the HTTPS origin people enter in T3 Code. Set `issuer` to that origin, provide same-origin `authorization_endpoint`, `token_endpoint`, and `revocation_endpoint` URLs, and add `"t3_connect": { "version": 1, "name": "Your server" }`.
+
+Use public OAuth clients with authorization code and PKCE S256. The client validates the callback state and the returned ID token's issuer, audience, and nonce. Register these redirects with your server:
+
+| Client       | Redirect                                     |
+| ------------ | -------------------------------------------- |
+| `t3-mobile`  | `com.t3tools.t3code.connect:/oauth/callback` |
+| `t3-desktop` | `http://127.0.0.1:<assigned-port>/callback`  |
+| `t3-web`     | `https://<web-app-origin>/connect/callback`  |
+
+Allow the desktop loopback port assigned for each attempt. Limit web redirects to the exact app origins you serve. The app uses the signed-in account's access token with [the relay API](../../packages/contracts/src/relay.ts). Optional push and tunnel capabilities can be implemented independently of sign-in.
+
 ## Clerk setup
 
 ### CLI OAuth application
