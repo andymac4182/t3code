@@ -191,9 +191,14 @@ function StartPage({
 
   const connect = async ({ environmentId, label }: RelayClientEnvironmentRecord) => {
     setConnecting((ids) => new Set([...ids, environmentId]));
+    const relayUrl = relay.environments.get(environmentId)?.relayUrl;
     await register(
       new RelayConnectionRegistration({
-        target: new RelayConnectionTarget({ environmentId, label }),
+        target: new RelayConnectionTarget({
+          environmentId,
+          label,
+          ...(relayUrl !== undefined ? { relayUrl } : {}),
+        }),
       }),
     );
     setConnecting((ids) => new Set([...ids].filter((id) => id !== environmentId)));

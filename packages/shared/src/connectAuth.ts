@@ -53,6 +53,9 @@ function parseLoopbackPort(value: string): number | null {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
+/** The web app's page for that answer. A T3 Code server answers `/oauth` itself, so it cannot be there. */
+export const CONNECT_WEB_SIGN_IN_CALLBACK_PATH = "/connect/callback";
+
 /** Its relay calls are the web app's, but its answer comes to a listener on this computer. */
 export const CONNECT_DESKTOP_SIGN_IN_CLIENT_ID = "t3-desktop";
 

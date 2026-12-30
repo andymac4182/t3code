@@ -2,12 +2,12 @@ import {
   backgroundCompactionDescription,
   managedCapabilityDenial,
 } from "@t3tools/client-runtime/contract-labels";
-import { useAuth } from "@clerk/react";
 import { Link } from "@tanstack/react-router";
 import { TriangleAlertIcon, XIcon } from "lucide-react";
 import { hiddenSettingInUse, hiddenSettingsVisible } from "@t3tools/client-runtime/hidden-settings";
 import { T, useGT, useMessages } from "gt-react";
 
+import { useCloudAccount } from "~/cloud/cloudAccount";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
 import {
@@ -38,7 +38,7 @@ export function LabsSettingsPanel() {
         <ThreadGroupsRow />
         <BroadcastModeRow />
         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
-        {/* Clerk is only mounted when this build has T3 Connect. */}
+        {/* The account is only there when this page has a T3 Connect server. */}
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
         <WorkflowsRow />
         <BackgroundCompactionRow />
@@ -238,9 +238,9 @@ function FoldBackgroundUpdatesRow() {
 function GuestLinksRowWithSignIn() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
-  const { isSignedIn } = useAuth();
+  const { isSignedIn } = useCloudAccount();
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
-  // `isSignedIn` is undefined until Clerk loads.
+  // `isSignedIn` is undefined until the account loads.
   if (isSignedIn !== false) return <GuestLinksRow />;
   return (
     <SettingsRow

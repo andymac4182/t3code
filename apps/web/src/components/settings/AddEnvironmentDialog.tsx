@@ -469,12 +469,13 @@ export function AddEnvironmentDialog({
       </div>
     </div>
   );
-  const relayRouteOffer =
+  const discoveredRelayEnvironment =
     routeTarget !== null &&
     !routeTarget.relayManaged &&
     relayDiscoveryState.environments.has(routeTarget.environmentId)
-      ? relayDiscoveryState.environments.get(routeTarget.environmentId)!.environment
+      ? relayDiscoveryState.environments.get(routeTarget.environmentId)!
       : null;
+  const relayRouteOffer = discoveredRelayEnvironment?.environment ?? null;
   const addRelayRoute = async () => {
     if (relayRouteOffer === null || routeTarget === null) return;
     setIsAddingSavedBackend(true);
@@ -483,6 +484,9 @@ export function AddEnvironmentDialog({
         target: new RelayConnectionTarget({
           environmentId: relayRouteOffer.environmentId,
           label: routeTarget.label,
+          ...(discoveredRelayEnvironment?.relayUrl !== undefined
+            ? { relayUrl: discoveredRelayEnvironment.relayUrl }
+            : {}),
         }),
       }),
     );

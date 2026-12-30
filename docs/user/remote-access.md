@@ -9,6 +9,7 @@ T3 Connect links your host to your other devices without router port-forwarding.
 - **Desktop host**: Open **Settings → Sharing & access**, sign in, and turn on **T3 Connect**. Closing the desktop app's last window stops its local server unless you turn on **Settings → Labs → Keep running in tray** on Windows or Linux; then T3 Code keeps running in the system tray until you choose **Quit** from the tray icon. Use the [background service](./background-service.md) for unattended access.
 - **CLI / headless host**: Run `t3 up` (or `t3 connect` / `t3 up --connect --lan --yes` for non-interactive scripts) and complete the printed sign-in link on any device. Check status with `t3 status [--json]`.
 - **Other devices**: Sign in to the same T3 Connect account. Every environment on the account is added and connects by itself. To leave one out on a device, switch it off or remove it in **Settings → Environments**. A removed environment stays removed on that device until you add it again or sign out.
+- To add **your own T3 Connect server**, choose **Use your own server**, enter its HTTPS address and check the host before signing in. You can keep the hosted account and add other servers. Signing out of one server removes its connections from this device and leaves the others signed in. Push notifications depend on the server and the app you installed.
 
 On Linux, **Keep running in tray** needs a desktop with a system tray. Without one, closing the window quits T3 Code.
 

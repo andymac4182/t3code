@@ -116,12 +116,13 @@ export function CloudEnvironmentConnectRows({
     if (environmentsState.refreshing || environmentsState.offline) return;
     await refreshRelayEnvironments();
   });
-  const connectRelayEnvironment = (environment: RelayClientEnvironmentRecord) =>
+  const connectRelayEnvironment = (environment: RelayClientEnvironmentRecord, relayUrl?: string) =>
     registerEnvironment(
       new RelayConnectionRegistration({
         target: new RelayConnectionTarget({
           environmentId: environment.environmentId,
           label: environment.label,
+          ...(relayUrl !== undefined ? { relayUrl } : {}),
         }),
       }),
     );
@@ -160,14 +161,10 @@ export function CloudEnvironmentConnectRows({
   }, [refreshRelayEnvironments, refreshWhileEmpty, onDiscoveryReady, only]);
 
   const connectEnvironment = async (environment: RelayClientEnvironmentRecord) => {
-    if (
-      discoveredCompatibilityError(
-        environmentsState.environments.get(environment.environmentId)?.status,
-      ) !== null
-    )
-      return false;
+    const discoveredEntry = environmentsState.environments.get(environment.environmentId);
+    if (discoveredCompatibilityError(discoveredEntry?.status) !== null) return false;
     setConnectingEnvironmentIds((current) => new Set([...current, environment.environmentId]));
-    const result = await connectRelayEnvironment(environment);
+    const result = await connectRelayEnvironment(environment, discoveredEntry?.relayUrl);
     setConnectingEnvironmentIds((current) => {
       const next = new Set(current);
       next.delete(environment.environmentId);

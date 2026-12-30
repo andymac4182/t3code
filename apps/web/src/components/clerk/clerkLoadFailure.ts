@@ -1,8 +1,8 @@
 import { useClerk } from "@clerk/react";
 
-export function useClerkLoadFailed() {
-  return useClerk().status === "error";
-}
+import { usesClerk } from "../../cloud/publicConfig";
+
+export const useClerkLoadFailed = usesClerk ? () => useClerk().status === "error" : () => false;
 
 export function retryClerkLoad() {
   // Clerk never retries a failed script load. managedAuth starts it over when the

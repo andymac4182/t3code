@@ -92,7 +92,7 @@ export const managedRelaySessionAtom = Atom.make<ManagedRelaySession | null>(nul
 );
 
 /** All signed-in T3 Connect sessions (0-1 hosted + 0..N custom servers), hosted first. */
-const managedRelaySessionsAtom = Atom.make<ReadonlyArray<ManagedRelaySession>>([]).pipe(
+export const managedRelaySessionsAtom = Atom.make<ReadonlyArray<ManagedRelaySession>>([]).pipe(
   Atom.keepAlive,
   Atom.withLabel("managed-relay:sessions"),
 );
@@ -244,7 +244,10 @@ export function upsertManagedRelaySession(
   syncPrimarySession(registry, next);
 }
 
-function removeManagedRelaySession(registry: AtomRegistry.AtomRegistry, relayUrl?: string): void {
+export function removeManagedRelaySession(
+  registry: AtomRegistry.AtomRegistry,
+  relayUrl?: string,
+): void {
   const key = sessionSlotKey(relayUrl);
   const current = registry.get(managedRelaySessionsAtom);
   const next = current.filter((session) => sessionSlotKey(session.relayUrl) !== key);

@@ -124,7 +124,7 @@ export class ConnectServerSessionEndedError extends Schema.TaggedError<ConnectSe
 
 export const isConnectServerSessionEndedError = Schema.is(ConnectServerSessionEndedError);
 
-const connectServerHost = (server: Pick<ConnectServer, "url">): string =>
+export const connectServerHost = (server: Pick<ConnectServer, "url">): string =>
   server.url.replace(/^https:\/\//u, "");
 
 /** The origin a typed address names, or null unless it is only an HTTPS host and port. */

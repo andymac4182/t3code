@@ -28,7 +28,7 @@ const isFresh = (account: ConnectServerAccount): boolean =>
   account.grant.expiresAtMillis - REFRESH_EARLY_MS > Date.now();
 
 /** Server and subject together: two servers may both know a "user_1". */
-const connectServerAccountId = (
+export const connectServerAccountId = (
   server: Pick<ConnectServer, "url">,
   account: Pick<ConnectServerAccount, "subject">,
 ): string => `${normalizeSecureRelayUrl(server.url) ?? server.url}#${account.subject}`;
