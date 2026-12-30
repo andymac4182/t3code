@@ -30,6 +30,7 @@ import {
   setServerExposureMode,
   setTailscaleServeEnabled,
 } from "./methods/serverExposure.ts";
+import { closeSealedMachine, openSealedMachine } from "./methods/sealedMachine.ts";
 import {
   bootstrapSshBearerSession,
   disconnectSshEnvironment,
@@ -167,6 +168,8 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(ensureSshEnvironment);
   yield* ipc.handle(disconnectSshEnvironment);
   yield* ipc.handle(releaseSshTunnelClaim);
+  yield* ipc.handle(openSealedMachine);
+  yield* ipc.handle(closeSealedMachine);
   yield* ipc.handle(fetchSshEnvironmentDescriptor);
   yield* ipc.handle(bootstrapSshBearerSession);
   yield* ipc.handle(fetchSshSessionState);

@@ -49,7 +49,7 @@ const RuntimeConnectionCatalogDocumentJson = Schema.fromJsonString(
 const encodeRuntimeConnectionCatalogDocumentJson = Schema.encodeEffect(
   RuntimeConnectionCatalogDocumentJson,
 );
-const decodeRuntimeConnectionCatalogDocumentJson = Schema.decodeEffect(
+export const decodeRuntimeConnectionCatalogDocumentJson = Schema.decodeEffect(
   RuntimeConnectionCatalogDocumentJson,
 );
 
@@ -157,6 +157,7 @@ export class DesktopConnectionCatalogStoreProtectionError extends Schema.TaggedE
 export class DesktopConnectionCatalogStore extends Context.Service<
   DesktopConnectionCatalogStore,
   {
+    readonly fileRevision?: Effect.Effect<string | undefined>;
     readonly get: Effect.Effect<
       Option.Option<string>,
       | DesktopConnectionCatalogStoreReadError
@@ -560,6 +561,18 @@ export const make = Effect.gen(function* () {
   });
 
   return DesktopConnectionCatalogStore.of({
+    // A save renames a new file over the old one. Without a stable file identity or access to
+    // secure storage the caller must take the full read path, including its recovery checks.
+    fileRevision: Effect.gen(function* () {
+      const info = yield* fileSystem.stat(catalogPath).pipe(Effect.option);
+      if (Option.isNone(info)) return undefined;
+      const { type, dev, ino, size, mtime, mode } = info.value;
+      if (type !== "File" || Option.isNone(ino) || ino.value === 0n || Option.isNone(mtime))
+        return undefined;
+      const available = yield* encryptionAvailable.pipe(Effect.option);
+      if (Option.isNone(available) || !available.value) return undefined;
+      return `${dev}:${ino.value}:${size}:${mtime.value.getTime()}:${mode}`;
+    }),
     get: Effect.gen(function* () {
       const document = yield* readDocument(fileSystem, catalogPath);
       if (Option.isNone(document)) {
