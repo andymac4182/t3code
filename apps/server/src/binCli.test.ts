@@ -58,3 +58,22 @@ it.effect("runCliWith renders full subcommand help for `t3 --help true service`"
     assert.include(output, "status");
   }).pipe(Effect.provide(Layer.merge(CliTestLayer, Layer.fresh(TestConsole.layer)))),
 );
+
+it.effect("offers private encryption commands without hosted Connect configuration", () =>
+  Effect.gen(function* () {
+    const cli = yield* makeCli({
+      cloudEnabled: false,
+      args: ["connect", "encryption", "link"],
+    });
+    const subcommands = (command: Command.Command.Any) =>
+      command.subcommands.flatMap((group) => group.commands);
+    const connect = subcommands(cli).find((command) => command.name === "connect");
+    assert.isDefined(connect);
+    const encryption = subcommands(connect).find((command) => command.name === "encryption");
+    assert.isDefined(encryption);
+    assert.include(
+      subcommands(encryption).map((command) => command.name),
+      "link",
+    );
+  }),
+);

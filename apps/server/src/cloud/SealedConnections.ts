@@ -27,7 +27,7 @@ export const listenIn = (listen: string): string | null => {
 };
 
 /** The host can listen on demand or on a fixed local IP and port. */
-const isDirectListener = (value: string): boolean => {
+export const isDirectListener = (value: string): boolean => {
   if (value === "ask") return true;
   const host = value.slice(0, value.lastIndexOf(":"));
   return isDirectAddress(value) && NodeNet.isIP(host.replace(/^\[(.+)\]$/, "$1")) !== 0;

@@ -662,6 +662,14 @@ const makeSettingsFileReader = Effect.gen(function* () {
   return { read, verify, rememberSealed };
 });
 
+/** Validate the exact bytes used by each CLI write attempt, including retries under the lock. */
+export const openSettingsFileForEdit = makeSettingsFileReader.pipe(
+  Effect.map(({ verify }) => ({
+    read: verify(),
+    verify: (raw: string | undefined) => verify({ raw }),
+  })),
+);
+
 /** Read without the database or migrations. Only a missing file is a first run. */
 const readVerifiedServerSettingsFromDisk = makeSettingsFileReader.pipe(
   Effect.flatMap((reader) => reader.verify()),
