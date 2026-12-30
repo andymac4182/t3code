@@ -9,6 +9,9 @@ const PAIRING_APP_LINK_PARAM = "pairingUrl";
 const APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
 const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 
+/** A sealed route includes both the desktop gateway dial and the app's HTTP/RPC setup. */
+export const SEALED_GATEWAY_OPEN_TIMEOUT_MS = 120_000;
+
 type RelayHeaders = Readonly<Record<string, string | readonly string[] | undefined>>;
 
 // The older edge markers still appear during rolling upgrades.

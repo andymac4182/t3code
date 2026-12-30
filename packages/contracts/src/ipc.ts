@@ -381,6 +381,43 @@ export const DesktopSshEnvironmentTargetSchema = Schema.Struct({
 });
 export type DesktopSshEnvironmentTarget = typeof DesktopSshEnvironmentTargetSchema.Type;
 
+/** A machine that takes connections the T3 Connect server between them cannot read. */
+export const SealedMachineSchema = Schema.Struct({
+  /** At a T3 Connect server. Empty for a machine that has none. */
+  hostname: Schema.String,
+  /**
+   * Where its link says that the machine itself takes connections, each a host and a port. Another
+   * network can have another machine there, so only `key` tells which one answers.
+   */
+  direct: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** The SHA-256 of the machine's public key, base64url. Only the machine itself may say it. */
+  key: Schema.String,
+});
+export type SealedMachine = typeof SealedMachineSchema.Type;
+
+export const OpenSealedMachineInputSchema = Schema.Struct({
+  machine: SealedMachineSchema,
+  /** This app's private key at the machine. Missing on the first connection, which makes one. */
+  appKey: Schema.optionalKey(Schema.String),
+  /** From a link that the machine made. It lets one app in, once. */
+  inviteSecret: Schema.optionalKey(Schema.String),
+});
+export type OpenSealedMachineInput = typeof OpenSealedMachineInputSchema.Type;
+
+export const OpenSealedMachineResultSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("open"),
+    httpBaseUrl: Schema.String,
+    wsBaseUrl: Schema.String,
+    appKey: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("failed"),
+    failure: Schema.Literals(["wrong-key", "not-approved", "link-invalid", "unreachable"]),
+  }),
+]);
+export type OpenSealedMachineResult = typeof OpenSealedMachineResultSchema.Type;
+
 export type DesktopSshHostSource = "ssh-config" | "known-hosts";
 export const DesktopSshHostSourceSchema = Schema.Literals(["ssh-config", "known-hosts"]);
 
@@ -1233,6 +1270,8 @@ export interface DesktopBridge {
   ) => Promise<DesktopSshEnvironmentBootstrap>;
   releaseSshTunnelClaim: (claim: string) => Promise<void>;
   disconnectSshEnvironment: (target: DesktopSshEnvironmentTarget) => Promise<void>;
+  openSealedMachine?: (input: OpenSealedMachineInput) => Promise<OpenSealedMachineResult>;
+  closeSealedMachine?: (machine: SealedMachine) => Promise<void>;
   fetchSshEnvironmentDescriptor: (httpBaseUrl: string) => Promise<ExecutionEnvironmentDescriptor>;
   bootstrapSshBearerSession: (
     httpBaseUrl: string,
