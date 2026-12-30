@@ -1,18 +1,39 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- a machine made of Node's own TLS and HTTP/2.
 import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import type * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import { afterEach, expect, it } from "@effect/vitest";
+import { afterEach, expect, it, vi } from "@effect/vitest";
+import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+} from "@t3tools/client-runtime/connection";
+import { EMPTY_CONNECTION_CATALOG_DOCUMENT } from "@t3tools/client-runtime/platform";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { MachineLists } from "./machineLists.ts";
+import * as SealedMachines from "./SealedMachines.ts";
 import { addressesOf, readKeptAddresses } from "./sealedAddresses.ts";
-import { generateAppKey } from "./sealedConnection.ts";
+import * as SealedConnection from "./sealedConnection.ts";
+import { generateAppKey, SealedConnectionError } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
+import { captureGatewayListener, client, peer, read, setup, upgrade } from "./test-sealedRoutes.ts";
 import {
   assertClientCertificateMatchesHello,
   MACHINE,
@@ -121,6 +142,240 @@ const options = (key: TestKey, invite?: string) => ({
   appKey: generateAppKey(),
   ...(invite === undefined ? {} : { invite: { secret: invite, name: "Test" } }),
 });
+
+const savedMachines = Effect.fnUntraced(function* (
+  learned?: string[],
+  listen: typeof openSealedGateway = openSealedGateway,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const environment = {
+    path: yield* Path.Path,
+    stateDir: yield* fs.makeTempDirectoryScoped(),
+  } as DesktopEnvironment.DesktopEnvironment["Service"];
+  if (learned) {
+    new MachineLists(
+      environment.path.join(environment.stateDir, "sealed-addresses.json"),
+      readKeptAddresses,
+    ).set(`/${MACHINE.digest}`, learned);
+  }
+  const services = yield* Layer.build(SealedMachines.layerWith(listen)).pipe(
+    Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+    Effect.provideService(HostProcess.Hostname, "Test"),
+  );
+  return Context.get(services, SealedMachines.SealedMachines);
+});
+
+it.live.each([true, false])(
+  "resumes a legacy direct machine with nine distinct addresses, reachable learned list=%s",
+  (learned) =>
+    Effect.gen(function* () {
+      const home = yield* Effect.promise(() => machine(MACHINE));
+      const obsolete: string[] = [];
+      let attempts = 0;
+      for (let i = 0; i < 8; i++) {
+        const server = NodeHttp.createServer((_request, response) => {
+          attempts++;
+          response.writeHead(503).end();
+        });
+        yield* Effect.promise(
+          () => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)),
+        );
+        ends.push(() => {
+          server.close();
+          server.closeAllConnections();
+        });
+        obsolete.push(`127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`);
+      }
+      const machines = yield* savedMachines(learned ? [home.address] : obsolete);
+      const saved = {
+        machine: { hostname: "", key: MACHINE.digest, direct: learned ? obsolete : [home.address] },
+        appKey: generateAppKey(),
+      };
+      const first = yield* machines.open(saved);
+      if (first.type !== "open") throw new Error(first.failure);
+      expect(yield* machines.open(saved)).toEqual(first);
+      const body = yield* HttpClient.get(new URL("/once", first.httpBaseUrl)).pipe(
+        Effect.flatMap((response) => response.text),
+      );
+      expect(body).toBe("answered /once");
+      expect(home.requests).toEqual(["/once"]);
+      expect(home.invites).toEqual([]);
+      if (learned) expect(attempts).toBe(0);
+      else {
+        expect(attempts).toBeGreaterThanOrEqual(8);
+        expect(attempts).toBeLessThanOrEqual(16);
+      }
+    }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
+);
+
+it.live.each(["HTTP", "WebSocket"] as const)(
+  "reaches the legacy link when the learned %s lane fails before submission",
+  (failed) =>
+    Effect.gen(function* () {
+      setup();
+      const old = yield* Effect.promise(() => peer("direct"));
+      const home = yield* Effect.promise(() => peer("direct"));
+      const requestsArrived = Promise.withResolvers<void>();
+      const connectDirect = SealedConnection.openDirectConnection;
+      const dial = vi
+        .spyOn(SealedConnection, "openDirectConnection")
+        .mockImplementation(async (options, address, signal, current) => {
+          if (address === old.address && options.needsWebSockets) await requestsArrived.promise;
+          return connectDirect(options, address, signal, current);
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          requestsArrived.resolve();
+          dial.mockRestore();
+        }),
+      );
+      const machines = yield* savedMachines([old.address]);
+      const captured = captureGatewayListener();
+      const opening = yield* machines
+        .open({
+          machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
+          appKey: generateAppKey(),
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const pending = yield* Effect.promise(async () => {
+        const first = await old.connect();
+        requestsArrived.resolve();
+        const other = await old.connect();
+        if (failed === "HTTP") first.drop();
+        const requests = failed === "HTTP" ? await home.connect() : first;
+        requests.welcome();
+        requests.admit();
+        return other;
+      });
+      const result = yield* Fiber.join(opening);
+      if (result.type !== "open") throw new Error(result.failure);
+      yield* Effect.promise(async () => {
+        const listener = captured();
+        const port = Number(new URL(result.httpBaseUrl).port);
+        const joined = NodeEvents.EventEmitter.once(listener, "upgrade");
+        const socket = upgrade(port);
+        await joined;
+        if (failed === "WebSocket") pending.drop();
+        const sockets = await Promise.race([home.connect(), socket.message]);
+        if (typeof sockets === "string") throw new Error(sockets);
+        if (failed === "WebSocket") {
+          const joining = NodeEvents.EventEmitter.once(listener, "upgrade");
+          const cancelled = upgrade(port, "/abandoned");
+          const [, source] = await joining;
+          const ended = NodeEvents.EventEmitter.once(source, "end");
+          cancelled.cancel();
+          await ended;
+        }
+        sockets.welcome();
+        sockets.admit();
+        expect(await socket.message).toBe("direct");
+        await pending.closed;
+        if (failed === "WebSocket") expect(await read(port)).toBe("direct/read");
+      });
+      expect(home.submitted).toEqual(["CONNECT /socket"]);
+      expect(old.submitted).toEqual(failed === "WebSocket" ? ["GET /read"] : []);
+      expect(old.attempts()).toBe(2);
+      expect(home.attempts()).toBe(failed === "HTTP" ? 2 : 1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps legacy HTTP fallback when the WebSocket repeats the learned address", () =>
+  Effect.gen(function* () {
+    const learned = ["127.0.0.1:4101"];
+    const legacy = ["127.0.0.1:4102"];
+    const tried: (readonly string[])[] = [];
+    const machines = yield* savedMachines(learned, async ({ addresses }) => ({
+      port: 4103,
+      close: () => undefined,
+      open: async () => {
+        tried.push(addresses.get());
+        if (tried.length === 1) {
+          // The prewarmed WebSocket lane repeats the learned list while HTTP is still opening.
+          expect(addresses.put(learned)).toBe(false);
+          throw new SealedConnectionError("unreachable");
+        }
+      },
+    }));
+    const result = yield* machines.open({
+      machine: { hostname: "", key: MACHINE.digest, direct: legacy },
+      appKey: generateAppKey(),
+    });
+    expect(result.type).toBe("open");
+    expect(tried).toEqual([learned, legacy]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "checks a new invite even with the saved app key and keeps the working gateway on refusal",
+  () =>
+    Effect.gen(function* () {
+      const machines = yield* savedMachines();
+      const refusedInvite = "a".repeat(43);
+      const fresh = "b".repeat(43);
+      const home = yield* Effect.promise(() => machine(MACHINE, { refusedInvite }));
+      const saved = {
+        machine: { hostname: "", key: MACHINE.digest, direct: [home.address] },
+        appKey: generateAppKey(),
+      };
+      const open = Effect.fnUntraced(function* (inviteSecret?: string) {
+        const result = yield* machines.open(
+          inviteSecret === undefined ? saved : { ...saved, inviteSecret },
+        );
+        if (result.type !== "open") throw new Error(result.failure);
+        return result.httpBaseUrl;
+      });
+      const connectionId = "sealed:desk";
+      const catalog = (token: string) => ({
+        ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+        profiles: [
+          new BearerConnectionProfile({
+            connectionId,
+            environmentId: EnvironmentId.make("desk"),
+            label: "Desk",
+            httpBaseUrl: "https://sealed.invalid/",
+            wsBaseUrl: "wss://sealed.invalid/",
+            sealed: saved.machine,
+          }),
+        ],
+        credentials: [
+          {
+            connectionId,
+            credential: new BearerConnectionCredential({
+              token,
+              sealedAppKey: saved.appKey,
+            }),
+          },
+        ],
+      });
+      yield* machines.reconcile(catalog("original"), true);
+      const resumed = yield* machines.open({
+        ...saved,
+        machine: { ...saved.machine, direct: [] },
+      });
+      const original = yield* open();
+      expect(resumed).toMatchObject({ type: "open", httpBaseUrl: original });
+      const refused = yield* machines.open({ ...saved, inviteSecret: refusedInvite });
+      expect(refused.type === "failed" && refused.failure).toBe("link-invalid");
+      expect(yield* open()).toBe(original);
+
+      const replacement = yield* open(fresh);
+      expect(replacement).not.toBe(original);
+      expect(yield* open(fresh)).toBe(replacement);
+      yield* machines.reconcile(catalog("original"));
+      expect(yield* open()).toBe(original);
+      yield* machines.reconcile(catalog("paired"));
+      expect(yield* open()).toBe(replacement);
+      const before = home.hellos();
+      for (const path of ["one", "two"]) {
+        const body = yield* HttpClient.get(new URL(path, replacement)).pipe(
+          Effect.flatMap((response) => response.text),
+        );
+        expect(body).toBe(`answered /${path}`);
+      }
+      expect(home.hellos()).toBe(before);
+      expect(home.invites).toEqual([refusedInvite, fresh]);
+    }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, NodeHttpClient.layerUndici])),
+);
 
 async function directGateway() {
   const submitted = Promise.withResolvers<{
@@ -267,6 +522,22 @@ it("goes the machine's own way after the server's where that comes first, and no
   await expect(openBestWay(options, [], () => undefined, true)).rejects.toMatchObject({
     failure: "unreachable",
   });
+});
+
+it("opens a saved machine on its own address when the relay cannot be reached", async () => {
+  setup("0");
+  const home = await peer("direct");
+  const app = await client("127.0.0.1:1", false, [home.address]);
+  const opening = app.open();
+  // The saved gateway prewarms both lanes. TLS can finish in either order.
+  for (let candidate = 0; candidate < 2; candidate++) {
+    const lane = await home.connect();
+    lane.welcome();
+    lane.admit();
+  }
+  await opening;
+  expect(await app.ask()).toBe("direct/read");
+  expect(home.attempts()).toBeGreaterThan(0);
 });
 
 it("abandons an unfinished upload when the machine disconnects and allows a new request", async () => {
