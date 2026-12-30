@@ -19,6 +19,8 @@ import {
   ManagedRelaySessionError,
   managedRelaySessionAtom,
   setManagedRelaySession,
+  upsertManagedRelaySession,
+  findManagedRelaySessionForRelay,
 } from "./managedRelayState.ts";
 
 let registry = AtomRegistry.make();
@@ -84,6 +86,7 @@ function createClient(overrides?: Partial<ManagedRelay.ManagedRelayClient["Servi
     unregisterDevice: () => Effect.die("unused"),
     registerLiveActivity: () => Effect.die("unused"),
     getAgentActivitySnapshot: () => Effect.die("unused"),
+    requestCloudMachines: () => Effect.die("unused"),
     resetTokenCache: Effect.void,
     ...overrides,
   });
@@ -101,6 +104,24 @@ function clerkToken(expiresAtSeconds: number): string {
     btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
   return `${encode({ alg: "RS256" })}.${encode({ exp: expiresAtSeconds })}.c2lnbmF0dXJl`;
 }
+
+it("prefers the explicit session when device management sets a custom server as default", () => {
+  const relayUrl = "https://team.example.test";
+  setSession();
+  upsertManagedRelaySession(registry, {
+    relayUrl,
+    accountId: "team",
+    readClerkToken: async () => "opaque",
+  });
+  expect(findManagedRelaySessionForRelay(registry, relayUrl, relayUrl)?.accountId).toBe("team");
+  expect(findManagedRelaySessionForRelay(registry, undefined, relayUrl)?.accountId).toBe(
+    "account-1",
+  );
+  expect(
+    findManagedRelaySessionForRelay(registry, "https://other.example.test", relayUrl),
+  ).toBeNull();
+  resetRegistry();
+});
 
 describe("hostRequestNotice", () => {
   const first: RelayHostRequest = {

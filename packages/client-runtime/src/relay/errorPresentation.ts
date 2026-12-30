@@ -1,6 +1,7 @@
 import type { DpopFailureReason } from "@t3tools/contracts/baseSchemas";
 import {
   T3CHAT_PLAN_TUNNEL_LIMITS,
+  type RelayDeviceFailureReason,
   type RelayEnvironmentStatusResponse,
   type RelayProtectedError,
 } from "@t3tools/contracts/relay";
@@ -34,6 +35,25 @@ export function dpopFailureText(
   return [message, dpopFailureHint(reason)];
 }
 
+function deviceFailureMessage(reason: RelayDeviceFailureReason): string {
+  switch (reason) {
+    case "not_enrolled":
+      return msg("Your organization has not authorized this device. Contact your administrator.");
+    case "token_unknown":
+      return msg(
+        "The device token your organization sent to this app is not valid. Ask your administrator for a new one.",
+      );
+    case "token_expired":
+      return msg(
+        "The device token your organization sent to this app has expired. Ask your administrator for a new one.",
+      );
+    case "token_used":
+      return msg(
+        "The device token your organization sent to this app was already used, by another device or before the app was installed again. Ask your administrator for a new one.",
+      );
+  }
+}
+
 /** The relay's refusal as marked sentences, for errors that carry `i18nMessage`. */
 export function relayProtectedErrorText(error: RelayProtectedError): MarkedText {
   switch (error._tag) {
@@ -45,7 +65,9 @@ export function relayProtectedErrorText(error: RelayProtectedError): MarkedText 
         case "invalid_dpop":
           return dpopFailureText(msg("Relay rejected the DPoP proof."), error.dpopFailureReason);
         case "not_authorized":
-          return [msg("Relay rejected the authenticated request.")];
+          return error.deviceFailureReason === undefined
+            ? [msg("Relay rejected the authenticated request.")]
+            : [deviceFailureMessage(error.deviceFailureReason)];
       }
     case "RelayEnvironmentLinkProofExpiredError":
       return [msg("Relay rejected an expired environment link proof.")];

@@ -25,6 +25,15 @@ export interface ProvisionedSshEnvironment extends PreparedSshEnvironment {
 /** Stable for one signed-in session, including same-account token refreshes. */
 export interface CloudSessionIdentity {
   readonly accountId: string;
+  /** Origin of the custom T3 Connect server, or undefined for the default hosted relay. */
+  readonly relayUrl?: string;
+}
+
+export interface CloudSessionHandle {
+  /** A proof tied to this exact account. Absent for servers that do not offer renewal. */
+  readonly signIn?: Effect.Effect<Option.Option<AccountSignIn>>;
+  readonly identity: CloudSessionIdentity;
+  readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
 }
 
 /** One sign-in to the account on this device. */
@@ -44,6 +53,12 @@ export class CloudSession extends Context.Service<
     readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
     /** Without it, hosts can't renew this device's access while the relay is out. */
     readonly signIn?: Effect.Effect<Option.Option<AccountSignIn>>;
+    /** All signed-in relay sessions (hosted + custom servers). Absent in single-session tests. */
+    readonly sessions?: Effect.Effect<ReadonlyArray<CloudSessionHandle>>;
+    /** Look up the signed-in session for a specific relay origin (undefined = default hosted). */
+    readonly forRelay?: (
+      relayUrl: string | undefined,
+    ) => Effect.Effect<Option.Option<CloudSessionHandle>>;
   }
 >()("@t3tools/client-runtime/platform/capabilities/CloudSession") {}
 

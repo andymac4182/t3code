@@ -32,12 +32,18 @@ const isManagedRelayRequestFailedError = Schema.is(ManagedRelay.ManagedRelayRequ
 
 export interface ManagedRelaySession {
   readonly accountId: string;
+  /** Origin of the custom T3 Connect server, or undefined for the build's default hosted relay. */
+  readonly relayUrl?: string;
+  /** Display name of the custom server, when known. */
+  readonly serverName?: string;
   readonly readClerkToken: () => Effect.Effect<string | null, ManagedRelaySessionError>;
   readonly signIn: Effect.Effect<Option.Option<AccountSignIn>>;
 }
 
 export interface ManagedRelaySessionInput {
   readonly accountId: string;
+  readonly relayUrl?: string;
+  readonly serverName?: string;
   readonly readClerkToken: () => Promise<string | null>;
   /** `readToken` returns Clerk's plain session token, never one from the relay's JWT template. */
   readonly readSignIn?: () => {
@@ -83,6 +89,12 @@ export class ManagedRelaySessionError extends Schema.TaggedError<ManagedRelaySes
 export const managedRelaySessionAtom = Atom.make<ManagedRelaySession | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("managed-relay:session"),
+);
+
+/** All signed-in T3 Connect sessions (0-1 hosted + 0..N custom servers), hosted first. */
+const managedRelaySessionsAtom = Atom.make<ReadonlyArray<ManagedRelaySession>>([]).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("managed-relay:sessions"),
 );
 
 const managedRelaySessionControls = new WeakMap<ManagedRelaySession, ManagedRelaySessionControl>();
@@ -141,6 +153,8 @@ export function createManagedRelaySession(input: ManagedRelaySessionInput): Mana
 
   const session: ManagedRelaySession = {
     accountId: input.accountId,
+    ...(input.relayUrl !== undefined ? { relayUrl: input.relayUrl } : {}),
+    ...(input.serverName !== undefined ? { serverName: input.serverName } : {}),
     readClerkToken: Effect.fn("clientRuntime.managedRelaySession.readClerkToken")(function* () {
       for (let attempt = 0; attempt < CLERK_TOKEN_READ_ATTEMPTS; attempt += 1) {
         const nowMillis = yield* Clock.currentTimeMillis;
@@ -188,19 +202,31 @@ export function createManagedRelaySession(input: ManagedRelaySessionInput): Mana
   return session;
 }
 
-export function setManagedRelaySession(
+const sessionSlotKey = (relayUrl: string | undefined): string => relayUrl ?? "";
+
+function syncPrimarySession(
   registry: AtomRegistry.AtomRegistry,
-  input: ManagedRelaySessionInput | null,
+  sessions: ReadonlyArray<ManagedRelaySession>,
 ): void {
-  const current = registry.get(managedRelaySessionAtom);
-  if (input === null) {
-    if (current !== null) {
-      registry.set(managedRelaySessionAtom, null);
-    }
-    return;
+  const nextPrimary = sessions[0] ?? null;
+  if (registry.get(managedRelaySessionAtom) !== nextPrimary) {
+    registry.set(managedRelaySessionAtom, nextPrimary);
   }
-  if (current?.accountId === input.accountId) {
-    const control = managedRelaySessionControls.get(current);
+}
+
+export function upsertManagedRelaySession(
+  registry: AtomRegistry.AtomRegistry,
+  input: ManagedRelaySessionInput,
+): void {
+  const key = sessionSlotKey(input.relayUrl);
+  const current = registry.get(managedRelaySessionsAtom);
+  const existing = current.find((session) => sessionSlotKey(session.relayUrl) === key);
+  if (
+    existing &&
+    existing.accountId === input.accountId &&
+    existing.serverName === input.serverName
+  ) {
+    const control = managedRelaySessionControls.get(existing);
     if (control) {
       // Clerk can replace its token reader during routine same-account refreshes.
       // Keep the session stable so those refreshes do not invalidate queries or reconnect leases.
@@ -208,14 +234,75 @@ export function setManagedRelaySession(
       return;
     }
   }
-  registry.set(managedRelaySessionAtom, createManagedRelaySession(input));
+  const created = createManagedRelaySession(input);
+  const next = existing
+    ? current.map((session) => (sessionSlotKey(session.relayUrl) === key ? created : session))
+    : key === ""
+      ? [created, ...current]
+      : [...current, created];
+  registry.set(managedRelaySessionsAtom, next);
+  syncPrimarySession(registry, next);
+}
+
+function removeManagedRelaySession(registry: AtomRegistry.AtomRegistry, relayUrl?: string): void {
+  const key = sessionSlotKey(relayUrl);
+  const current = registry.get(managedRelaySessionsAtom);
+  const next = current.filter((session) => sessionSlotKey(session.relayUrl) !== key);
+  if (next.length !== current.length) {
+    registry.set(managedRelaySessionsAtom, next);
+  }
+  syncPrimarySession(registry, next);
+}
+
+export function setManagedRelaySession(
+  registry: AtomRegistry.AtomRegistry,
+  input: ManagedRelaySessionInput | null,
+): void {
+  if (input === null) {
+    removeManagedRelaySession(registry, undefined);
+    return;
+  }
+  upsertManagedRelaySession(registry, input);
+}
+
+function findManagedRelaySession(
+  registry: AtomRegistry.AtomRegistry,
+  accountId: string,
+): ManagedRelaySession | null {
+  const found = registry
+    .get(managedRelaySessionsAtom)
+    .find((session) => session.accountId === accountId);
+  if (found) return found;
+  const primary = registry.get(managedRelaySessionAtom);
+  return primary?.accountId === accountId ? primary : null;
+}
+
+export function findManagedRelaySessionForRelay(
+  registry: AtomRegistry.AtomRegistry,
+  relayUrl: string | undefined,
+  hostedRelayUrl?: string | null,
+): ManagedRelaySession | null {
+  const sessions = registry.get(managedRelaySessionsAtom);
+  const primary = registry.get(managedRelaySessionAtom);
+  const find = (url: string | undefined) =>
+    sessions.find((session) => session.relayUrl === url) ??
+    (primary?.relayUrl === url ? primary : null);
+  // Device management can make a custom server the configured default.
+  return (
+    find(relayUrl) ??
+    (relayUrl !== undefined && relayUrl === hostedRelayUrl ? find(undefined) : null)
+  );
 }
 
 export function managedRelayAccountChanges(
   registry: AtomRegistry.AtomRegistry,
 ): Stream.Stream<string | null> {
-  return AtomRegistry.toStream(registry, managedRelaySessionAtom).pipe(
-    Stream.map((session) => session?.accountId ?? null),
+  return AtomRegistry.toStream(registry, managedRelaySessionsAtom).pipe(
+    Stream.map((sessions) =>
+      sessions.length > 0
+        ? sessions.map((session) => session.accountId).join("\0")
+        : (registry.get(managedRelaySessionAtom)?.accountId ?? null),
+    ),
     Stream.changes,
     Stream.drop(1),
   );
@@ -239,19 +326,23 @@ const SIGN_IN_BEFORE = {
   deregister: msg("Sign in to T3 Connect before deregistering an environment."),
   "link-t3chat": msg("Sign in to T3 Connect before linking T3 Chat."),
   "unlink-t3chat": msg("Sign in to T3 Connect before unlinking T3 Chat."),
+  "use-cloud-machines": msg("Sign in to T3 Connect before using cloud machines."),
   "decide-host-request": msg("Sign in to T3 Connect before adding or rejecting a machine."),
 };
 
-function requireSessionClerkToken(
+function requireSessionForAccount(
   registry: AtomRegistry.AtomRegistry,
   accountId: string,
   action: keyof typeof SIGN_IN_BEFORE,
-): Effect.Effect<string, ManagedRelaySessionError> {
-  const session = registry.get(managedRelaySessionAtom);
-  if (!session || session.accountId !== accountId) {
+): Effect.Effect<
+  { readonly session: ManagedRelaySession; readonly clerkToken: string },
+  ManagedRelaySessionError
+> {
+  const session = findManagedRelaySession(registry, accountId);
+  if (!session) {
     return Effect.fail(new ManagedRelaySessionError(translatableMessage(SIGN_IN_BEFORE[action])));
   }
-  return readSessionClerkToken(session);
+  return readSessionClerkToken(session).pipe(Effect.map((clerkToken) => ({ session, clerkToken })));
 }
 
 /** Removes the link the user saw, never one the machine made since then. */
@@ -265,10 +356,20 @@ export const deregisterManagedRelayEnvironment = Effect.fn(
     readonly linkedAt: string;
   },
 ) {
-  const { accountId, ...link } = input;
-  const clerkToken = yield* requireSessionClerkToken(registry, accountId, "deregister");
-  const relay = yield* ManagedRelay.ManagedRelayClient;
-  const { ok } = yield* relay.unlinkEnvironment({ clerkToken, ...link });
+  const { session, clerkToken } = yield* requireSessionForAccount(
+    registry,
+    input.accountId,
+    "deregister",
+  );
+  const relay = yield* ManagedRelay.resolveManagedRelayClient(
+    yield* ManagedRelay.ManagedRelayClient,
+    session.relayUrl,
+  );
+  const { ok } = yield* relay.unlinkEnvironment({
+    clerkToken,
+    environmentId: input.environmentId,
+    linkedAt: input.linkedAt,
+  });
   if (!ok) {
     return yield* new ManagedRelaySessionError(
       translatableMessage(
@@ -282,15 +383,29 @@ export const deregisterManagedRelayEnvironment = Effect.fn(
 export const createManagedRelayT3ChatLinkRequest = Effect.fn(
   "clientRuntime.managedRelaySession.createT3ChatLinkRequest",
 )(function* (registry: AtomRegistry.AtomRegistry, input: { readonly accountId: string }) {
-  const clerkToken = yield* requireSessionClerkToken(registry, input.accountId, "link-t3chat");
-  const relay = yield* ManagedRelay.ManagedRelayClient;
+  const { session, clerkToken } = yield* requireSessionForAccount(
+    registry,
+    input.accountId,
+    "link-t3chat",
+  );
+  const relay = yield* ManagedRelay.resolveManagedRelayClient(
+    yield* ManagedRelay.ManagedRelayClient,
+    session.relayUrl,
+  );
   return (yield* relay.createT3ChatLinkRequest({ clerkToken })).url;
 });
 
 export const unlinkManagedRelayT3Chat = Effect.fn("clientRuntime.managedRelaySession.unlinkT3Chat")(
   function* (registry: AtomRegistry.AtomRegistry, input: { readonly accountId: string }) {
-    const clerkToken = yield* requireSessionClerkToken(registry, input.accountId, "unlink-t3chat");
-    const relay = yield* ManagedRelay.ManagedRelayClient;
+    const { session, clerkToken } = yield* requireSessionForAccount(
+      registry,
+      input.accountId,
+      "unlink-t3chat",
+    );
+    const relay = yield* ManagedRelay.resolveManagedRelayClient(
+      yield* ManagedRelay.ManagedRelayClient,
+      session.relayUrl,
+    );
     yield* relay.unlinkT3Chat({ clerkToken });
   },
 );
@@ -314,19 +429,25 @@ export function hostRequestObservedLabel(request: RelayHostRequest): string | nu
   return [place, observed.asOrganization].filter(Boolean).join(" · ") || null;
 }
 
-function requireClerkToken(
+function requireSessionFromContext(
   get: Atom.AtomContext,
   accountId: string,
-): Effect.Effect<string, ManagedRelaySessionError> {
-  const session = get(managedRelaySessionAtom);
-  if (!session || session.accountId !== accountId) {
+): Effect.Effect<
+  { readonly session: ManagedRelaySession; readonly clerkToken: string },
+  ManagedRelaySessionError
+> {
+  const sessions = get(managedRelaySessionsAtom);
+  const found = sessions.find((session) => session.accountId === accountId);
+  const primary = found ?? get(managedRelaySessionAtom);
+  const session = primary && primary.accountId === accountId ? primary : null;
+  if (!session) {
     return Effect.fail(
       new ManagedRelaySessionError(
         translatableMessage(msg("Sign in to T3 Connect before loading relay data.")),
       ),
     );
   }
-  return readSessionClerkToken(session);
+  return readSessionClerkToken(session).pipe(Effect.map((clerkToken) => ({ session, clerkToken })));
 }
 
 function describeManagedRelayFailure(cause: Cause.Cause<unknown>): {
@@ -413,11 +534,14 @@ export function createManagedRelayQueryManager(
       .atom((get) =>
         Effect.gen(function* () {
           const base = { operation: "environments" as const, accountId };
-          const clerkToken = yield* observe(
+          const { session, clerkToken } = yield* observe(
             { ...base, stage: "clerk-token" },
-            requireClerkToken(get, accountId),
+            requireSessionFromContext(get, accountId),
           );
-          const relay = yield* ManagedRelay.ManagedRelayClient;
+          const relay = yield* ManagedRelay.resolveManagedRelayClient(
+            yield* ManagedRelay.ManagedRelayClient,
+            session.relayUrl,
+          );
           return yield* observe(
             { ...base, stage: "relay-request" },
             relay.listEnvironments({ clerkToken }),
@@ -436,11 +560,14 @@ export function createManagedRelayQueryManager(
       .atom((get) =>
         Effect.gen(function* () {
           const base = { operation: "devices" as const, accountId };
-          const clerkToken = yield* observe(
+          const { session, clerkToken } = yield* observe(
             { ...base, stage: "clerk-token" },
-            requireClerkToken(get, accountId),
+            requireSessionFromContext(get, accountId),
           );
-          const relay = yield* ManagedRelay.ManagedRelayClient;
+          const relay = yield* ManagedRelay.resolveManagedRelayClient(
+            yield* ManagedRelay.ManagedRelayClient,
+            session.relayUrl,
+          );
           return yield* observe(
             { ...base, stage: "relay-request" },
             relay.listDevices({ clerkToken }),
@@ -459,11 +586,14 @@ export function createManagedRelayQueryManager(
       .atom((get) =>
         Effect.gen(function* () {
           const base = { operation: "t3chat-link" as const, accountId };
-          const clerkToken = yield* observe(
+          const { session, clerkToken } = yield* observe(
             { ...base, stage: "clerk-token" },
-            requireClerkToken(get, accountId),
+            requireSessionFromContext(get, accountId),
           );
-          const relay = yield* ManagedRelay.ManagedRelayClient;
+          const relay = yield* ManagedRelay.resolveManagedRelayClient(
+            yield* ManagedRelay.ManagedRelayClient,
+            session.relayUrl,
+          );
           return yield* observe(
             { ...base, stage: "relay-request" },
             relay.getT3ChatLink({ clerkToken }),
@@ -486,11 +616,14 @@ export function createManagedRelayQueryManager(
       .atom((get) =>
         Effect.gen(function* () {
           const base = { operation: "host-requests" as const, accountId };
-          const clerkToken = yield* observe(
+          const { session, clerkToken } = yield* observe(
             { ...base, stage: "clerk-token" },
-            requireClerkToken(get, accountId),
+            requireSessionFromContext(get, accountId),
           );
-          const relay = yield* ManagedRelay.ManagedRelayClient;
+          const relay = yield* ManagedRelay.resolveManagedRelayClient(
+            yield* ManagedRelay.ManagedRelayClient,
+            session.relayUrl,
+          );
           const requests = yield* observe(
             { ...base, stage: "relay-request" },
             relay.listHostRequests({ clerkToken }),
@@ -536,12 +669,15 @@ export function createManagedRelayQueryManager(
         readonly decision: HostRequestDecision;
       },
     ) {
-      const clerkToken = yield* requireSessionClerkToken(
+      const { session, clerkToken } = yield* requireSessionForAccount(
         registry,
         input.accountId,
         "decide-host-request",
       );
-      const relay = yield* ManagedRelay.ManagedRelayClient;
+      const relay = yield* ManagedRelay.resolveManagedRelayClient(
+        yield* ManagedRelay.ManagedRelayClient,
+        session.relayUrl,
+      );
       const { requestId, hostKeyThumbprint } = input.request;
       if (input.decision === "approve") {
         yield* relay.approveHostRequest({ clerkToken, requestId, hostKeyThumbprint });
