@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as HttpClient from "effect/http/HttpClient";
 
 import {
@@ -146,6 +147,10 @@ function differentMachineError(label: string) {
   });
 }
 
+const newRegistrationId = SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+  Effect.provide(SecureRandom.layerWebCrypto),
+);
+
 const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
 )(function* (input: PairingConnectionInput) {
@@ -199,6 +204,7 @@ const preparePairingRegistration = Effect.fn(
           .pipe(Effect.option)
       : Option.none<string>();
   if (Option.isSome(dpopProof)) {
+    const registrationId = yield* newRegistrationId;
     const access = yield* exchangeRemoteDpopAccessToken({
       httpBaseUrl: target.httpBaseUrl,
       credential: target.credential,
@@ -215,6 +221,7 @@ const preparePairingRegistration = Effect.fn(
     return new BearerConnectionRegistration({
       ...route,
       credential: new DpopConnectionCredential({
+        registrationId,
         accessToken: access.access_token,
         expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
       }),

@@ -1,3 +1,7 @@
+import {
+  SEALED_ROUTE_OPEN_TIMEOUT_MS,
+  SEALED_ROUTE_PROBE_TIMEOUT_MS,
+} from "@t3tools/shared/remote";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
@@ -64,6 +68,10 @@ const APPROVAL_PENDING_FAST_RETRIES = 150;
 // answer, and that is not a reason to drop a working connection.
 const CONNECTION_ESTABLISHMENT_TIMEOUT = "15 seconds";
 const establishmentTimeout = Duration.fromInputUnsafe(CONNECTION_ESTABLISHMENT_TIMEOUT);
+const routeSetupTimeout = (route: ConnectionRoute) =>
+  connectionRouteKind(route) === "sealed"
+    ? Duration.millis(SEALED_ROUTE_OPEN_TIMEOUT_MS)
+    : establishmentTimeout;
 const synchronizationTimeout = Duration.fromInputUnsafe("75 seconds");
 const CONNECTION_PROBE_TIMEOUT = "15 seconds";
 const QUICK_CONNECTION_PROBE_TIMEOUT = "3 seconds";
@@ -1151,9 +1159,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const upgradeTo = (lease: ConnectedLease, routeId: string) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        const entry = yield* Ref.get(currentEntry);
+        const route = connectionRoutes(entry).find(
+          (candidate) => connectionRouteId(candidate.target) === routeId,
+        );
+        const setup = route === undefined ? establishmentTimeout : routeSetupTimeout(route);
         const dial = yield* connectBeside(
           lease,
-          yield* Ref.get(currentEntry),
+          entry,
           { onlyRouteId: routeId },
           () => Effect.void,
         ).pipe(
@@ -1167,7 +1180,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         );
         yield* restore(
           Effect.raceFirst(Fiber.await(dial), leaseEnded).pipe(
-            Effect.timeoutOption(Duration.sum(establishmentTimeout, synchronizationTimeout)),
+            Effect.timeoutOption(Duration.sum(setup, synchronizationTimeout)),
           ),
         ).pipe(Effect.onInterrupt(() => closeReplacement(dial)));
         const live = yield* isLiveLease(lease);
@@ -1291,20 +1304,24 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     next: ConnectedLeaseSignal,
     routeKind: ConnectionRouteKind | undefined,
   ): Duration.Input | undefined => {
+    const quick =
+      routeKind === "sealed" ? SEALED_ROUTE_PROBE_TIMEOUT_MS : QUICK_CONNECTION_PROBE_TIMEOUT;
+    const normal =
+      routeKind === "sealed" ? SEALED_ROUTE_PROBE_TIMEOUT_MS : CONNECTION_PROBE_TIMEOUT;
     switch (next._tag) {
       case "RetryRequested":
-        return QUICK_CONNECTION_PROBE_TIMEOUT;
+        return quick;
       case "NetworkChanged":
-        return next.network === "offline" ? QUICK_CONNECTION_PROBE_TIMEOUT : undefined;
+        return next.network === "offline" ? quick : undefined;
       case "Wakeup":
         if (next.reason === "application-active") {
-          return CONNECTION_PROBE_TIMEOUT;
+          return normal;
         }
         // After a long suspension the data on screen is stale, so a slow
         // answer reconnects as quickly as a missing one, even on a remote
         // route where a reconnect takes longer than the wait it replaces.
         if (next.reason === "application-active-long") {
-          return LONG_RESUME_PROBE_TIMEOUT;
+          return routeKind === "sealed" ? normal : LONG_RESUME_PROBE_TIMEOUT;
         }
         if (next.reason !== "application-active-probe" && next.reason !== "network-changed") {
           return undefined;
@@ -1312,11 +1329,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         // Only loopback and LAN answer within 3 seconds reliably. A tailnet
         // over DERP, a VPN, or the relay can spike past it on a live socket;
         // a dead one is still caught early by the silent socket check.
-        return answersQuickly(routeKind)
-          ? QUICK_CONNECTION_PROBE_TIMEOUT
-          : CONNECTION_PROBE_TIMEOUT;
+        return answersQuickly(routeKind) ? quick : normal;
       case "RequestUnanswered":
-        return CONNECTION_PROBE_TIMEOUT;
+        return normal;
       case "ConnectRequested":
       case "DisconnectRequested":
       case "BetterRouteAvailable":
@@ -1454,7 +1469,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       // The web and desktop foreground probe allows a busy host 15 seconds,
       // and a busy host can answer a fresh request before a queued probe.
       const armSilentSocketCheck = Effect.fnUntraced(function* (signal: ConnectedLeaseSignal) {
-        if (isForegroundProbe(signal)) return;
+        // The sealed gateway can compare a missed heartbeat with the carrier RTT.
+        // HTTP and WebSocket use separate carriers and are not reliable probes of each other.
+        if (routeKind === "sealed" || isForegroundProbe(signal)) return;
         if (silentSocket !== undefined) {
           recheck = true;
           return;
@@ -1465,7 +1482,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       let replacementDue: Fiber.Fiber<void> | undefined;
       const armReplacement = Effect.fnUntraced(function* (signal: ConnectedLeaseSignal) {
         if (replacement !== undefined || replacementDue !== undefined) return;
-        if (!isResume(signal)) return;
+        if (routeKind === "sealed" || !isResume(signal)) return;
         replacementDue = yield* Effect.forkChild(Effect.sleep(RESUME_REPLACEMENT_AFTER));
       });
       yield* armReplacement(next);
@@ -1652,7 +1669,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       // a route that fails late does not eat the next route's time.
       Effect.gen(function* () {
         const routes = connectionRoutes(yield* Ref.get(currentEntry));
-        const setup = Duration.toNanosUnsafe(Duration.times(establishmentTimeout, routes.length));
+        const setup = routes.reduce(
+          (sum, route) => sum + Duration.toNanosUnsafe(routeSetupTimeout(route)),
+          0n,
+        );
         // The desktop bounds SSH preparation, which may download a server
         // release, so for SSH-only entries the clock stops while preparing.
         const pausesWhilePreparing = routes.every((route) => connectionRouteKind(route) === "ssh");

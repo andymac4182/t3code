@@ -15,6 +15,7 @@ import type * as HttpMethod from "effect/http/HttpMethod";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection, PreparedHttpAuthorization } from "../connection/model.ts";
+import { relayForTarget } from "../connection/routes.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -263,6 +264,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
           const current = yield* remote.value
             .authorizeDpopHttp({
               expectedEnvironmentId: input.prepared.environmentId,
+              ...relayForTarget(input.prepared.target),
               ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
               ...(input.prepared.target._tag === "RelayConnectionTarget"
                 ? {}

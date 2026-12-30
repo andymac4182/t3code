@@ -15,6 +15,10 @@ import {
 import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@t3tools/contracts/settings";
 import { KEYBINDINGS_DEFAULTS_DIGEST } from "@t3tools/shared/keybindings";
 import {
+  SEALED_ROUTE_OPEN_TIMEOUT_MS,
+  SEALED_ROUTE_PROBE_TIMEOUT_MS,
+} from "@t3tools/shared/remote";
+import {
   DEFAULT_SOCKET_ACK_WINDOW,
   joinSocketFrameParts,
   SOCKET_ACK_WINDOW_QUERY_PARAM,
@@ -63,6 +67,7 @@ import {
   type ServerConfigProjection,
   withoutEnvironmentThemes,
 } from "../state/serverConfigProjection.ts";
+import { isSealedTarget } from "../connection/routes.ts";
 import { environmentMismatchError } from "../connection/errors.ts";
 import { recordServerClock } from "../clock.ts";
 import * as Persistence from "../platform/persistence.ts";
@@ -90,6 +95,7 @@ function withIdleOnlyClientPings(
   options: {
     readonly pingInterval: Duration.Duration;
     readonly pingTimeout: Duration.Duration;
+    readonly sealed?: boolean;
     readonly onPingTimeout: (silence: Duration.Duration) => void;
     readonly pingCohort: PingCohort;
   },
@@ -113,7 +119,9 @@ function withIdleOnlyClientPings(
       type PullError = Effect.Error<typeof reader.pull>;
       let lastInboundNanos = clock.monotonicTimeNanosUnsafe();
       // Until a socket delivers its first frame, a longer timeout would only hold up the next route.
-      let silenceLimit = Duration.min(options.pingTimeout, Duration.fromInputUnsafe(PING_TIMEOUT));
+      let silenceLimit = options.sealed
+        ? options.pingTimeout
+        : Duration.min(options.pingTimeout, Duration.fromInputUnsafe(PING_TIMEOUT));
       let firstPingSentNanos: bigint | undefined;
       let lastPingSentNanos: bigint | undefined;
       let closed = false;
@@ -504,7 +512,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     options.pingInterval === undefined
       ? DEFAULT_PING_INTERVAL
       : Duration.fromInputUnsafe(options.pingInterval);
-  const pingTimeout = Duration.fromInputUnsafe(options.pingTimeout ?? PING_TIMEOUT);
+  const defaultPingTimeout = Duration.fromInputUnsafe(options.pingTimeout ?? PING_TIMEOUT);
   const pingCohort: PingCohort = new Set();
   const withoutDeltaOptions = (
     input: ServerConfigSubscriptionInput,
@@ -519,6 +527,11 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   };
 
   const connect = Effect.fnUntraced(function* (connection: PreparedConnection) {
+    const sealed = isSealedTarget(connection.target);
+    const pingTimeout = sealed
+      ? Duration.millis(SEALED_ROUTE_PROBE_TIMEOUT_MS)
+      : defaultPingTimeout;
+    const openTimeout = sealed ? SEALED_ROUTE_OPEN_TIMEOUT_MS : SOCKET_OPEN_TIMEOUT;
     const serverConfigInput = serverConfigInputFor(connection.target);
     const sessionWireSubscriptionInput = normalizedSubscriptionInput(serverConfigInput);
     const cachedConfigFiber = Option.isSome(cacheStore)
@@ -596,6 +609,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         return withIdleOnlyClientPings(socket, clock, {
           pingInterval,
           pingTimeout,
+          sealed,
           onPingTimeout: (silence) => {
             pingTimedOutAfter = silence;
           },
@@ -605,7 +619,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     ).pipe(
       Layer.provide(
         Socket.layerWebSocket(socketUrl.toString(), {
-          openTimeout: SOCKET_OPEN_TIMEOUT,
+          openTimeout,
           ...(connection.socketHeaders ? { headers: connection.socketHeaders } : {}),
         }),
       ),

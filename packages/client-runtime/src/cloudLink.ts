@@ -11,9 +11,10 @@ import {
   EnvironmentCloudEndpointUnavailableError,
   type EnvironmentCloudLinkStateResult,
 } from "@t3tools/contracts/environmentHttp";
-import type {
-  RelayEnvironmentLinkResponse,
-  RelayManagedEndpointProviderKind,
+import {
+  isManagedTunnelProvider,
+  type RelayEnvironmentLinkResponse,
+  type RelayManagedEndpointProviderKind,
 } from "@t3tools/contracts/relay";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
@@ -172,7 +173,7 @@ const MANAGED_ENDPOINT_PROVIDER_KIND =
 function ensureLinkedEnvironmentMatches(
   input: {
     readonly expectedEnvironmentId: string;
-    readonly expectedProviderKind: RelayManagedEndpointProviderKind;
+    readonly managedTunnel: boolean;
     readonly link: RelayEnvironmentLinkResponse;
   },
   m: M,
@@ -182,7 +183,7 @@ function ensureLinkedEnvironmentMatches(
       message: m(msg("Relay returned credentials for a different environment.")),
     });
   }
-  if (input.link.endpoint.providerKind !== input.expectedProviderKind) {
+  if (isManagedTunnelProvider(input.link.endpoint.providerKind) !== input.managedTunnel) {
     return new CloudEnvironmentLinkError({
       message: m(msg("Relay returned credentials for a different endpoint provider.")),
     });
@@ -303,7 +304,10 @@ export const unlinkEnvironmentFromCloud = Effect.fn("linkEnvironment.unlinkEnvir
       : local;
 
     if (relayUrl && input.clerkToken) {
-      const relayClient = yield* ManagedRelay.ManagedRelayClient;
+      const relayClient = yield* ManagedRelay.resolveManagedRelayClient(
+        yield* ManagedRelay.ManagedRelayClient,
+        relayUrl,
+      );
       yield* relayClient
         .unlinkEnvironment({
           clerkToken: input.clerkToken,
@@ -347,7 +351,10 @@ const linkEnvironmentToCloud = Effect.fn("linkEnvironment.linkEnvironmentToCloud
   const providerKind = managedTunnelsEnabled
     ? MANAGED_ENDPOINT_PROVIDER_KIND
     : PUBLISH_ONLY_PROVIDER_KIND;
-  const relayClient = yield* ManagedRelay.ManagedRelayClient;
+  const relayClient = yield* ManagedRelay.resolveManagedRelayClient(
+    yield* ManagedRelay.ManagedRelayClient,
+    relayUrl,
+  );
   // The environment only signs a proof for the loopback origin this request reaches it on.
   const endpoint = yield* preparedEndpoint(input.target, m);
   if (managedTunnelsEnabled) {
@@ -414,7 +421,7 @@ const linkEnvironmentToCloud = Effect.fn("linkEnvironment.linkEnvironmentToCloud
   yield* ensureLinkedEnvironmentMatches(
     {
       expectedEnvironmentId: input.target.environmentId,
-      expectedProviderKind: providerKind,
+      managedTunnel: managedTunnelsEnabled,
       link,
     },
     m,
@@ -434,6 +441,7 @@ const linkEnvironmentToCloud = Effect.fn("linkEnvironment.linkEnvironmentToCloud
             cloudUserId: link.cloudUserId,
             environmentCredential: link.environmentCredential,
             cloudMintPublicKey: link.cloudMintPublicKey,
+            endpoint: link.endpoint,
             endpointRuntime: link.endpointRuntime,
           },
         }),

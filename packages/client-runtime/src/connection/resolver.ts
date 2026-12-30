@@ -2,6 +2,7 @@ import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { sealedMachineAddress } from "@t3tools/shared/remote";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -47,7 +48,7 @@ import {
   appendOrchestrationProtocol,
   orchestrationProtocolCompatibilityError,
 } from "./compatibility.ts";
-import { credentialConnectionId } from "./routes.ts";
+import { credentialConnectionId, isSealedTarget, relayForTarget } from "./routes.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 export class ConnectionResolver extends Context.Service<
@@ -113,6 +114,8 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const pairingDenial = yield* ClientCapabilities.DirectPairingDenial;
+  const sealed = yield* ClientCapabilities.SealedMachineGateway;
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -138,36 +141,63 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
     if (profile.authorization === "t3-connect") {
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
+        ...relayForTarget(target),
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
       });
       return { ...authorized, target } satisfies PreparedConnection;
     }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
-          onSome: Effect.succeed,
-        }),
-      ),
-    );
+    if (pairingDenial !== null) {
+      return yield* new ConnectionBlockedError({
+        reason: "permission",
+        ...translatableDetail(...pairingDenial),
+      });
+    }
+    const credential = yield* credentials
+      .get(credentialConnectionId(target.connectionId), profile.sealed?.key)
+      .pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
+            onSome: Effect.succeed,
+          }),
+        ),
+      );
+    if (isSealedTarget(target) !== (profile.sealed !== undefined)) {
+      return yield* profileMissingError(target.connectionId);
+    }
+    let endpoint: { readonly httpBaseUrl: string; readonly wsBaseUrl: string } = profile;
+    if (profile.sealed !== undefined) {
+      if (credential.sealedAppKey === undefined) {
+        return yield* credentialMissingError(target.connectionId);
+      }
+      endpoint = yield* sealed.open({ machine: profile.sealed, appKey: credential.sealedAppKey });
+    }
+    const direct = {
+      expectedEnvironmentId: target.environmentId,
+      httpBaseUrl: endpoint.httpBaseUrl,
+      wsBaseUrl: endpoint.wsBaseUrl,
+      ...(profile.sealed === undefined ? {} : { sealedMachineKey: profile.sealed.key }),
+    };
     const authorized =
       credential._tag === "DpopConnectionCredential"
         ? yield* remote.authorizeDirectDpop({
-            expectedEnvironmentId: target.environmentId,
+            ...direct,
             connectionId: credentialConnectionId(target.connectionId),
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
+            ...(credential.registrationId === undefined
+              ? {}
+              : { registrationId: credential.registrationId }),
           })
         : yield* remote.authorizeBearer({
-            expectedEnvironmentId: target.environmentId,
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
+            ...direct,
             bearerToken: credential.token,
             connectionMethod: "direct",
           });
     return {
       ...authorized,
       target,
+      ...(profile.sealed === undefined
+        ? {}
+        : { sealedAddress: sealedMachineAddress(profile.sealed) }),
     } satisfies PreparedConnection;
   });
 });
@@ -179,6 +209,7 @@ const makeRelayBroker = Effect.fn("clientRuntime.connection.broker.makeRelay")(f
     function* (target: RelayConnectionTarget) {
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
+        ...(target.relayUrl !== undefined ? { relayUrl: target.relayUrl } : {}),
       });
       return {
         ...authorized,

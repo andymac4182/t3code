@@ -11,6 +11,8 @@ const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "w
 
 /** A sealed route includes both the desktop gateway dial and the app's HTTP/RPC setup. */
 export const SEALED_GATEWAY_OPEN_TIMEOUT_MS = 120_000;
+export const SEALED_ROUTE_OPEN_TIMEOUT_MS = SEALED_GATEWAY_OPEN_TIMEOUT_MS + 60_000;
+export const SEALED_ROUTE_PROBE_TIMEOUT_MS = 75_000;
 
 type RelayHeaders = Readonly<Record<string, string | readonly string[] | undefined>>;
 

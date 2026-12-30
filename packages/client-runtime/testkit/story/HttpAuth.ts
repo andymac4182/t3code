@@ -704,9 +704,14 @@ export const HttpAuth = {
         if (auth?._tag !== "Dpop" || auth.directConnection === undefined) {
           throw new Error(`Expected direct DPoP connection for '${host.environmentId}'`);
         }
+        const { connectionId } = auth.directConnection;
+        const stored = state.storage.credentials.get(connectionId);
+        if (stored?._tag !== "DpopConnectionCredential") {
+          throw new Error(`Expected saved DPoP credential for '${host.environmentId}'`);
+        }
         state.storage.credentials.set(
-          auth.directConnection.connectionId,
-          new DpopConnectionCredential({ accessToken: auth.accessToken, expiresAtEpochMs: 0 }),
+          connectionId,
+          new DpopConnectionCredential({ ...stored, expiresAtEpochMs: 0 }),
         );
       }),
     ),
