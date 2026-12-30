@@ -164,6 +164,12 @@ export class ServerSecretStore extends Context.Service<
   }
 >()("t3/auth/ServerSecretStore") {}
 
+// Some names carry text from outside the server; one with a separator would leave the directory.
+export const secretFileName = (name: string): Effect.Effect<string, SecretStoreNameError> =>
+  /[/\\\0]/.test(name)
+    ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
+    : Effect.succeed(`${name}.bin`);
+
 /** @public */
 export const make = Effect.gen(function* () {
   const crypto = yield* SecureRandom.SecureRandom;
@@ -182,11 +188,8 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // Some names carry text from outside the server; one with a separator would leave the directory.
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
-    /[/\\\0]/.test(name)
-      ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
-      : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+    secretFileName(name).pipe(Effect.map((file) => path.join(serverConfig.secretsDir, file)));
   const emptySecretRepair = yield* Semaphore.make(1);
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
