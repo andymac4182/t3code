@@ -220,7 +220,6 @@ export function AccessSettingsSection() {
   );
 }
 
-/** On its own, because a build without T3 Connect has no account provider to ask. */
 function SignInButton() {
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
   return (

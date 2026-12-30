@@ -15,6 +15,26 @@ On Linux, **Keep running in tray** needs a desktop with a system tray. Without o
 
 While T3 Code is hidden in the tray, it can still notify you when a thread finishes or needs you. If notifications are off, choose **Turn on notifications** next to the setting.
 
+### Pair a desktop with end-to-end encryption
+
+Encrypted pairing is experimental and off by default. It requires a desktop app and a T3 Code host that support it. Signing in to Connect alone does not encrypt your connection end to end.
+
+The desktop and the T3 Code service verify each other's keys. A private connection goes straight to the service. Hosted T3 Connect and compatible custom relays can carry the same encrypted connection. A relay can see connection metadata such as timing and traffic volume. The pairing keys stay with the desktop and host.
+
+1. On the host, run `t3 connect encryption set on`. This keeps ordinary connections available and requires approval for new Connect devices.
+2. Run `t3 connect encryption link` on the host. If an older tunnel has no saved public address, use `t3 connect encryption link --host <tunnel-hostname>`. Share the link privately. It admits one device and expires in ten minutes.
+3. Choose **Add environment** on the other desktop and paste the link. Run `t3 connect encryption devices` on the host to check the paired device.
+
+To require encrypted connections, run `t3 connect encryption set only`. **This disconnects browsers, phones and older apps that lack encrypted pairing.** Keep the host CLI available to issue links and change the setting. To revoke a desktop's key, run `t3 connect encryption remove <id>` with the ID from `devices`. Remove its ordinary access separately if you granted it any.
+
+#### Direct connections
+
+For direct access alone, pair on your private network. You can do this without signing in to Connect. By default the host listens on `0.0.0.0:7443` while encryption is enabled. On shared networks, limit the listener to a trusted interface with `t3 connect encryption listen <ip>:<port>`, or use `t3 connect encryption listen off`.
+
+For automatic failover, include both a private address and a working tunnel in the pairing link. The desktop tries direct access first, uses the tunnel when necessary and returns to a verified private address when it recovers. A connection can be interrupted during the switch. Check whether an upload or command finished before repeating it.
+
+To open the direct listener on demand, use `t3 connect encryption listen ask`. This needs a working tunnel for the initial request. Start the desktop app with `T3CODE_SEALED_DIRECT_ON_REQUEST=0` to stop it asking. Run `t3 connect encryption set off` on the host to disable encrypted pairing.
+
 ### Add a machine without signing in on it
 
 On the machine you want to add, run this command with a verified email address on your T3 account. Check the address carefully. Whoever owns it can approve the request and control this machine.
