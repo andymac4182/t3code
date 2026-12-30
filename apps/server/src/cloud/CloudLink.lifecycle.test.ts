@@ -97,11 +97,22 @@ describe("consumeCloudReplayGuards", () => {
   );
 });
 
+const CLI_TEST_ENV = {
+  T3CODE_RELAY_URL: "https://relay.example.test",
+  T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==",
+  T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_client_test",
+};
+
 describe("releaseManagedTunnelOnShutdown", () => {
   const cliToken: CliTokenManager.PersistedToken = {
     accessToken: "cli-access-token",
     refreshToken: "cli-refresh-token",
     expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+    scope: {
+      relayUrl: CLI_TEST_ENV.T3CODE_RELAY_URL,
+      tokenEndpoint: "https://clerk.example.test/oauth/token",
+      clientId: CLI_TEST_ENV.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID,
+    },
   };
 
   function makeMemorySecretStore(initial: Iterable<readonly [string, string]> = []) {
@@ -222,9 +233,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
         ServerConfigModule.layerTest("/", { prefix: "t3-http-release-test-" }).pipe(
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         ),
-        ConfigProvider.layer(
-          ConfigProvider.fromEnv({ env: { T3CODE_RELAY_URL: "https://relay.example.test" } }),
-        ),
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: CLI_TEST_ENV })),
       );
       const layerHarnessDeps = Layer.mergeAll(
         layerPlatform,
@@ -652,11 +661,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
         }
       });
       const result = yield* relink.pipe(
-        Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromEnv({ env: { T3CODE_RELAY_URL: "https://relay.example.test" } }),
-          ),
-        ),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: CLI_TEST_ENV }))),
         Effect.flip,
         Effect.option,
       );

@@ -15,6 +15,8 @@ T3CODE_RELAY_URL=https://relay.example.com
 
 `CLERK_SECRET_KEY` belongs only in relay secrets, never in client config. Client and bundled-server builds embed these values at build time; EAS preview/production environments need the publishable key, JWT template, and relay URL.
 
+If you change the relay URL, token endpoint, or CLI OAuth client ID, run `t3 connect login` for the new server. An upgrade from a release that did not record the sign-in server also requires one fresh CLI sign-in.
+
 ## Clerk setup
 
 ### CLI OAuth application

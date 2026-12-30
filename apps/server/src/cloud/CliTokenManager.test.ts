@@ -21,6 +21,7 @@ import * as ExternalLauncher from "../process/externalLauncher.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 
 const TEST_ENV = {
+  T3CODE_RELAY_URL: "https://relay.example.test",
   T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==",
   T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_client_test",
   T3CODE_HOSTED_APP_URL: "https://hosted.example.test",
@@ -111,25 +112,34 @@ const layerDeviceFlow = (server: DeviceFlowServer) =>
 const tokenRequests = (requests: ReadonlyArray<RecordedTokenRequest>) =>
   requests.filter((request) => request.url.endsWith("/oauth/token"));
 
-const expiredStoredToken = new TextEncoder().encode(
-  JSON.stringify({ accessToken: "expired", refreshToken: "refresh-token-1", expiresAtEpochMs: 0 }),
-);
+const credentialScope = {
+  relayUrl: TEST_ENV.T3CODE_RELAY_URL,
+  tokenEndpoint: "https://clerk.example.test/oauth/token",
+  clientId: TEST_ENV.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID,
+};
+const expiredStoredToken = {
+  accessToken: "expired",
+  refreshToken: "refresh-token-1",
+  expiresAtEpochMs: 0,
+  scope: credentialScope,
+};
 
-const layerSeededSecretStore = ServerSecretStore.layer.pipe(
-  Layer.tap((context) =>
-    Context.get(context, ServerSecretStore.ServerSecretStore).set(
-      "cloud-cli-oauth-token",
-      expiredStoredToken,
+const seededSecretStore = (token: CliTokenManager.PersistedToken) =>
+  ServerSecretStore.layer.pipe(
+    Layer.tap((context) =>
+      Context.get(context, ServerSecretStore.ServerSecretStore).set(
+        "cloud-cli-oauth-token",
+        new TextEncoder().encode(JSON.stringify(token)),
+      ),
     ),
-  ),
-  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-cli-token-manager-" })),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-  Layer.orDie,
-);
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-cli-token-manager-" })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.orDie,
+  );
 
 const provideRefreshManager = (
   httpClient: HttpClient.HttpClient,
-  secrets: Layer.Layer<ServerSecretStore.ServerSecretStore> = layerSeededSecretStore,
+  secrets: Layer.Layer<ServerSecretStore.ServerSecretStore> = seededSecretStore(expiredStoredToken),
 ) =>
   Effect.provide(
     CliTokenManager.layer.pipe(
@@ -145,6 +155,40 @@ const provideRefreshManager = (
       Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env: TEST_ENV }))),
     ),
   );
+
+it.effect.each([
+  { name: "another relay", scope: { ...credentialScope, relayUrl: "https://other.example.test" } },
+  {
+    name: "another token endpoint",
+    scope: { ...credentialScope, tokenEndpoint: "https://issuer.example.test/oauth/token" },
+  },
+  { name: "another OAuth client", scope: { ...credentialScope, clientId: "oauth_client_other" } },
+  { name: "a legacy unscoped sign-in", scope: undefined },
+])("never loads or refreshes credentials for $name", ({ scope }) => {
+  const recorded: RecordedTokenRequest[] = [];
+  const client = HttpClient.make((request) =>
+    Effect.sync(() => {
+      recorded.push({ url: request.url, params: new URLSearchParams() });
+      return HttpClientResponse.fromWeb(request, new Response(null, { status: 500 }));
+    }),
+  );
+  return Effect.gen(function* () {
+    const manager = yield* CliTokenManager.CloudCliTokenManager;
+    assert.isFalse(yield* manager.hasCredential);
+    assert.isTrue(Option.isNone(yield* manager.getExisting));
+    assert.deepEqual(recorded, []);
+  }).pipe(
+    provideRefreshManager(
+      client,
+      seededSecretStore({
+        accessToken: expiredStoredToken.accessToken,
+        refreshToken: expiredStoredToken.refreshToken,
+        expiresAtEpochMs: expiredStoredToken.expiresAtEpochMs,
+        ...(scope === undefined ? {} : { scope }),
+      }),
+    ),
+  );
+});
 
 it.effect(
   "persists rotated credentials under the lock despite shutdown, while queued callers can cancel",
@@ -195,7 +239,7 @@ it.effect(
               }),
           });
         }),
-      ).pipe(Layer.provide(layerSeededSecretStore));
+      ).pipe(Layer.provide(seededSecretStore(expiredStoredToken)));
 
       yield* Effect.gen(function* () {
         const manager = yield* CliTokenManager.CloudCliTokenManager;

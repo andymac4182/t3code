@@ -5,6 +5,7 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -18,6 +19,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Terminal from "effect/Terminal";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -33,6 +35,7 @@ import * as ExternalLauncher from "../process/externalLauncher.ts";
 import {
   cloudCliOAuthConfig,
   hostedAppUrlConfig,
+  relayUrlConfig,
   type CloudCliOAuthConfig,
 } from "./publicConfig.ts";
 import { renderLoopbackAuthorizationCompleteHtml } from "./cliAuthHtml.ts";
@@ -122,11 +125,26 @@ const waitForLoopbackAuthorization = Effect.fn("cloud.cli_token.wait_for_loopbac
   },
 );
 
+const CredentialScope = Schema.Struct({
+  relayUrl: Schema.String,
+  tokenEndpoint: Schema.String,
+  clientId: Schema.String,
+});
+type CredentialScope = typeof CredentialScope.Type;
+
+const signInConfig = Config.all({ relayUrl: relayUrlConfig, metadata: cloudCliOAuthConfig }).pipe(
+  Config.map(({ relayUrl, metadata }) => ({
+    metadata,
+    scope: { relayUrl, tokenEndpoint: metadata.tokenEndpoint, clientId: metadata.clientId },
+  })),
+);
+
 const PersistedToken = Schema.Struct({
   accessToken: Schema.String,
   refreshToken: Schema.String,
   expiresAtEpochMs: Schema.Number,
   identity: Schema.optional(Schema.String),
+  scope: Schema.optionalKey(CredentialScope),
 });
 export type PersistedToken = typeof PersistedToken.Type;
 
@@ -323,6 +341,7 @@ const exchangeToken = Effect.fn("cloud.cli_token.exchange")(function* (
   return yield* HttpClientRequest.post(metadata.tokenEndpoint).pipe(
     HttpClientRequest.bodyUrlParams(params),
     httpClient.execute,
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
     Effect.flatMap((response) => readTokenResponse(response, params)),
     Effect.timeout(OAUTH_REQUEST_TIMEOUT),
     Effect.catchTags({
@@ -406,6 +425,7 @@ const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function*
     const response = yield* HttpClientRequest.post(metadata.tokenEndpoint).pipe(
       HttpClientRequest.bodyUrlParams(params),
       httpClient.execute,
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
       Effect.timeoutOption(OAUTH_REQUEST_TIMEOUT),
       Effect.catchIf(isTransportError, () => Effect.succeedNone),
     );
@@ -439,7 +459,7 @@ const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function*
 
 export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_authorization_login")(
   function* <E, R>(showPrompt: (prompt: DeviceAuthorizationPrompt) => Effect.Effect<void, E, R>) {
-    const metadata = yield* cloudCliOAuthConfig;
+    const { metadata, scope } = yield* signInConfig;
     const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
     const authorization = yield* HttpClientRequest.post(metadata.deviceAuthorizationEndpoint).pipe(
       HttpClientRequest.bodyUrlParams({
@@ -447,6 +467,7 @@ export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_author
         scope: metadata.scopes.join(" "),
       }),
       httpClient.execute,
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(DeviceAuthorizationResponse)),
       Effect.timeout(OAUTH_REQUEST_TIMEOUT),
     );
@@ -461,12 +482,17 @@ export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_author
       userCode: authorization.user_code,
       expiresIn,
     });
-    return yield* pollDeviceToken(metadata, authorization.device_code, interval).pipe(
+    const { token, identity } = yield* pollDeviceToken(
+      metadata,
+      authorization.device_code,
+      interval,
+    ).pipe(
       Effect.timeout(expiresIn),
       Effect.catchTags({
         TimeoutError: (cause) => Effect.fail(new CloudCliAuthorizationTimeoutError({ cause })),
       }),
     );
+    return { token: { ...token, scope }, identity };
   },
 );
 
@@ -495,26 +521,44 @@ export const make = Effect.gen(function* () {
       .pipe(Effect.mapError((cause) => new CloudCliCredentialRemovalError({ cause }))),
   );
 
-  const read = Effect.fn("cloud.cli_token.read")(function* () {
+  const read = Effect.fn("cloud.cli_token.read")(function* (scope: CredentialScope) {
     const encoded = yield* secrets.get(CLOUD_CLI_OAUTH_TOKEN_SECRET);
     if (Option.isNone(encoded)) return Option.none<PersistedToken>();
-    return Option.some(yield* decodePersistedToken(bytesToString(encoded.value)));
+    const token = yield* decodePersistedToken(bytesToString(encoded.value));
+    // Older records have no known audience. A new sign-in is required before sending a token.
+    if (
+      token.scope?.relayUrl !== scope.relayUrl ||
+      token.scope.tokenEndpoint !== scope.tokenEndpoint ||
+      token.scope.clientId !== scope.clientId
+    ) {
+      return Option.none<PersistedToken>();
+    }
+    return Option.some(token);
   });
 
-  const refresh = Effect.fn("cloud.cli_token.refresh")(function* (token: PersistedToken) {
-    const metadata = yield* cloudCliOAuthConfig;
+  const refresh = Effect.fn("cloud.cli_token.refresh")(function* (
+    token: PersistedToken,
+    {
+      scope,
+      metadata,
+    }: { readonly scope: CredentialScope; readonly metadata: CloudCliOAuthConfig },
+  ) {
     const { token: refreshed } = yield* exchangeToken(metadata, {
       grant_type: "refresh_token",
       refresh_token: token.refreshToken,
       client_id: metadata.clientId,
     });
-    return refreshed.identity === undefined && token.identity !== undefined
-      ? { ...refreshed, identity: token.identity }
-      : refreshed;
+    return {
+      ...refreshed,
+      scope,
+      ...(refreshed.identity === undefined && token.identity !== undefined
+        ? { identity: token.identity }
+        : {}),
+    };
   });
 
   const login = Effect.fn("cloud.cli_token.login")(function* () {
-    const metadata = yield* cloudCliOAuthConfig;
+    const { metadata, scope } = yield* signInConfig;
     const hostedAppUrl = yield* hostedAppUrlConfig;
     const { verifier, challenge, state } = yield* makePkceRequest;
     const callback = yield* Deferred.make<string>();
@@ -576,11 +620,13 @@ export const make = Effect.gen(function* () {
       client_id: metadata.clientId,
       code_verifier: verifier,
     });
-    return { _tag: "Authorized", token } as const;
+    return { _tag: "Authorized", token: { ...token, scope } } as const;
   });
 
   const getExistingNoLock = Effect.fn("cloud.cli_token.get_existing_no_lock")(function* () {
-    const token = yield* read();
+    const config = yield* signInConfig.pipe(Effect.option);
+    if (Option.isNone(config)) return Option.none<PersistedToken>();
+    const token = yield* read(config.value.scope);
     if (Option.isNone(token)) return token;
     const now = yield* Clock.currentTimeMillis;
     if (token.value.expiresAtEpochMs - CLOUD_CLI_OAUTH_REFRESH_EARLY_MS > now) {
@@ -589,7 +635,10 @@ export const make = Effect.gen(function* () {
     return Option.some(
       // The endpoint can rotate the refresh token before shutdown interrupts us.
       // Keep the lock through persistence; the exchange still times out internally.
-      yield* refresh(token.value).pipe(Effect.flatMap(persist), Effect.uninterruptible),
+      yield* refresh(token.value, config.value).pipe(
+        Effect.flatMap(persist),
+        Effect.uninterruptible,
+      ),
     );
   });
 
@@ -610,10 +659,10 @@ export const make = Effect.gen(function* () {
     ),
   );
   const hasCredential = semaphore.withPermits(1)(
-    read().pipe(
-      Effect.map(Option.isSome),
-      Effect.mapError((cause) => new CloudCliCredentialReadError({ cause })),
-    ),
+    Effect.gen(function* () {
+      const config = yield* signInConfig.pipe(Effect.option);
+      return Option.isSome(config) && Option.isSome(yield* read(config.value.scope));
+    }).pipe(Effect.mapError((cause) => new CloudCliCredentialReadError({ cause }))),
   );
   const get = semaphore.withPermits(1)(
     Effect.gen(function* () {
