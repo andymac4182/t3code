@@ -1,6 +1,6 @@
 # T3 Connect
 
-T3 Connect uses Clerk for cloud identity. The relay manages environment links, bootstrap
+T3 Connect uses Clerk for cloud identity, except on [another server](#servers-other-than-t3s). The relay manages environment links, bootstrap
 credentials, and managed tunnel allocations. Regular HTTP and WebSocket traffic goes directly from
 clients to the environment's tunnel hostname—the relay Worker is not in the data path.
 
@@ -195,6 +195,103 @@ T3 Chat uses WorkOS rather than Clerk, so accounts link by user consent via a sh
 owns the link and plan state; the relay stores no copy and queries T3 Chat only when an account hits
 its default cap for a new environment, failing closed to the default cap without disrupting existing
 slots.
+
+## Servers other than T3's
+
+The web, desktop and mobile apps can keep the hosted account and one sign-in per custom
+HTTPS origin. [The provider guide](../operations/02_connect-setup.md#implementing-a-custom-t3-connect-server)
+lists the OpenID Connect discovery fields, OAuth clients and callback URLs.
+
+- **Choose the origin before signing in.** The user types the server address or a managed mobile
+  policy supplies it. Show the host alongside the name supplied by discovery. The authorization,
+  token and revocation endpoints must use the issuer's origin.
+- **Keep accounts separate.** A custom account ID combines the origin and subject. Two servers can
+  both return the same subject. Each session supplies its own token reader. Renewal during a hosted
+  Connect outage needs a separate proof of that session and a previously approved host.
+- **Reconcile one listing per server.** An unavailable server leaves its environments in an unknown
+  state. Only a successful listing from their owner can withdraw them. A saved environment has one
+  owner even if a second server advertises the same ID. Sign-out removes the selected server's
+  routes and tokens while preserving other servers' routes.
+- **Refresh one record at a time.** Web and desktop windows use a Web Lock, reread the saved list
+  before writing, and notify other windows through a broadcast channel. Each window updates its
+  live sessions from the saved list. The browser stores the list in local storage and uses
+  tab-local session storage for pending sign-ins. Desktop and mobile use their native secure stores.
+- **Keep the callback on the initiating device.** The phone uses its own scheme, the web app
+  receives the answer at `/connect/callback`, and the desktop listens on a temporary loopback port.
+  A pairing link does not switch the account's issuer.
+- **Treat notifications as a separate capability.** Signing in does not grant access to the
+  publisher's Apple or Firebase credentials. See [sealed alerts](#sealed-alerts) for the optional
+  delivery protocol. Cloud machines are also optional and listed under the server that owns them.
+
+## Sealed alerts
+
+Only the holder of an app's Apple and Firebase credentials can push to it, so another T3 Connect
+server cannot alert T3's app by itself. The relay delivers for it without learning what the alert
+says. The iPhone app opens them. The Android app and `apps/mobile-nitro` do not yet.
+
+```text
+machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed --> Apple/Google --> phone
+```
+
+- **Only the two ends can read one.** The phone makes a key pair and gives a machine the public half
+  over the connection they already have. The machine encrypts with it
+  ([`sealedPush.ts`](../../packages/shared/src/sealedPush.ts), Web Push's RFC 8291). Every alert is
+  padded to one size. A server in between still sees when one is sent and to which address.
+- **The iPhone app opens it in a notification service extension.** The private key is in the keychain
+  group that [`modules/t3-sealed-alerts`](../../apps/mobile/modules/t3-sealed-alerts) shares with it.
+  [`withSealedAlertsExtension.cjs`](../../apps/mobile/plugins/withSealedAlertsExtension.cjs) adds the
+  target, and [`sealedAlertsSetup.ts`](../../apps/mobile/src/features/agent-awareness/sealedAlertsSetup.ts)
+  gets the address and tells each machine.
+- **The user's server names the relay** as `t3_connect.sealed_push_gateway` in its discovery document.
+  The phone uses it only when it is the relay the app was built with, since no other can push to it.
+- **One account owns the phone's notification registration and Live Activity.** The mobile app uses
+  the hosted account when signed in, then the first active custom account. The user can still
+  connect to machines on every signed-in server. Only machines listed by the selected account
+  receive the phone's sealed alert address.
+- **An address stands in for the push token.** The phone obtains it from the app's relay and can
+  cancel it. A custom server without native push receives device metadata for the widget and no
+  platform push token. The relay keeps only the address hash, with the push token and no account.
+- **The machine decides what is worth an alert.** A phone sends `server.setSealedAlerts` its key,
+  address and choices, and [`SealedAlerts.ts`](../../apps/server/src/relay/SealedAlerts.ts) follows
+  the same thread states that activity publishing does, whether or not that is on. Several alerts due
+  at once go out as one. A failed one is retried for ten minutes, and dropped sooner if the thread
+  moves on.
+- **Removing a device ends its alerts.** The machine checks that a phone is still trusted each time
+  it sends.
+- **Watch `t3_sealed_alerts_total`.** Its `outcome` is `delivered`, `failed` or `rate_limited` (both
+  retried), `address_gone`, `bad_key`, `unsupported` (the T3 Connect server cannot pass alerts on),
+  `link_rejected`, `expired` or `dropped`. `t3_sealed_alert_delay` is how long a delivered one took.
+- **An address is a secret.** It travels in request bodies, never in a URL, where traces would keep it.
+- **`410` is final.** Whoever sent the alert forgets the address. `429` and `500` can be retried.
+- **The relay writes the visible text**, "An agent needs your attention". iOS shows it when the app
+  cannot open the alert, so it must never depend on the sealed part.
+
+## Sealed connections
+
+The desktop and the T3 Code service establish mutual TLS 1.3 inside a binary WebSocket. The
+desktop checks the host key in the pairing link. The service registers the desktop key when it
+redeems the one-use invitation and checks the registration on subsequent connections.
+
+| Route             | What carries the WebSocket                                                                                                                     |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Private network   | The desktop connects to the service's private listener. No connector or Connect account is required.                                           |
+| Hosted T3 Connect | Cloudflare terminates the outer HTTPS session and cloudflared forwards the upgrade to the service.                                             |
+| Custom T3 Connect | The provider forwards the upgrade, including the `x-sealed-hello` request and response headers, then carries binary frames in both directions. |
+
+The host owns the keys and access policy on every route. Pair again if an older pairing pinned
+a connector's key. The carriers see connection metadata, including addresses, timing and byte
+counts. HTTP requests, RPC messages and files travel inside the inner TLS session. There is no
+extra sealed body compression or compression negotiation.
+
+- Issue a pairing link locally or through an already sealed session. Include both a reachable
+  private address and a tunnel hostname for failover. The gateway checks the same pinned host and
+  device on each path. Losing a route can interrupt an active request. A reconnect does not establish
+  whether a previous write completed.
+- In `on` mode ordinary access remains available and new Connect devices need approval. In `only`
+  mode the service refuses ordinary HTTP and WebSocket requests. This disconnects clients without
+  sealed transport support. The gateway never changes a sealed pairing into a plain connection.
+- Removing a device revokes its key and closes its sealed sessions. Revoke any separate ordinary
+  T3 session under authorized clients as well.
 
 ## OAuth traps
 
