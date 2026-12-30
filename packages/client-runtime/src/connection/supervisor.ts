@@ -100,6 +100,10 @@ const REMOTE_SILENT_SOCKET_MAX_NANOS = Duration.toNanosUnsafe("2500 millis");
 const BACKOFF_RESET_AFTER_MS = 30_000;
 // Long enough for a message sent right before leaving the app, or once its upload is done.
 const CONNECTS_AFTER_USE_MS = 30_000;
+// No network event announces a host restart. After losing a steady connection,
+// cap ordinary retries at eight seconds initially, then a quarter of the outage.
+const INITIAL_RECOVERY_CAP_MS = 8_000;
+const RECOVERY_DELAY_SHARE = 4;
 const BETTER_ROUTE_CHECK_INTERVAL_MS = 60_000;
 // Each check of a dead route can wait out the full probe timeout, so a route
 // that keeps failing is checked half as often each time, until the network
@@ -191,13 +195,13 @@ type AttemptOutcome =
   | {
       readonly _tag: "Interrupted";
       readonly established: boolean;
-      readonly stable: boolean;
+      readonly connectedForMs: number;
       readonly resetRetry: boolean;
     }
   | {
       readonly _tag: "Failure";
       readonly established: boolean;
-      readonly stable: boolean;
+      readonly connectedForMs: number;
       readonly failure: TracedAttemptFailure;
     };
 
@@ -253,8 +257,16 @@ export interface EnvironmentSupervisorOptions {
   readonly rememberConnectedRoute?: (routeId: string) => Effect.Effect<void>;
 }
 
-function retryDelayMs(failureCount: number, random: number): number {
-  const ceiling = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** (failureCount + 1));
+function retryDelayMs(
+  failureCount: number,
+  random: number,
+  maxDelayMs: number = RETRY_MAX_DELAY_MS,
+): number {
+  const ceiling = Math.min(
+    RETRY_MAX_DELAY_MS,
+    maxDelayMs,
+    RETRY_BASE_DELAY_MS * 2 ** (failureCount + 1),
+  );
   return Math.round(ceiling / 2 + (ceiling / 2) * random);
 }
 
@@ -337,12 +349,12 @@ function failureFromCause(
   target: ConnectionTarget,
   cause: Cause.Cause<TracedAttemptFailure>,
   established: boolean,
-  stable: boolean,
+  connectedForMs: number,
 ) {
   return {
     _tag: "Failure",
     established,
-    stable,
+    connectedForMs,
     failure: cause.reasons.find(Cause.isFailReason)?.error ?? unexpectedFailure(target),
   } satisfies AttemptOutcome;
 }
@@ -1683,7 +1695,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       return {
         _tag: "Interrupted",
         established: false,
-        stable: false,
+        connectedForMs: 0,
         resetRetry: establishment.resetRetry,
       } satisfies AttemptOutcome;
     }
@@ -1691,7 +1703,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       return {
         _tag: "Failure",
         established: false,
-        stable: false,
+        connectedForMs: 0,
         failure: {
           error: new ConnectionTransientError({
             reason: "timeout",
@@ -1703,7 +1715,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     }
     if (Exit.isFailure(establishment.exit)) {
       yield* logUnexpectedFailure("attempt", establishment.exit.cause);
-      return failureFromCause(target, establishment.exit.cause, false, false);
+      return failureFromCause(target, establishment.exit.cause, false, 0);
     }
 
     const active = establishment.exit.value;
@@ -1712,7 +1724,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       return {
         _tag: "Interrupted",
         established: false,
-        stable: false,
+        connectedForMs: 0,
         resetRetry: false,
       } satisfies AttemptOutcome;
     }
@@ -1724,7 +1736,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       return {
         _tag: "Interrupted",
         established: false,
-        stable: false,
+        connectedForMs: 0,
         resetRetry: ignoreOffline,
       } satisfies AttemptOutcome;
     }
@@ -1803,7 +1815,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       return {
         _tag: "Interrupted",
         established: true,
-        stable,
+        connectedForMs,
         resetRetry: connectedExit.value,
       } satisfies AttemptOutcome;
     }
@@ -1813,7 +1825,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       yield* coolDownRoute(activeRouteId);
     }
     yield* logUnexpectedFailure("attempt", connectedExit.cause);
-    const outcome = failureFromCause(target, connectedExit.cause, true, stable);
+    const outcome = failureFromCause(target, connectedExit.cause, true, connectedForMs);
     yield* Effect.void.pipe(
       Effect.withSpan("EnvironmentSupervisor.connectionLost", {
         root: true,
@@ -1868,6 +1880,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     let backoffFailures = 0;
     let retryAfterWake = false;
     let approvalWaits = 0;
+    // When the last steady connection was lost, moved on by the time any shorter one lasted.
+    let lostAt: number | null = null;
     let latestFailure: ConnectionAttemptError | null = null;
     let pendingRetry = Option.none<PendingRetryTrace>();
     const resetRetryLadder = () => {
@@ -1937,7 +1951,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             Scope.provide(scope),
             Effect.catchCause((cause) =>
               logUnexpectedFailure("attempt", cause).pipe(
-                Effect.as(failureFromCause(target, cause, generation === nextGeneration, false)),
+                Effect.as(failureFromCause(target, cause, generation === nextGeneration, 0)),
               ),
             ),
           ),
@@ -1964,8 +1978,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         // a socket the OS killed while the app was suspended: its replacement
         // reports no failure until it fails itself.
         latestFailure = null;
-        if (outcome.stable) {
+        if (outcome.connectedForMs >= BACKOFF_RESET_AFTER_MS) {
           resetRetryLadder();
+          lostAt = yield* Clock.currentTimeMillis;
+        } else if (lostAt !== null) {
+          lostAt += outcome.connectedForMs;
         }
       }
       if (outcome._tag === "Interrupted") {
@@ -2024,6 +2041,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         backoffFailures > 1 &&
         error.httpStatus === undefined &&
         (error.reason === "network" || error.reason === "transport" || error.reason === "timeout");
+      // A host that asks for fewer requests still gets the whole ladder.
+      const maxDelayMs =
+        lostAt === null || error.httpStatus === 429
+          ? RETRY_MAX_DELAY_MS
+          : Math.max(
+              INITIAL_RECOVERY_CAP_MS,
+              ((yield* Clock.currentTimeMillis) - lostAt) / RECOVERY_DELAY_SHARE,
+            );
       const delayMs = awaitingApproval
         ? APPROVAL_PENDING_RETRY_DELAY_MS
         : firstLoss
@@ -2033,7 +2058,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 APPROVAL_PENDING_RETRY_DELAY_MS,
                 retryDelayMs(backoffFailures - 1, yield* Random.next),
               )
-            : retryDelayMs(retryAfterWake ? 0 : backoffFailures - 1, yield* Random.next);
+            : retryDelayMs(
+                retryAfterWake ? 0 : backoffFailures - 1,
+                yield* Random.next,
+                maxDelayMs,
+              );
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,
         failureCount,
