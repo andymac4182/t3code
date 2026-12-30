@@ -210,7 +210,7 @@ export function resolveAddressBarInput(
         // alice@10.0.1 may be a private host, which must not reach a search engine. Nothing is
         // reachable in 0.0.0.0/8 except the wildcard, so 0.x versions still search.
         opensDirectly =
-          isLoopbackHostname(hostname) ||
+          isPreviewLoopbackHost(hostname) ||
           (packageVersion && !hostname.startsWith("0.") && isPrivateNetworkHost(hostname));
       } catch {}
       if (!opensDirectly) return fillSearchUrlTemplate(searchUrlTemplate, trimmed);
@@ -228,7 +228,7 @@ export function resolveAddressBarInput(
 }
 
 // RFC 6761 keeps every *.localhost name on loopback, and Chromium resolves them there.
-function isLoopbackHostname(hostname: string): boolean {
+export function isPreviewLoopbackHost(hostname: string): boolean {
   return (
     isLocalLoopbackHost(hostname) ||
     isWildcardHost(hostname) ||
@@ -273,7 +273,7 @@ export function normalizePreviewUrl(rawUrl: string): string {
       protocol: parsed.protocol,
     });
   }
-  const loopback = isLoopbackHostname(parsed.hostname);
+  const loopback = isPreviewLoopbackHost(parsed.hostname);
   // Re-parse rather than swap the protocol so an explicit :443 survives as a non-default HTTP port.
   if (!hasExplicitScheme && !useHttp && loopback) {
     return new URL(`http://${trimmed}`).href;

@@ -45,7 +45,6 @@ import {
 import { type ComposerImageAttachment, useComposerDraftStore } from "~/composerDraftStore";
 import { capturePreviewAnnotationScreenshot } from "~/lib/previewAnnotation";
 import { readComposerImageBytes } from "../chat/composerAttachmentFiles";
-import { ensureLocalApi } from "~/localApi";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { getClientSettings } from "~/hooks/useSettings";
 import { textDirection } from "~/textDirection";
@@ -55,10 +54,8 @@ import {
   updatePreviewServerSnapshot,
   useThreadPreviewState,
 } from "~/previewStateStore";
-import {
-  resolveDiscoveredServerUrl,
-  resolveExternalServerUrl,
-} from "~/browser/browserTargetResolver";
+import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
+import { useOpenInSystemBrowser } from "~/browser/useOpenInSystemBrowser";
 import { environmentCatalog } from "~/connection/catalog";
 import { isElectron } from "~/env";
 import { useEnvironmentSupportsServerBrowser } from "~/state/entities";
@@ -161,13 +158,12 @@ function previewProfileName(
   );
 }
 
-const localApi = typeof window === "undefined" ? null : ensureLocalApi();
-
 function ServerTabFileNotShown(props: {
   readonly threadRef: ScopedThreadRef;
   readonly tabId: string;
   readonly url: string;
   readonly download: { readonly id: string; readonly fileName: string };
+  readonly onOpen: () => void;
 }) {
   const access = usePreviewStreamAccess(props.threadRef.environmentId);
   return (
@@ -182,7 +178,7 @@ function ServerTabFileNotShown(props: {
             )
           : null
       }
-      onOpen={() => void localApi?.shell.openExternal(props.url).catch(() => undefined)}
+      onOpen={props.onOpen}
     />
   );
 }
@@ -261,6 +257,10 @@ export function PreviewView({
   const snapshot = tabId ? (previewState.sessions[tabId] ?? null) : null;
   const nativeServerTab = useRendersServerTabNatively(threadRef.environmentId, snapshot);
   const isServerTab = snapshot?.runtime === "server" && !nativeServerTab;
+  const openInSystemBrowser = useOpenInSystemBrowser(
+    threadRef.environmentId,
+    isServerTab ? "server" : "desktop",
+  );
   const serverOwnsRendering = snapshot?.runtime === "server";
   const serverSurfaceRef = useRef<ServerBrowserHandle | null>(null);
   const serverSurfaceBoxRef = useRef<HTMLDivElement | null>(null);
@@ -527,11 +527,19 @@ export function PreviewView({
     else if (previewBridge && runtimeTabId) void previewBridge.goForward(runtimeTabId);
   };
 
+  const openPreviewExternally = async (address: string) => {
+    try {
+      await openInSystemBrowser(address);
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Unable to open in browser`,
+        description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+      });
+    }
+  };
   const handleOpenInBrowser = () => {
-    if (!localApi || !url) return;
-    // A desktop tab's localhost is the environment's; the system browser needs its own route there.
-    const externalUrl = isServerTab ? url : resolveExternalServerUrl(threadRef.environmentId, url);
-    void localApi.shell.openExternal(externalUrl).catch(() => undefined);
+    if (url) void openPreviewExternally(url);
   };
 
   const moveTarget = alternatePreviewRuntime(
@@ -1233,6 +1241,7 @@ export function PreviewView({
               tabId={snapshot?.tabId ?? ""}
               url={navStatus.url}
               download={navStatus.download}
+              onOpen={() => void openPreviewExternally(navStatus.url)}
             />
           </div>
         ) : navStatus._tag === "LoadFailed" ? (

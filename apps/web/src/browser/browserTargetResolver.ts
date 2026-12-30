@@ -1,28 +1,40 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PreviewRuntime } from "@t3tools/contracts/preview";
 import type {
   BrowserNavigationTarget,
   PreviewUrlResolution,
 } from "@t3tools/contracts/previewAutomation";
-import { isLoopbackHost, normalizePreviewUrl } from "@t3tools/shared/preview";
+import {
+  isLoopbackHost,
+  isPreviewLoopbackHost,
+  normalizePreviewUrl,
+} from "@t3tools/shared/preview";
 import {
   isLocalLoopbackHost,
   isPrivateNetworkHost,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 
-import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
+import {
+  connectionHostname,
+  isSealedTarget,
+  type ConnectionTarget,
+} from "@t3tools/client-runtime/connection";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
-import { readPreparedConnection } from "~/state/session";
+import { readPreparedConnection, readSavedSealedAddress } from "~/state/session";
 
 export { normalizeHostname, isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 
-const readEnvironmentUrl = (environmentId: EnvironmentId): URL => {
+export function readBrowserEnvironment(environmentId: EnvironmentId) {
   const connection = readPreparedConnection(environmentId);
-  if (!connection) throw new Error(`Environment ${environmentId} is not connected.`);
-  return new URL(connection.httpBaseUrl);
-};
+  const saved = connection ? undefined : readSavedSealedAddress(environmentId);
+  return {
+    hostname: connectionHostname(connection, saved),
+    sealed: connection?.sealedAddress !== undefined || saved !== undefined,
+  };
+}
 
 const resolveEnvironmentPortTarget = (
   environmentId: EnvironmentId,
@@ -73,17 +85,45 @@ const reachesEnvironmentLoopback = (target: ConnectionTarget): boolean =>
 export const tunnelsEnvironmentLoopback = (target: ConnectionTarget | undefined): boolean =>
   isElectron && !(target !== undefined && reachesEnvironmentLoopback(target));
 
+/** A sealed preview also tunnels localhost subdomains and the rest of 127/8. */
+function isEnvironmentLoopback(host: string, environmentId: EnvironmentId | null): boolean {
+  if (isLoopbackHost(host) || isWildcardHost(host)) return true;
+  if (environmentId === null || !isPreviewLoopbackHost(host)) return false;
+  const target = readPreparedConnection(environmentId)?.target;
+  return target !== undefined
+    ? isSealedTarget(target)
+    : readSavedSealedAddress(environmentId) !== undefined;
+}
+
+/** The port of an http(s) URL on a loopback or wildcard host; null for any other URL. */
+export function loopbackWebPort(url: string, environmentId: EnvironmentId | null): number | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!isEnvironmentLoopback(parsed.hostname, environmentId)) return null;
+    return Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  } catch {
+    return null;
+  }
+}
+
 const resolveLoopbackUrlOrThrow = (
   environmentId: EnvironmentId,
   rawUrl: string,
   tunnelled: boolean,
-): string => {
+): string | null => {
   const normalizedUrl = normalizePreviewUrl(rawUrl);
   const parsed = new URL(normalizedUrl);
   const host = parsed.hostname;
-  if (tunnelled || (!isLoopbackHost(host) && !isWildcardHost(host))) return normalizedUrl;
-  const target = readPreparedConnection(environmentId)?.target;
-  if (target && reachesEnvironmentLoopback(target)) return normalizedUrl;
+  if (tunnelled || !isEnvironmentLoopback(host, environmentId)) return normalizedUrl;
+  const connection = readPreparedConnection(environmentId);
+  if (!connection) {
+    if (readSavedSealedAddress(environmentId) !== undefined) return null;
+    throw new Error(`Environment ${environmentId} is not connected.`);
+  }
+  if (connection.target && reachesEnvironmentLoopback(connection.target)) return normalizedUrl;
+  // The gateway carries the API only. Neither its loopback nor a machine hint is a port forward.
+  if (connection.target && isSealedTarget(connection.target)) return null;
   return resolveEnvironmentPortTarget(
     environmentId,
     {
@@ -92,7 +132,7 @@ const resolveLoopbackUrlOrThrow = (
       protocol: parsed.protocol === "https:" ? "https" : "http",
       path: `${parsed.pathname}${parsed.search}${parsed.hash}`,
     },
-    readEnvironmentUrl(environmentId),
+    new URL(connection.httpBaseUrl),
     rawUrl,
     parsed,
   ).resolvedUrl;
@@ -102,7 +142,7 @@ const resolveLoopbackUrl = (
   environmentId: EnvironmentId,
   rawUrl: string,
   tunnelled: boolean,
-): string => {
+): string | null => {
   try {
     return resolveLoopbackUrlOrThrow(environmentId, rawUrl, tunnelled);
   } catch {
@@ -112,14 +152,24 @@ const resolveLoopbackUrl = (
 
 /** The URL an in-app tab loads. A desktop webview keeps localhost; its partition reaches the environment. */
 export const resolveDiscoveredServerUrl = (environmentId: EnvironmentId, rawUrl: string): string =>
-  resolveLoopbackUrl(environmentId, rawUrl, isElectron);
+  resolveLoopbackUrl(environmentId, rawUrl, isElectron) ?? rawUrl;
 
-/** The URL for the system browser, which has no tunnel and needs an address it can reach itself. */
-export const resolveExternalServerUrl = (environmentId: EnvironmentId, rawUrl: string): string =>
-  resolveLoopbackUrl(environmentId, rawUrl, false);
+/** The system browser cannot reach a sealed machine's localhost without an explicit forward. */
+export const resolveExternalServerUrl = (
+  environmentId: EnvironmentId,
+  rawUrl: string,
+  runtime?: PreviewRuntime,
+): string | null => {
+  const resolved = resolveLoopbackUrl(environmentId, rawUrl, false);
+  return runtime === "server" && resolved !== null ? rawUrl : resolved;
+};
 
 /** Like `resolveExternalServerUrl`, but throws when this machine has no route to the environment's loopback. */
 export const resolveReachableExternalServerUrl = (
   environmentId: EnvironmentId,
   rawUrl: string,
-): string => resolveLoopbackUrlOrThrow(environmentId, rawUrl, false);
+): string => {
+  const url = resolveLoopbackUrlOrThrow(environmentId, rawUrl, false);
+  if (url === null) throw new Error("This environment port requires forwarding.");
+  return url;
+};

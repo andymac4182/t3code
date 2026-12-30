@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { savedSealedAddress } from "@t3tools/client-runtime/connection";
 import {
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
@@ -14,6 +15,7 @@ import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 
+import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
@@ -146,6 +148,18 @@ export const preparedConnectionsAtom = environmentAtomList(
 export function readPreparedConnection(environmentId: EnvironmentId) {
   return Option.getOrNull(
     appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId)),
+  );
+}
+
+export function readSavedSealedAddress(environmentId: EnvironmentId) {
+  return savedSealedAddress(
+    appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries.get(environmentId),
+  );
+}
+
+export function useSavedSealedAddress(environmentId: EnvironmentId) {
+  return useAtomValue(environmentCatalog.catalogValueAtom, (catalog) =>
+    savedSealedAddress(catalog.entries.get(environmentId)),
   );
 }
 

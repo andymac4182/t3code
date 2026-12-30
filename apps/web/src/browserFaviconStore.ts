@@ -1,3 +1,4 @@
+import { connectionHostname } from "@t3tools/client-runtime/connection";
 import {
   parseScopedProjectKey,
   scopedProjectKey,
@@ -10,9 +11,9 @@ import * as Option from "effect/Option";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import { normalizeHostname } from "~/browser/browserTargetResolver";
+import { normalizeHostname, readBrowserEnvironment } from "~/browser/browserTargetResolver";
 import { readThreadShell, useThreadWorkspace } from "~/state/entities";
-import { readPreparedConnection, usePreparedConnection } from "~/state/session";
+import { usePreparedConnection, useSavedSealedAddress } from "~/state/session";
 
 import {
   BROWSER_FAVICON_MAX_ALIASES_PER_ENTRY,
@@ -33,7 +34,7 @@ const BROWSER_FAVICON_STORAGE_KEY = "t3code:browser-favicons:v1";
 const MAX_PENDING_ORIGINS_PER_THREAD = 10;
 const MAX_PENDING_THREADS = 20;
 
-type PendingFavicon = DesktopPreviewFavicon;
+type PendingFavicon = DesktopPreviewFavicon & { readonly sealedHostname?: string };
 type PendingFaviconsByOrigin = Record<string, PendingFavicon>;
 
 export interface BrowserFaviconStoreState {
@@ -47,8 +48,8 @@ export interface BrowserFaviconStoreState {
   ) => void;
 }
 
-function pendingOriginKey(pageUrl: string): string | null {
-  return faviconKey("pending", pageUrl, null)?.slice("pending ".length) ?? null;
+function pendingOriginKey(pageUrl: string, hostname: string | null = null): string | null {
+  return faviconKey("pending", pageUrl, hostname)?.slice("pending ".length) ?? null;
 }
 
 function addPendingFavicon(
@@ -56,7 +57,7 @@ function addPendingFavicon(
   threadKey: string,
   favicon: PendingFavicon,
 ): Record<string, PendingFaviconsByOrigin> {
-  const originKey = pendingOriginKey(favicon.pageUrl);
+  const originKey = pendingOriginKey(favicon.pageUrl, favicon.sealedHostname);
   if (!originKey) return pendingByThreadKey;
   const current = pendingByThreadKey[threadKey] ?? {};
   const existing = current[originKey];
@@ -233,15 +234,12 @@ export function recordFaviconForThread(
   )
     return false;
   const projectRef = readThreadProjectRef(threadRef);
-  const connection = readPreparedConnection(threadRef.environmentId);
-  const environmentHostname = connection ? new URL(connection.httpBaseUrl).hostname : undefined;
+  const environment = readBrowserEnvironment(threadRef.environmentId);
+  const environmentHostname = environment.hostname ?? undefined;
   if (projectRef) flushPendingFaviconsForThread(threadRef, projectRef, environmentHostname);
   const hostname =
-    environmentHostname !== undefined
-      ? environmentHostname
-      : canCanonicalizeFaviconWithoutEnvironment(favicon.pageUrl)
-        ? null
-        : undefined;
+    environmentHostname ??
+    (canCanonicalizeFaviconWithoutEnvironment(favicon.pageUrl) ? null : undefined);
   if (
     projectRef &&
     hostname !== undefined &&
@@ -251,7 +249,13 @@ export function recordFaviconForThread(
   }
   const threadKey = scopedThreadKey(threadRef);
   const state = useBrowserFaviconStore.getState();
-  const pendingByThreadKey = addPendingFavicon(state.pendingByThreadKey, threadKey, favicon);
+  const pendingByThreadKey = addPendingFavicon(
+    state.pendingByThreadKey,
+    threadKey,
+    environment.sealed && environmentHostname !== undefined
+      ? { ...favicon, sealedHostname: environmentHostname }
+      : favicon,
+  );
   if (pendingByThreadKey !== state.pendingByThreadKey) {
     useBrowserFaviconStore.setState({ pendingByThreadKey });
   }
@@ -269,11 +273,9 @@ function flushPendingFaviconsForThread(
   const remaining = Object.fromEntries(
     Object.entries(pending).filter(([, favicon]) => {
       const hostname =
-        environmentHostname !== undefined
-          ? environmentHostname
-          : canCanonicalizeFaviconWithoutEnvironment(favicon.pageUrl)
-            ? null
-            : undefined;
+        favicon.sealedHostname ??
+        environmentHostname ??
+        (canCanonicalizeFaviconWithoutEnvironment(favicon.pageUrl) ? null : undefined);
       return hostname === undefined || !recordFaviconForProject(projectRef, favicon, hostname);
     }),
   );
@@ -289,9 +291,8 @@ function flushPendingFaviconsForThread(
 export function useFaviconForThreadUrl(threadRef: ScopedThreadRef, url: string): string | null {
   const projectRef = useFaviconProjectRefForThread(threadRef);
   const preparedConnection = usePreparedConnection(threadRef.environmentId);
-  const environmentHostname = Option.isSome(preparedConnection)
-    ? new URL(preparedConnection.value.httpBaseUrl).hostname
-    : null;
+  const saved = useSavedSealedAddress(threadRef.environmentId);
+  const environmentHostname = connectionHostname(Option.getOrNull(preparedConnection), saved);
   const threadKey = scopedThreadKey(threadRef);
   return useBrowserFaviconStore((state) =>
     lookupFaviconForThread(state, threadKey, projectRef, url, environmentHostname),
@@ -310,8 +311,14 @@ function lookupFaviconForThread(
   environmentHostname: string | null,
 ): string | null {
   const stored = lookupFaviconEntry(state.byKey, projectRef, url, environmentHostname);
-  const originKey = pendingOriginKey(url);
-  const pending = originKey ? state.pendingByThreadKey[threadKey]?.[originKey] : undefined;
+  const byOrigin = state.pendingByThreadKey[threadKey];
+  const pendingKey = byOrigin && pendingOriginKey(url);
+  let pending = pendingKey ? byOrigin?.[pendingKey] : undefined;
+  if (!pending && byOrigin && environmentHostname) {
+    const alias = pendingOriginKey(url, environmentHostname);
+    const candidate = alias ? byOrigin[alias] : undefined;
+    if (candidate?.sealedHostname) pending = candidate;
+  }
   if (pending && (!stored || pending.capturedAt > stored.capturedAt)) return pending.dataUrl;
   return stored?.dataUrl ?? null;
 }

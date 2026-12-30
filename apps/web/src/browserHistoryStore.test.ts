@@ -6,20 +6,25 @@ import {
 } from "@t3tools/contracts/browserProfile";
 import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 
-const { readPreparedConnection, entities, settingsHydration } = vi.hoisted(() => ({
-  readPreparedConnection: vi.fn<() => { httpBaseUrl: string } | null>(() => null),
-  entities: {
-    projects: [] as Array<Record<string, unknown>>,
-    shellProjectId: null as string | null,
-  },
-  settingsHydration: {
-    hydrated: true,
-    finish: () => {},
-    promise: Promise.resolve(),
-  },
-}));
+const { readPreparedConnection, readSavedSealedAddress, entities, settingsHydration } = vi.hoisted(
+  () => ({
+    readSavedSealedAddress: vi.fn<() => string | undefined>(),
+    readPreparedConnection: vi.fn<() => { httpBaseUrl: string; sealedAddress?: string } | null>(
+      () => null,
+    ),
+    entities: {
+      projects: [] as Array<Record<string, unknown>>,
+      shellProjectId: null as string | null,
+    },
+    settingsHydration: {
+      hydrated: true,
+      finish: () => {},
+      promise: Promise.resolve(),
+    },
+  }),
+);
 
-vi.mock("~/state/session", () => ({ readPreparedConnection }));
+vi.mock("~/state/session", () => ({ readPreparedConnection, readSavedSealedAddress }));
 vi.mock("~/state/entities", () => ({
   readThreadShell: () => (entities.shellProjectId ? { projectId: entities.shellProjectId } : null),
   readProject: (ref: { environmentId: string; projectId: string }) =>
@@ -56,6 +61,7 @@ import {
 import { applyPreviewServerSnapshot, resetPreviewStateForTests } from "./previewStateStore";
 
 beforeEach(() => {
+  readSavedSealedAddress.mockReset();
   readPreparedConnection.mockReturnValue(null);
   entities.projects = [];
   entities.shellProjectId = null;
@@ -140,6 +146,62 @@ describe("useBrowserHistoryStore", () => {
     expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]?.[0]?.title).toBe("My App");
   });
 
+  it("matches a sealed machine's visits and titles while its gateway reconnects", () => {
+    useBrowserHistoryStore.getState().registerThreadProject(threadRef, "proj-a");
+    const sealedAddress = "desk.example.test:8443";
+    readSavedSealedAddress.mockReturnValue(sealedAddress);
+    readPreparedConnection.mockReturnValue({
+      httpBaseUrl: "http://127.0.0.1:43101/",
+      sealedAddress,
+    });
+    recordVisitForThread(threadRef, "http://localhost:5173/docs", 1);
+    readPreparedConnection.mockReturnValue(null);
+    settle("http://desk.example.test:5173/docs", "Docs");
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]?.[0]?.title).toBe("Docs");
+    readPreparedConnection.mockReturnValue({
+      httpBaseUrl: "http://127.0.0.1:43102/",
+      sealedAddress,
+    });
+    recordVisitForThread(threadRef, "http://desk.example.test:5173/docs", 2);
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]).toEqual([
+      { url: "http://localhost:5173/docs", lastVisitedAt: 2, title: "Docs" },
+    ]);
+  });
+
+  it("keeps one visit when a direct-only machine advertises a new address", () => {
+    useBrowserHistoryStore.getState().registerThreadProject(threadRef, "proj-a");
+    const path = ":5173/docs?tab=one#top";
+    readPreparedConnection.mockReturnValue({
+      httpBaseUrl: "http://127.0.0.1:43101/",
+      sealedAddress: "192.168.1.25:7443",
+    });
+    recordVisitForThread(threadRef, `http://192.168.1.25${path}`, 1);
+    readPreparedConnection.mockReturnValue(null);
+    readSavedSealedAddress.mockReturnValue("192.168.1.25:7443");
+    settle(`http://192.168.1.25${path}`, "Docs");
+    recordVisitForThread(threadRef, `http://unrelated.example.test${path}`, 2);
+    readPreparedConnection.mockReturnValue({
+      httpBaseUrl: "http://127.0.0.1:43102/",
+      sealedAddress: "[fd00::2]:7443",
+    });
+    recordVisitForThread(threadRef, `http://[fd00::2]${path}`, 3);
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]).toEqual([
+      { url: `http://localhost${path}`, lastVisitedAt: 3, title: "Docs" },
+      { url: `http://unrelated.example.test${path}`, lastVisitedAt: 2 },
+    ]);
+  });
+
+  it("keeps an ordinary direct environment's original visit URL", () => {
+    useBrowserHistoryStore.getState().registerThreadProject(threadRef, "proj-a");
+    readPreparedConnection.mockReturnValue({ httpBaseUrl: "http://192.168.1.25:3773/" });
+    const url = "http://192.168.1.25:5173/docs";
+    recordVisitForThread(threadRef, url, 1);
+    settle("http://localhost:5173/docs", "Docs");
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]).toEqual([
+      { url, lastVisitedAt: 1, title: "Docs" },
+    ]);
+  });
+
   it("never titles history from an Incognito page, whichever settles first", () => {
     useBrowserHistoryStore.getState().registerThreadProject(threadRef, "proj-a");
     settle("http://a.test/", "Private A", "tab_incognito", threadRef, INCOGNITO_BROWSER_PROFILE_ID);
@@ -179,6 +241,17 @@ describe("thread project resolution", () => {
 
 describe("pendingVisitsByThreadKey", () => {
   beforeEach(resetStores);
+
+  it("keeps a title that settled before the sealed address and project changed", () => {
+    readSavedSealedAddress.mockReturnValue("192.168.1.25:7443");
+    recordVisitForThread(threadRef, "http://192.168.1.25:5173/docs", 1);
+    settle("http://192.168.1.25:5173/docs", "Docs");
+    readSavedSealedAddress.mockReturnValue("192.168.1.26:7443");
+    useBrowserHistoryStore.getState().registerThreadProject(threadRef, "proj-a");
+    expect(useBrowserHistoryStore.getState().byProjectKey["proj-a"]).toEqual([
+      { url: "http://localhost:5173/docs", lastVisitedAt: 1, title: "Docs" },
+    ]);
+  });
 
   it("queues a visit recorded before registration and drains it in order on registration", () => {
     recordVisitForThread(threadRef, "http://a.test/", 1);

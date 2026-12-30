@@ -27,9 +27,12 @@ import {
   useThreadWorkspace,
 } from "~/state/entities";
 import { readPrimaryEnvironmentId, usePrimaryEnvironmentId } from "~/state/environments";
-import { readPreparedConnection } from "~/state/session";
 
-import { isLocalLoopbackHost, normalizeHostname } from "./browser/browserTargetResolver";
+import {
+  isLocalLoopbackHost,
+  normalizeHostname,
+  readBrowserEnvironment,
+} from "./browser/browserTargetResolver";
 import { useComposerDraftStore } from "./composerDraftStore";
 import {
   ensureClientSettingsHydrated,
@@ -490,9 +493,7 @@ export const useBrowserHistoryStore = create<BrowserHistoryStoreState>()((set, g
           environmentHostname: visit.environmentHostname,
         });
       if (pendingVisits)
-        recordPreviewTitles(ref, readThreadPreviewState(ref), {
-          urls: pendingVisits.map((visit) => visit.url),
-        });
+        recordPreviewTitles(ref, readThreadPreviewState(ref), { visits: pendingVisits });
     },
   });
 });
@@ -614,13 +615,16 @@ function resolveThreadProjectKey(ref: ScopedThreadRef): string | undefined {
   return projectKey;
 }
 
-export function recordVisitForThread(ref: ScopedThreadRef, url: string, at?: number): void {
+export function recordVisitForThread(ref: ScopedThreadRef, rawUrl: string, at?: number): void {
   const threadKey = scopedThreadKey(ref);
   const projectKey = resolveThreadProjectKey(ref);
   const state = useBrowserHistoryStore.getState();
   const visitAt = at ?? Date.now();
-  const connection = readPreparedConnection(ref.environmentId);
-  const environmentHostname = connection ? new URL(connection.httpBaseUrl).hostname : null;
+  const { hostname: environmentHostname, sealed } = readBrowserEnvironment(ref.environmentId);
+  // A direct-only machine can advertise a different address before this visit is filed.
+  const normalized = sealed ? normalizeHistoryUrl(rawUrl) : rawUrl;
+  if (normalized === null) return;
+  const url = sealed ? visitLookupKey(normalized, environmentHostname) : normalized;
   if (!projectKey) {
     useBrowserHistoryStore.setState({
       pendingVisitsByThreadKey: addPendingByThread(state.pendingVisitsByThreadKey, threadKey, {
@@ -633,7 +637,7 @@ export function recordVisitForThread(ref: ScopedThreadRef, url: string, at?: num
   }
   state.recordVisit(projectKey, url, visitAt, { environmentHostname });
   // A page can settle before the address bar records its visit.
-  recordPreviewTitles(ref, readThreadPreviewState(ref), { urls: [url] });
+  recordPreviewTitles(ref, readThreadPreviewState(ref), { visits: [{ url, environmentHostname }] });
 }
 
 /**
@@ -645,42 +649,50 @@ function recordPreviewTitles(
   ref: ScopedThreadRef,
   preview: ThreadPreviewState,
   only:
-    | { readonly urls: ReadonlyArray<string> }
+    | { readonly visits: ReadonlyArray<Pick<PendingVisit, "url" | "environmentHostname">> }
     | { readonly changedSince: ThreadPreviewState["sessions"] },
 ): void {
   const state = useBrowserHistoryStore.getState();
   const projectKey = state.projectKeyByThreadKey[scopedThreadKey(ref)];
   if (!projectKey) return;
-  const connection = readPreparedConnection(ref.environmentId);
-  const environmentHostname = connection ? new URL(connection.httpBaseUrl).hostname : null;
-  const titleKey = (url: string) => {
+  const { hostname, sealed } = readBrowserEnvironment(ref.environmentId);
+  const titleKey = (url: string, host = hostname) => {
     const normalized = normalizeHistoryUrl(url);
-    return normalized ? titleLookupKey(normalized, environmentHostname) : null;
+    return normalized ? titleLookupKey(normalized, host) : null;
   };
-  const visitKeys = "urls" in only ? new Set(only.urls.map(titleKey)) : null;
+  const visitKeys = "visits" in only ? new Set(only.visits.map(({ url }) => titleKey(url))) : null;
   // Resizes and list reconciles replace a session without loading a new page.
   const settledAgain = (session: PreviewSessionSnapshot, previous?: PreviewSessionSnapshot) =>
     previous?.navStatus._tag === "Success" &&
     session.navStatus._tag === "Success" &&
     previous.navStatus.url === session.navStatus.url &&
     previous.navStatus.title === session.navStatus.title;
-  const include = (session: PreviewSessionSnapshot, url: string) =>
-    "changedSince" in only
-      ? !settledAgain(session, only.changedSince[session.tabId])
-      : (visitKeys?.has(titleKey(url)) ?? false);
   // A fill uses the newest eligible title first because it only sets an untitled entry.
   const sessions = Object.values(preview.sessions).toSorted((a, b) =>
-    "urls" in only
+    "visits" in only
       ? b.updatedAt.localeCompare(a.updatedAt)
       : a.updatedAt.localeCompare(b.updatedAt),
   );
   for (const session of sessions) {
     const status = session.navStatus;
     if (session.profileId === INCOGNITO_BROWSER_PROFILE_ID) continue;
-    if (status._tag !== "Success" || !status.title || !include(session, status.url)) continue;
+    if (status._tag !== "Success" || !status.title) continue;
+    let environmentHostname = hostname;
+    if ("changedSince" in only) {
+      if (settledAgain(session, only.changedSince[session.tabId])) continue;
+    } else if (!visitKeys?.has(titleKey(status.url))) {
+      if (!sealed) continue;
+      const queued = only.visits.find(
+        (visit) =>
+          visit.environmentHostname !== hostname &&
+          titleKey(status.url, visit.environmentHostname) === titleKey(visit.url),
+      );
+      if (!queued) continue;
+      environmentHostname = queued.environmentHostname;
+    }
     state.setTitleForUrl(projectKey, status.url, status.title, {
       environmentHostname,
-      onlyIfUntitled: "urls" in only,
+      onlyIfUntitled: "visits" in only,
     });
   }
 }

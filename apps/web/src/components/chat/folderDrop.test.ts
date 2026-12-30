@@ -47,6 +47,14 @@ describe("folderDropTarget", () => {
       "local",
     ],
     [
+      "a sealed machine behind a loopback gateway",
+      {
+        ...thinClient,
+        connection: savedServer("http://127.0.0.1:41000", "sealed:saved-local:desk"),
+      },
+      "remote",
+    ],
+    [
       "a saved loopback server when an upload would work instead",
       {
         ...thinClient,
