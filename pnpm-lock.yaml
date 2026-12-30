@@ -2598,6 +2598,9 @@ importers:
       '@t3tools/contracts':
         specifier: workspace:*
         version: link:../contracts
+      asn1js:
+        specifier: 3.0.10
+        version: 3.0.10
       culori:
         specifier: 'catalog:'
         version: 4.0.2
@@ -2640,6 +2643,9 @@ importers:
       micromark-util-subtokenize:
         specifier: 'catalog:'
         version: 2.1.0
+      pkijs:
+        specifier: 3.4.0
+        version: 3.4.0
       property-information:
         specifier: ^7.2.0
         version: 7.2.0

@@ -213,6 +213,60 @@ export const readPairingAppLink = (value: string): string | null => {
   return url.searchParams.get(PAIRING_APP_LINK_PARAM)?.trim() || null;
 };
 
+const SEALED_LINK =
+  /^agentuplink-sealed-0:\/\/([a-z0-9.:-]{0,260})\/([\w-]{43})\.([\w-]{43})(?:\?direct=(.{1,2200}))?$/i;
+const MOST_DIRECT_ADDRESSES = 8;
+const DIRECT_ADDRESS = /^(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):(\d{1,5})$/i;
+
+/** Where a machine takes connections itself: a host and a port, such as `192.168.1.5:7443`. */
+const isDirectAddress = (value: string): boolean => {
+  const port = Number(DIRECT_ADDRESS.exec(value)?.[1] ?? 0);
+  return port > 0 && port <= 65_535;
+};
+
+/** The addresses a machine says it has, or `null` for anything else. */
+export const readDirectAddresses = (said: unknown): string[] | null =>
+  Array.isArray(said) &&
+  said.length <= MOST_DIRECT_ADDRESSES &&
+  said.every((one): one is string => typeof one === "string" && isDirectAddress(one))
+    ? said
+    : null;
+
+export interface SealedPairingLink {
+  /** Without a hostname it is not at any T3 Connect server. */
+  readonly machine: {
+    readonly hostname: string;
+    readonly key: string;
+    readonly direct?: readonly string[];
+  };
+  /** Lets one app in at the machine, once. */
+  readonly secret: string;
+  readonly pairingCode: string;
+}
+
+/**
+ * Reads the link a machine shows for a connection that the T3 Connect server cannot read. It is no
+ * web address on purpose: a page that server sends could read one that a browser opened.
+ */
+export const readSealedPairingLink = (value: string): SealedPairingLink | null => {
+  const [link = "", fragment = ""] = value.trim().split("#", 2);
+  const [, hostname = "", key, secret, addresses] = SEALED_LINK.exec(link) ?? [];
+  const direct = addresses === undefined ? [] : readDirectAddresses(addresses.split(","));
+  const pairingCode = new URLSearchParams(fragment).get(PAIRING_TOKEN_PARAM)?.trim();
+  if (!key || !secret || !pairingCode || direct === null) return null;
+  if (hostname === "" && direct.length === 0) return null;
+  const machine = { hostname: hostname.toLowerCase(), key };
+  return {
+    machine: direct.length === 0 ? machine : { ...machine, direct },
+    secret,
+    pairingCode,
+  };
+};
+
+/** What to call the place of such a machine. */
+export const sealedMachineAddress = (machine: SealedPairingLink["machine"]): string =>
+  machine.hostname || (machine.direct?.[0] ?? "");
+
 export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;
   readonly host?: string;
