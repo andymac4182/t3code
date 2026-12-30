@@ -1,9 +1,11 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  type ConnectionCatalogEntry,
   type ConnectionRegistration,
   type ConnectionRoute,
   ConnectionCredential,
@@ -12,9 +14,12 @@ import {
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import {
   connectionRouteId,
+  entryWithRoutes,
   routesAfterRemoving,
   routesAfterSignOut,
+  targetWithLabel,
 } from "../connection/routes.ts";
+import type { ServerRouteUpdate } from "./persistence.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -110,7 +115,7 @@ export function remoteDpopGeneration(document: ConnectionCatalogDocument, id: En
   return document.remoteDpopEvictions?.find((item) => item.environmentId === id)?.generation ?? 0;
 }
 
-function evictRemoteDpopToken(document: ConnectionCatalogDocument, id: EnvironmentId) {
+export function evictRemoteDpopToken(document: ConnectionCatalogDocument, id: EnvironmentId) {
   return {
     ...document,
     remoteDpopTokens: document.remoteDpopTokens.filter((token) => token.environmentId !== id),
@@ -153,6 +158,23 @@ function savedRoutes(
   });
 }
 
+export function catalogEntry(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ConnectionCatalogEntry | undefined {
+  const routes = savedRoutes(document, environmentId);
+  const first = routes[0];
+  if (!first) return undefined;
+  return entryWithRoutes(
+    {
+      ...first,
+      enabled: !document.disabledEnvironmentIds.includes(environmentId),
+      ...(document.pinnedEnvironmentIds.includes(environmentId) ? { pinned: true } : {}),
+    },
+    routes,
+  );
+}
+
 /**
  * Records owned by a dropped route go with it; the environment keeps its
  * position in the catalog. An empty list leaves the environment's other records
@@ -186,6 +208,58 @@ export function setRoutesInCatalog(
     targets: [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)],
     ...(lastConnectedRoutes === undefined ? {} : { lastConnectedRoutes }),
   };
+}
+
+export function catalogMatchesRoutes(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  expected: ReadonlyArray<ConnectionRoute>,
+): boolean {
+  const saved = savedRoutes(document, environmentId);
+  return (
+    saved.length === expected.length &&
+    saved.every(
+      ({ target, profile }, index) =>
+        Equal.equals(target, expected[index]!.target) &&
+        Equal.equals(profile, expected[index]!.profile),
+    )
+  );
+}
+
+export function applyServerUpdateInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  update: ServerRouteUpdate,
+): ConnectionCatalogDocument | undefined {
+  if ("label" in update) {
+    const saved = catalogRoutes(document, environmentId);
+    if (saved.every((target) => target.label === update.label)) return undefined;
+    return {
+      ...document,
+      targets: document.targets.map((target) =>
+        target.environmentId === environmentId ? targetWithLabel(target, update.label) : target,
+      ),
+    };
+  }
+
+  // A discovery report was computed against a particular route order and set of profiles.
+  // Discard it if another tab edited either, even when it reused a connection ID.
+  if (!catalogMatchesRoutes(document, environmentId, update.expected)) return undefined;
+  const next = setRoutesInCatalog(
+    document,
+    environmentId,
+    update.routes.map(({ target }) => target as PersistedConnectionTarget),
+  );
+  let profiles = next.profiles;
+  const previous = new Map(next.profiles.map((profile) => [profile.connectionId, profile]));
+  for (const route of update.routes) {
+    const profile = Option.getOrUndefined(route.profile);
+    if (profile === undefined || Equal.equals(previous.get(profile.connectionId), profile)) {
+      continue;
+    }
+    profiles = replaceCatalogValue(profiles, (value) => value.connectionId, profile);
+  }
+  return { ...next, profiles };
 }
 
 export function registerConnectionInCatalog(
