@@ -4,8 +4,8 @@ import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 
 import { expect, it } from "@effect/vitest";
+import { makeTestSealedIdentity } from "@t3tools/shared/testing/sealedIdentity";
 
-import { MACHINE } from "../../../desktop/src/sealed/testKeys.ts";
 import {
   acceptSealedHostTls,
   sealedHostPreflightPass,
@@ -14,7 +14,9 @@ import {
 
 const ALPN = "agentuplink-sealed-mtls/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
-const APP_KEY = NodeCrypto.createPrivateKey(MACHINE.key);
+const MACHINE = await makeTestSealedIdentity("host");
+const APP = await makeTestSealedIdentity("client");
+const APP_KEY = NodeCrypto.createPrivateKey(APP.key);
 
 function publicPoint(key: NodeCrypto.KeyObject): Buffer {
   const jwk = NodeCrypto.createPublicKey(key).export({ format: "jwk" });
@@ -144,7 +146,7 @@ async function openPair(options: {
   const client = NodeTls.connect({
     host: "127.0.0.1",
     port: address.port,
-    ...(options.clientCertificate === false ? {} : { key: MACHINE.key, cert: MACHINE.certificate }),
+    ...(options.clientCertificate === false ? {} : { key: APP.key, cert: APP.certificate }),
     rejectUnauthorized: false,
     ALPNProtocols: options.clientAlpn ?? [ALPN],
     minVersion: "TLSv1.3",

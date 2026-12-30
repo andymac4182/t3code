@@ -14,7 +14,7 @@ import {
   openSealedConnection,
   probeSealedHttp,
   SealedConnectionError,
-  setSealedHttpActive,
+  setSealedHttpActivity,
   type MachineAbilities,
   type SealedConnectionOptions,
 } from "./sealedConnection.ts";
@@ -41,6 +41,7 @@ const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
  */
 type Lane = "sockets" | "requests";
 const LANES: readonly Lane[] = ["sockets", "requests"];
+const partner = (lane: Lane): Lane => (lane === "sockets" ? "requests" : "sockets");
 
 interface Probe extends DirectAddress {
   /** A fixed dial can still win after a move, but cannot stand in for one on the new network. */
@@ -60,6 +61,9 @@ interface Pending {
 interface Opening {
   readonly way: Promise<Way>;
   acceptedUpgrades?: boolean;
+  /** Only an admitted pair can share a failed route. */
+  established?: Way;
+  partnerLost?: boolean;
   /** Until admission or the first submission, the last waiter can still stop the lane. */
   pending?: Pending;
   handoff?: PromiseWithResolvers<void> & { moved?: boolean; offered?: boolean };
@@ -354,6 +358,12 @@ export async function openSealedGateway(
   };
 
   const unavailable = (lane: Lane, opening: Opening, error?: unknown) => {
+    // A retry can observe a destroyed session before Node emits close. Remember
+    // which lane shared its route before forgetting the failed session.
+    if (opening.established && lanes.get(lane) === opening) {
+      const sibling = lanes.get(partner(lane));
+      if (sibling?.established?.direct === opening.established.direct) sibling.partnerLost = true;
+    }
     const pending = opening.pending;
     if (
       !pending ||
@@ -364,6 +374,19 @@ export async function openSealedGateway(
     if (opening.handoff) return;
     opening.handoff = Promise.withResolvers<void>();
     pending.replacement?.start();
+  };
+
+  // Keep pinging until the last submitted stream ends. Closing the session now
+  // would stop Node's pings and leave a silent connection undetected.
+  const retire = (lane: Lane, opening: Opening, way: Way) => {
+    admitted(opening);
+    forget(lane, opening);
+    const { http } = way.connection;
+    const session = sessions.get(http);
+    if (!session) return;
+    session.retired = true;
+    session.ready.resolve();
+    if (session.streams.size === 0) http.close();
   };
 
   /** Check and install together so a stale candidate never retires a live lane. */
@@ -387,6 +410,24 @@ export async function openSealedGateway(
         admitted(opening);
       }
       session.ready.resolve();
+      if (lane === "sockets" && !opening.acceptedUpgrades) return;
+      if (closed || lanes.get(lane) !== opening || http.destroyed || http.closed) return;
+      opening.established = way;
+      const other = partner(lane);
+      const sibling = lanes.get(other);
+      if (!sibling?.established) return;
+      const lost = sibling.partnerLost;
+      delete sibling.partnerLost;
+      if (sibling.established.direct === way.direct) return;
+
+      // A probe can restore direct access before the old relay times out.
+      // Keep an in-progress promotion or a working WebSocket route if the new
+      // peer only supports HTTP. Submitted streams always drain in place.
+      const canPromote =
+        way.direct &&
+        !sibling.promotions.size &&
+        (other === "requests" || canUpgrade(http, opening));
+      if (lost || canPromote) retire(other, sibling, sibling.established);
     };
     if (lane === "sockets") {
       if (canUpgrade(http, opening)) wake();
@@ -424,11 +465,11 @@ export async function openSealedGateway(
       throw new SealedConnectionError("unreachable");
     const stream = http.request(headers, { endStream });
     session.streams.add(stream);
-    setSealedHttpActive(http, true);
+    setSealedHttpActivity(http, stream);
     stream.once("close", () => {
       session.streams.delete(stream);
       if (session.streams.size !== 0) return;
-      setSealedHttpActive(http, false);
+      setSealedHttpActivity(http, null);
       if (session.retired) http.close();
     });
     return stream;
@@ -453,15 +494,7 @@ export async function openSealedGateway(
       (old) => {
         if (lanes.get(lane) !== current || old.direct) return better.connection.http.destroy();
         if (!installDirect(lane, better)) return;
-        admitted(current);
-        forget(lane, current);
-        // Not `close` yet: Node pings a session no more after that, and then a dead one is not seen.
-        const { http } = old.connection;
-        const session = sessions.get(http);
-        if (!session) return;
-        session.retired = true;
-        session.ready.resolve();
-        if (session.streams.size === 0) http.close();
+        retire(lane, current, old);
       },
       () => better.connection.http.destroy(),
     );
@@ -628,8 +661,7 @@ export async function openSealedGateway(
     lanes.set(lane, opening);
     opening.way.catch((error: unknown) => unavailable(lane, opening, error));
     // A window that comes back wants both, and two at once cost no more time than one.
-    if (mode === "both" && invite === undefined)
-      open(lane === "sockets" ? "requests" : "sockets", deadline, "single");
+    if (mode === "both" && invite === undefined) open(partner(lane), deadline, "single");
     return opening;
   };
 

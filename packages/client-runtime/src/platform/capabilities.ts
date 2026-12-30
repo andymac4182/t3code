@@ -71,8 +71,20 @@ export interface CloudSessionIdentity {
 }
 
 export interface CloudSessionHandle {
+  /** A proof tied to this exact account. Absent for servers that do not offer renewal. */
+  readonly signIn?: Effect.Effect<Option.Option<AccountSignIn>>;
   readonly identity: CloudSessionIdentity;
   readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
+}
+
+/** One sign-in to the account on this device. */
+export interface AccountSignIn {
+  readonly id: string;
+  /**
+   * A token that proves to a host that this sign-in is live, and nothing more: the relay refuses it.
+   * Hosts must never see `CloudSession.clerkToken`, which acts for the account.
+   */
+  readonly proveLive: Effect.Effect<Option.Option<string>>;
 }
 
 export class CloudSession extends Context.Service<
@@ -80,6 +92,8 @@ export class CloudSession extends Context.Service<
   {
     readonly identity: Effect.Effect<Option.Option<CloudSessionIdentity>>;
     readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
+    /** Without it, hosts can't renew this device's access while the relay is out. */
+    readonly signIn?: Effect.Effect<Option.Option<AccountSignIn>>;
     /** All signed-in relay sessions (hosted + custom servers). Absent in single-session tests. */
     readonly sessions?: Effect.Effect<ReadonlyArray<CloudSessionHandle>>;
     /** Look up the signed-in session for a specific relay origin (undefined = default hosted). */

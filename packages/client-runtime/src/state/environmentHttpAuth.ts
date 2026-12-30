@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/environment";
 import * as Result from "effect/Result";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import { SEALED_ROUTE_PROBE_TIMEOUT_MS } from "@t3tools/shared/remote";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
@@ -15,6 +16,7 @@ import type * as HttpMethod from "effect/http/HttpMethod";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection, PreparedHttpAuthorization } from "../connection/model.ts";
+import { isSealedTarget, relayForTarget } from "../connection/routes.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -231,12 +233,18 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
     return Effect.void;
   };
 
+  // A loopback gateway can still be waiting for a slow carrier to reconnect.
+  const sealed = isSealedTarget(input.prepared.target);
+  const timeoutMs = sealed
+    ? Math.max(input.timeoutMs, SEALED_ROUTE_PROBE_TIMEOUT_MS)
+    : input.timeoutMs;
   let httpBaseUrl = input.prepared.httpBaseUrl;
   let requestInFlight = false;
   const requestUrlFor = (baseUrl: string) =>
     input.url(makeEnvironmentHttpApiUrlBuilder(baseUrl)[input.group]);
   return yield* Effect.gen(function* () {
     let rejectedAccessToken: string | undefined;
+    let retriedRead = false;
     for (;;) {
       let authorization = input.prepared.httpAuthorization;
       if (authorization?._tag === "Dpop") {
@@ -263,10 +271,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
           const current = yield* remote.value
             .authorizeDpopHttp({
               expectedEnvironmentId: input.prepared.environmentId,
-              ...(input.prepared.target._tag === "RelayConnectionTarget" &&
-              input.prepared.target.relayUrl !== undefined
-                ? { relayUrl: input.prepared.target.relayUrl }
-                : {}),
+              ...relayForTarget(input.prepared.target),
               ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
               ...(input.prepared.target._tag === "RelayConnectionTarget"
                 ? {}
@@ -292,7 +297,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
       requestInFlight = true;
       const result = yield* executeEnvironmentHttpRequest(
         requestUrl,
-        input.timeoutMs,
+        timeoutMs,
         withEnvironmentRequestInit(
           authorization,
           input.requestInit,
@@ -302,6 +307,19 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
       requestInFlight = false;
 
       if (Result.isFailure(result)) {
+        // A gateway can lose the old carrier just after submission. Reissue only
+        // an access read, with a fresh proof and within the original deadline.
+        if (
+          sealed &&
+          !retriedRead &&
+          input.group === "auth" &&
+          input.method === "GET" &&
+          result.failure._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
+          result.failure.status === 502
+        ) {
+          retriedRead = true;
+          continue;
+        }
         if (
           authorization?._tag === "Dpop" &&
           rejectedAccessToken === undefined &&
@@ -339,14 +357,14 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
     }
   }).pipe(
     Effect.timeoutOrElse({
-      duration: input.timeoutMs,
+      duration: timeoutMs,
       orElse: () =>
         (requestInFlight ? reportHttpOriginTransportFailure(httpBaseUrl) : Effect.void).pipe(
           Effect.andThen(
             Effect.fail(
               new RemoteEnvironmentAuthTimeoutError({
                 requestUrl: requestUrlFor(httpBaseUrl),
-                timeoutMs: input.timeoutMs,
+                timeoutMs,
               }),
             ),
           ),

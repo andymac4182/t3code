@@ -33,8 +33,16 @@ type Editing =
   | { readonly what: "ai"; readonly name: string; readonly title: string };
 
 /** What the admins of a team decide about everyone's cloud machines. */
-export function CloudMachineTeamSettings({ accountId }: { readonly accountId: string }) {
-  const searchableSetting = useSearchableSetting();
+export function CloudMachineTeamSettings({
+  accountId,
+  server,
+  searchTarget,
+}: {
+  readonly searchTarget: boolean;
+  readonly accountId: string;
+  readonly server: string;
+}) {
+  const setting = useSearchableSetting()("cloud-machines-team");
   const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
@@ -65,7 +73,8 @@ export function CloudMachineTeamSettings({ accountId }: { readonly accountId: st
 
   return (
     <SettingsSection
-      {...searchableSetting("cloud-machines-team")}
+      id={searchTarget ? setting.id : undefined}
+      title={[setting.title, server].join(" · ")}
       description={gt`What you decide here is for everyone who signs in to your server. Only admins see it.`}
     >
       {team === null ? (

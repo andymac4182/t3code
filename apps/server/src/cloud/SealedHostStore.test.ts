@@ -198,22 +198,43 @@ describe("SealedHostStore", () => {
   it("caps approved devices without consuming the next invite", async () => {
     await withStateDir(async (stateDir) => {
       const store = new SealedHostStore(stateDir);
-      for (let index = 0; index < 256; index++) {
-        const invite = await store.issueInvite();
-        expect(
-          await store.authorize({ publicPoint: publicPoint(), invite, name: `Device ${index}` }),
-        ).toEqual({ allowed: true });
-      }
-
-      const invite = await store.issueInvite();
-      const first = Buffer.from("tls client hello at capacity");
+      // Seed a nearly full store in one write. Exercise the last slot and a
+      // refused invitation through the same durable operations as a real host.
+      const finalInvite = await store.issueInvite();
+      const statePath = NodePath.join(stateDir, "sealed-host", "state.json");
+      const state = JSON.parse(await NodeFSP.readFile(statePath, "utf8")) as object;
+      const approvals = Array.from({ length: 255 }, (_, index) => {
+        const point = publicPoint();
+        return {
+          id: deviceId(point),
+          publicPoint: point.toString("base64url"),
+          name: `Device ${index}`,
+          createdAt: 1,
+        };
+      });
+      await NodeFSP.writeFile(statePath, JSON.stringify({ ...state, approvals }));
+      const finalPoint = publicPoint();
       expect(
-        await store.authorize({ publicPoint: publicPoint(), invite, name: "Last device" }),
-      ).toEqual({ allowed: false, why: "unavailable" });
-      expect(await store.allowsDirect(first, sealedHostPreflightPass(first, { invite }))).toBe(
-        true,
-      );
+        await store.authorize({
+          publicPoint: finalPoint,
+          invite: finalInvite,
+          name: "Last device",
+        }),
+      ).toEqual({ allowed: true });
+
+      const next = { publicPoint: publicPoint(), invite: await store.issueInvite(), name: "Next" };
+      expect(await store.authorize(next)).toEqual({ allowed: false, why: "unavailable" });
+      const first = Buffer.from("tls client hello at capacity");
+      const pass = sealedHostPreflightPass(first, { invite: next.invite });
+      expect(await store.allowsDirect(first, pass)).toBe(true);
       expect(await store.list()).toHaveLength(256);
+
+      expect(await store.remove(deviceId(finalPoint))).toBe(true);
+      const restarted = new SealedHostStore(stateDir);
+      expect(await restarted.authorize(next)).toEqual({ allowed: true });
+      expect(await restarted.allowsDirect(first, pass)).toBe(false);
+      expect(await restarted.isApproved(deviceId(next.publicPoint))).toBe(true);
+      expect(await restarted.list()).toHaveLength(256);
     });
   });
 

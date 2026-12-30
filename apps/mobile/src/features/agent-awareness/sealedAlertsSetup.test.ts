@@ -17,6 +17,7 @@ const HOME = EnvironmentId.make("home");
 const WORK = EnvironmentId.make("work");
 const STEPS = {
   discover: "read the server's settings",
+  load: "load the address",
   create: "get an address",
   cancel: "cancel an address",
   send: "tell a machine",
@@ -76,7 +77,7 @@ function world() {
         step("cancel", () => {
           state.addresses = state.addresses.filter((held) => held !== address);
         }),
-      loadAddress: Effect.sync(() => state.saved),
+      loadAddress: step("load", () => state.saved),
       saveAddress: (address) => Effect.sync(() => void (state.saved = address)),
       environments: () => state.connected,
       send: (environmentId, phone) =>
@@ -219,6 +220,20 @@ describe("sealed alerts setup", () => {
       state.failing.clear();
       yield* setup.shareWithEnvironments;
       expect(state.received).toHaveLength(1);
+    }),
+  );
+
+  it.effect("signing out deletes the native keys even if address storage cannot be read", () =>
+    Effect.gen(function* () {
+      const { state, launch } = world();
+      const setup = launch();
+      yield* setup.start(request());
+      state.failing.add("load");
+      yield* setup.stop;
+      expect(state.keysDeleted).toBe(1);
+      state.failing.clear();
+      yield* launch().stop;
+      expect(state.addresses).toEqual([]);
     }),
   );
 

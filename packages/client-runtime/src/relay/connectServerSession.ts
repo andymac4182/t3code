@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/global-date -- plain callbacks the account service runs outside an Effect runtime
+import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import type * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
 import * as Schema from "effect/Schema";
@@ -14,10 +15,7 @@ import {
 
 const REFRESH_EARLY_MS = 60_000;
 
-/**
- * The one server in use, saved whole: tokens never lie apart from the server they belong to, and
- * choosing another server replaces both.
- */
+/** The server and its sign-in are always stored together. */
 export const ConnectServerRecord = Schema.Struct({
   server: ConnectServer,
   account: Schema.NullOr(ConnectServerAccount),
@@ -33,7 +31,7 @@ const isFresh = (account: ConnectServerAccount): boolean =>
 export const connectServerAccountId = (
   server: Pick<ConnectServer, "url">,
   account: Pick<ConnectServerAccount, "subject">,
-): string => `${server.url}#${account.subject}`;
+): string => `${normalizeSecureRelayUrl(server.url) ?? server.url}#${account.subject}`;
 
 export interface ConnectServerSession extends CloudAccountSource {
   readonly server: ConnectServer;
@@ -63,7 +61,10 @@ export function createConnectServerSession(options: {
    * A refresh token works once, so two windows using the same one would end the sign-in.
    */
   readonly exclusively?: <A>(
-    refresh: (saved: ConnectServerRecord | null) => Promise<A>,
+    refresh: (
+      saved: ConnectServerRecord | null,
+      saveLocked?: (record: ConnectServerRecord) => Promise<void>,
+    ) => Promise<A>,
   ) => Promise<A>;
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) => Promise<A>;
 }): ConnectServerSession {
@@ -105,7 +106,10 @@ export function createConnectServerSession(options: {
     show(saved?.account ?? null);
   };
 
-  const refresh = async (current: ConnectServerAccount): Promise<string | null> => {
+  const refresh = async (
+    current: ConnectServerAccount,
+    saveLocked?: (record: ConnectServerRecord) => Promise<void>,
+  ): Promise<string | null> => {
     try {
       const grant = await options.runPromise(
         refreshConnectServerGrant({ server, clientId, refreshToken: current.grant.refreshToken }),
@@ -115,13 +119,19 @@ export function createConnectServerSession(options: {
       if (account === current) {
         account = next;
         // The old refresh token stops working soon, so the new one is saved before it is relied on.
-        await save();
+        if (saveLocked) await saveLocked({ server, account: next });
+        else await save();
       }
       return grant.accessToken;
     } catch (error) {
       if (isConnectServerSessionEndedError(error)) {
         if (signedOutAccount === current) signedOutAccount = null;
-        if (account === current) await setAccount(null);
+        if (account === current) {
+          if (saveLocked) {
+            show(null);
+            await saveLocked({ server, account: null });
+          } else await setAccount(null);
+        }
         return null;
       }
       if (current.grant.expiresAtMillis > Date.now()) return current.grant.accessToken;
@@ -133,15 +143,16 @@ export function createConnectServerSession(options: {
     const current = account ?? signedOutAccount;
     if (current === null) return Promise.resolve(null);
     if (options.exclusively === undefined || current === signedOutAccount) return refresh(current);
-    return options.exclusively(async (record) => {
+    return options.exclusively(async (record, saveLocked) => {
       // Another window may have moved to another server, whose tokens must not reach this one.
       const sameServer = record?.server.url === server.url ? record : null;
       const saved = sameServer?.account ?? null;
       if (account !== current) return account?.grant.accessToken ?? null;
-      if (saved?.grant.refreshToken === current.grant.refreshToken) return await refresh(current);
+      if (saved?.grant.refreshToken === current.grant.refreshToken)
+        return await refresh(current, saveLocked);
       adopt(sameServer);
       if (saved === null) return null;
-      return isFresh(saved) ? saved.grant.accessToken : await refresh(saved);
+      return isFresh(saved) ? saved.grant.accessToken : await refresh(saved, saveLocked);
     });
   };
 
@@ -208,22 +219,24 @@ const decodeStoreV2 = Schema.decodeOption(ConnectServerStoreJson);
 const decodeRecordV1 = Schema.decodeOption(ConnectServerRecordJson);
 const encodeStoreV2 = Schema.encodeSync(ConnectServerStoreJson);
 
+function normalizedRecords(
+  records: ReadonlyArray<ConnectServerRecord>,
+): ReadonlyArray<ConnectServerRecord> {
+  const seen = new Set<string>();
+  return records.flatMap((entry) => {
+    const url = normalizeSecureRelayUrl(entry.server.url);
+    if (url === null || seen.has(url)) return [];
+    seen.add(url);
+    return url === entry.server.url ? [entry] : [{ ...entry, server: { ...entry.server, url } }];
+  });
+}
+
 /** Decodes either v2 (multiple servers) or legacy v1 (single server), deduplicating by origin. */
 export function decodeConnectServerRecords(raw: string): ReadonlyArray<ConnectServerRecord> | null {
   const v2 = decodeStoreV2(raw);
-  if (v2._tag === "Some") {
-    const seen = new Set<string>();
-    return v2.value.servers.filter((entry) => {
-      if (seen.has(entry.server.url)) return false;
-      seen.add(entry.server.url);
-      return true;
-    });
-  }
+  if (v2._tag === "Some") return normalizedRecords(v2.value.servers);
   const v1 = decodeRecordV1(raw);
-  if (v1._tag === "Some") {
-    return [v1.value];
-  }
-  return null;
+  return v1._tag === "Some" ? normalizedRecords([v1.value]) : null;
 }
 
 /** Encodes a list of custom server records, or null when empty so the store can be cleared. */
@@ -232,6 +245,19 @@ export function encodeConnectServerRecords(
 ): string | null {
   if (records.length === 0) return null;
   return encodeStoreV2({ version: 2, servers: records });
+}
+
+/** Change one server without reordering the other saved accounts. */
+export function updateConnectServerRecord(
+  records: ReadonlyArray<ConnectServerRecord>,
+  url: string,
+  record: ConnectServerRecord | null,
+): ReadonlyArray<ConnectServerRecord> {
+  return record === null
+    ? records.filter((entry) => entry.server.url !== url)
+    : records.some((entry) => entry.server.url === url)
+      ? records.map((entry) => (entry.server.url === url ? record : entry))
+      : [...records, record];
 }
 
 export interface ConnectServerRegistry {
@@ -281,11 +307,27 @@ export function createConnectServerRegistry(options: {
     for (const listener of listeners) listener();
   };
 
-  const persistAll = (): Promise<void> => {
-    const records = currentRecords();
-    const run = saves.then(() => options.save(records));
-    saves = run.catch(() => undefined);
+  // Merge just the changed origin with the latest records while holding the browser lock.
+  // A refresh already owns that lock, so it receives a writer that does not acquire it again.
+  let stored = normalizedRecords(options.initialRecords);
+  const transact = <A>(operation: (records: ReadonlyArray<ConnectServerRecord>) => Promise<A>) => {
+    const run = saves.then(() =>
+      options.exclusively ? options.exclusively(operation) : operation(stored),
+    );
+    saves = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
+  };
+  const write = async (
+    records: ReadonlyArray<ConnectServerRecord>,
+    url: string,
+    record: ConnectServerRecord | null,
+  ) => {
+    const next = updateConnectServerRecord(records, url, record);
+    await options.save(next);
+    stored = next;
   };
 
   const attachSession = (record: ConnectServerRecord): ConnectServerSession => {
@@ -293,18 +335,16 @@ export function createConnectServerRegistry(options: {
     const session = createConnectServerSession({
       record,
       clientId: options.clientId,
-      save: async () => {
-        if (!sessions.has(serverUrl)) return;
-        await persistAll();
-      },
-      ...(options.exclusively === undefined
-        ? {}
-        : {
-            exclusively: (refresh) =>
-              options.exclusively!((all) =>
-                refresh(all.find((entry) => entry.server.url === serverUrl) ?? null),
-              ),
+      save: (next) =>
+        transact(async (records) => {
+          if (sessions.get(serverUrl) === session) await write(records, serverUrl, next);
+        }),
+      exclusively: (refresh) =>
+        transact((records) =>
+          refresh(records.find((entry) => entry.server.url === serverUrl) ?? null, async (next) => {
+            if (sessions.get(serverUrl) === session) await write(records, serverUrl, next);
           }),
+        ),
       runPromise: options.runPromise,
     });
     session.subscribe(emit);
@@ -312,7 +352,7 @@ export function createConnectServerRegistry(options: {
     return session;
   };
 
-  for (const record of options.initialRecords) {
+  for (const record of stored) {
     if (!sessions.has(record.server.url)) {
       attachSession(record);
     }
@@ -321,41 +361,43 @@ export function createConnectServerRegistry(options: {
 
   return {
     getSessions: () => snapshot,
-    getSession: (serverUrl) => sessions.get(serverUrl) ?? null,
+    getSession: (serverUrl) =>
+      sessions.get(normalizeSecureRelayUrl(serverUrl) ?? serverUrl) ?? null,
     getRecords: currentRecords,
     subscribe: (onChange) => {
       listeners.add(onChange);
       return () => listeners.delete(onChange);
     },
     signIn: async (server, account) => {
-      const existing = sessions.get(server.url);
+      const url = normalizeSecureRelayUrl(server.url);
+      if (url === null) throw new Error("Invalid T3 Connect server origin.");
+      const record = { server: { ...server, url }, account };
+      await transact((records) => write(records, url, record));
+      // A failed write must not activate a session that would disappear on restart.
+      const existing = sessions.get(url);
       if (existing) {
-        await existing.signIn(server, account);
-        emit();
+        existing.adopt(record);
         return existing;
       }
-      const created = attachSession({ server, account });
-      await persistAll();
+      const created = attachSession(record);
       emit();
       return created;
     },
     signOut: async (serverUrl) => {
-      const existing = sessions.get(serverUrl);
-      if (!existing) return;
-      await existing.signOut();
-      emit();
+      await sessions.get(normalizeSecureRelayUrl(serverUrl) ?? serverUrl)?.signOut();
     },
     remove: async (serverUrl) => {
-      const existing = sessions.get(serverUrl);
+      const url = normalizeSecureRelayUrl(serverUrl) ?? serverUrl;
+      const existing = sessions.get(url);
       if (!existing) return;
-      if (existing.getAccount() !== null) {
-        await existing.signOut();
-      }
-      sessions.delete(serverUrl);
-      await persistAll();
+      if (existing.getAccount() !== null) await existing.signOut();
+      await transact((records) => write(records, url, null));
+      sessions.delete(url);
       emit();
     },
-    adopt: (records) => {
+    adopt: (incoming) => {
+      const records = normalizedRecords(incoming);
+      stored = records;
       const incomingUrls = new Set(records.map((entry) => entry.server.url));
       for (const [url, existing] of sessions) {
         if (!incomingUrls.has(url)) {

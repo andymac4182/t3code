@@ -42,11 +42,13 @@ export const removeCloudEnvironments = createRuntimeCommand(connectionAtomRuntim
     const relayUrl = typeof input === "object" && input !== null ? input.relayUrl : undefined;
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const entries = yield* SubscriptionRef.get(registry.entries);
-    const environmentIds = new Set(
-      [...entries.values()]
+    const unlisted = yield* registry.unlisted();
+    const environmentIds = new Set([
+      ...[...entries.values()]
         .filter((entry) => removedWithRelay(entry, relayUrl))
         .map((entry) => entry.target.environmentId),
-    );
+      ...(relayUrl === undefined ? unlisted : yield* registry.unlisted(relayUrl)),
+    ]);
     // Backup failure must retain local file owners so a later sign-in can retry.
     yield* Effect.tryPromise({
       // Resolve draft owners against every environment, not just the removed ones.
@@ -54,7 +56,8 @@ export const removeCloudEnvironments = createRuntimeCommand(connectionAtomRuntim
         archiveCloudComposerDrafts(
           accountId,
           environmentIds,
-          [...entries.values()].map((entry) => entry.target.environmentId),
+          [...entries.keys(), ...unlisted],
+          relayUrl,
         ),
       catch: (cause) =>
         new CloudDraftArchiveError({

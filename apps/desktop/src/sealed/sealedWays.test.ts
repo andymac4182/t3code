@@ -539,3 +539,39 @@ it("opens a saved machine on its own address when the relay cannot be reached", 
   expect(await app.ask()).toBe("direct/read");
   expect(home.attempts()).toBeGreaterThan(0);
 });
+
+it("abandons an unfinished upload when the machine disconnects and allows a new request", async () => {
+  const started = Promise.withResolvers<NodeHttp2.ServerHttp2Stream>();
+  const home = await machine(MACHINE, {
+    holdFirst(stream) {
+      stream.once("data", () => {
+        stream.pause();
+        started.resolve(stream);
+      });
+    },
+  });
+  const saved = options(MACHINE);
+  const open = async () => {
+    const { connection } = await openDirectWay(saved, [home.address]);
+    ends.push(() => connection.http.destroy());
+    return connection.http;
+  };
+  const session = await open();
+  const upload = session.request({ ":method": "POST", ":path": "/partial" });
+  upload.on("error", () => undefined);
+  const closed = new Promise<void>((resolve) => upload.once("close", resolve));
+  const disconnected = new Promise<void>((resolve) => session.once("close", resolve));
+  upload.write("first");
+  const receiving = await started.promise;
+  // Send more than the receive window while the machine closes its end.
+  receiving.session?.destroy();
+  upload.end(Buffer.alloc(512 * 1024));
+  await Promise.all([closed, disconnected]);
+  expect(upload.writableFinished).toBe(false);
+
+  const next = (await open()).request({ ":path": "/after" });
+  const chunks: Buffer[] = [];
+  for await (const chunk of next) chunks.push(Buffer.from(chunk));
+  expect(Buffer.concat(chunks).toString()).toBe("answered /after");
+  expect(home.requests).toEqual(["/partial", "/after"]);
+});

@@ -13,6 +13,7 @@ import {
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  canEditRouteAddress,
   connectionHostname,
   connectionPrivacyText,
   connectionRouteId,
@@ -25,6 +26,8 @@ import {
   isDirectUploadConnection,
   routeKeepsItsHost,
   routesAfterRemoving,
+  routesAfterSignOut,
+  relayForTarget,
   savedSealedAddress,
   sealedConnectionId,
   sendsTokenInClear,
@@ -171,6 +174,16 @@ describe("connection routes", () => {
     ).toBe("Tailscale");
   });
 
+  it("lets only the typed address be edited, also when it is the first route", () => {
+    const entry = entryWithRoutes({ ...LAN, enabled: true } as ConnectionCatalogEntry, [
+      LAN,
+      learned("tailnet", "https://desk.tail1234.ts.net/"),
+    ]);
+    expect(canEditRouteAddress(entry, "lan")).toBe(true);
+    expect(canEditRouteAddress(entry, "tailnet")).toBe(false);
+    expect(canEditRouteAddress(entryWithRoutes(entry, [LAN, RELAY]), "lan")).toBe(false);
+  });
+
   it("places a new route after faster kinds and ahead of T3 Connect", () => {
     expect(insertRoute([RELAY], LAN)).toEqual([LAN, RELAY]);
     expect(insertRoute([LAN, RELAY], TAILNET)).toEqual([LAN, TAILNET, RELAY]);
@@ -209,6 +222,46 @@ describe("learned routes", () => {
       authorization: "t3-connect",
       wsBaseUrl: "ws://192.168.1.10:3773/",
     });
+  });
+
+  it("keeps the issuing server through a LAN move and a different server signing out", () => {
+    const relayUrl = "https://connect.example.test";
+    const custom = {
+      target: new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: "Desk", relayUrl }),
+      profile: Option.none(),
+    };
+    const first = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, [custom, RELAY]),
+      activeRoute: custom,
+      reported: [{ httpBaseUrl: "http://192.168.1.10:3773/" }],
+      allowInsecure: true,
+    })!;
+    expect(relayForTarget(first[0]!.target)).toEqual({ relayUrl });
+    const moved = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, first),
+      activeRoute: first[0]!,
+      reported: [{ httpBaseUrl: "http://10.0.0.42:3773/" }],
+      allowInsecure: true,
+    })!;
+    expect(relayForTarget(moved[0]!.target)).toEqual({ relayUrl });
+    expect(routesAfterSignOut(moved, null)).toEqual([moved[0], custom]);
+    expect(routesAfterSignOut(moved, relayUrl)).toEqual([RELAY]);
+    expect(routesAfterSignOut(moved)).toEqual([]);
+  });
+
+  it("relearns an unscoped address from a custom server before trying it", () => {
+    const relayUrl = "https://connect.example.test";
+    const custom = {
+      target: new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: "Desk", relayUrl }),
+      profile: Option.none(),
+    };
+    const report = { reported: [{ httpBaseUrl: "http://192.168.0.1:3773/" }], allowInsecure: true };
+    const legacy = mergeLearnedRoutes({ entry: relayOnly, activeRoute: RELAY, ...report })![0]!;
+    const entry = entryWithRoutes(relayOnly, [legacy, custom]);
+    expect(usableRoutes(entry)).toEqual([custom]);
+    const fresh = mergeLearnedRoutes({ entry, activeRoute: custom, ...report })!;
+    expect(fresh).toHaveLength(2);
+    expect(relayForTarget(fresh[0]!.target)).toEqual({ relayUrl });
   });
 
   it("replaces a learned LAN address when the server reports a new one", () => {

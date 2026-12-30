@@ -3,6 +3,7 @@ import {
   type ConnectServerRecord,
   decodeConnectServerRecords,
   encodeConnectServerRecords,
+  updateConnectServerRecord,
 } from "@t3tools/client-runtime/relay";
 import * as SecureStore from "expo-secure-store";
 
@@ -20,13 +21,9 @@ function readLaunchRecords(): ReadonlyArray<ConnectServerRecord> | "unreadable" 
   try {
     const encoded = SecureStore.getItem(CONNECT_SERVER_KEY, CONNECT_SERVER_OPTIONS);
     const records = encoded === null ? [] : (decodeConnectServerRecords(encoded) ?? []);
-    if (managedConnectServerUrl !== undefined) {
-      // On MDM-managed devices, only the organization's server is usable.
-      const matched = records.find((entry) => entry.server.url === managedConnectServerUrl) ?? null;
-      const usable = usableConnectServerRecord(matched, managedConnectServerUrl);
-      return usable === null ? [] : [usable];
-    }
-    return records;
+    return records.filter(
+      (record) => usableConnectServerRecord(record, managedConnectServerUrl) !== null,
+    );
   } catch (error) {
     // Before the first unlock the choice is unknown, and assuming T3's server would sign out of
     // the user's own.
@@ -39,23 +36,28 @@ function readLaunchRecords(): ReadonlyArray<ConnectServerRecord> | "unreadable" 
 /** Saved custom T3 Connect servers at launch, or "unreadable" before first unlock. */
 export const launchConnectServerRecords = readLaunchRecords();
 
-/** First saved custom server at launch, kept for compatibility with single-server helpers. */
-export const launchConnectServerRecord: ConnectServerRecord | "unreadable" | null =
-  launchConnectServerRecords === "unreadable"
-    ? "unreadable"
-    : (launchConnectServerRecords[0] ?? null);
-
 export async function saveConnectServerRecords(
   records: ReadonlyArray<ConnectServerRecord>,
 ): Promise<void> {
-  const encoded = encodeConnectServerRecords(records);
+  // The registry only sees the organization's server on a managed device. A token
+  // refresh or sign-out there must leave the other accounts intact for a later launch.
+  let next = records;
+  if (managedConnectServerUrl !== undefined) {
+    if (
+      managedConnectServerUrl === null ||
+      records.some((entry) => entry.server.url !== managedConnectServerUrl)
+    ) {
+      throw new Error("This device cannot save a sign-in for that server.");
+    }
+    const saved = await SecureStore.getItemAsync(CONNECT_SERVER_KEY, CONNECT_SERVER_OPTIONS);
+    const existing = saved === null ? [] : decodeConnectServerRecords(saved);
+    if (existing === null) throw new Error("Could not read the saved Connect accounts.");
+    next = updateConnectServerRecord(existing, managedConnectServerUrl, records[0] ?? null);
+  }
+  const encoded = encodeConnectServerRecords(next);
   if (encoded === null) {
     await SecureStore.deleteItemAsync(CONNECT_SERVER_KEY, CONNECT_SERVER_OPTIONS);
     return;
   }
   await SecureStore.setItemAsync(CONNECT_SERVER_KEY, encoded, CONNECT_SERVER_OPTIONS);
-}
-
-export async function saveConnectServerRecord(record: ConnectServerRecord | null): Promise<void> {
-  await saveConnectServerRecords(record === null ? [] : [record]);
 }

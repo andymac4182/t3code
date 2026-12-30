@@ -32,7 +32,6 @@ import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
-import * as SealedConnections from "./cloud/SealedConnections.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
@@ -363,7 +362,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const { settingsPath } = yield* ServerConfig.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
       const settings = yield* ServerSettingsModule.ServerSettingsService;
-      const mode = SealedConnections.chosenMode(settings);
+      const mode = Effect.map(
+        settings.getConnectionSettings,
+        (current) => current.sealedConnections,
+      );
       assert.isFalse(yield* fs.exists(settingsPath));
       assert.equal(yield* mode, "off");
 
@@ -606,22 +608,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
   it.effect("reports a conflict if an external edit lands while a save is staged", () =>
     Effect.gen(function* () {
-      const replacement = '{"sealedConnections":"only"}';
+      const replacement = '{"keepAwakeWhileAgentsWork":false}';
       const { fs, racingFs, arm } = yield* stagedSettingsEdit(replacement);
       yield* Effect.gen(function* () {
         const { settingsPath } = yield* ServerConfig.ServerConfig;
         const service = yield* ServerSettingsModule.ServerSettingsService;
-        yield* fs.writeFileString(settingsPath, '{"sealedConnections":"on"}');
+        yield* fs.writeFileString(settingsPath, '{"keepAwakeWhileAgentsWork":true}');
         arm(settingsPath);
         const error = yield* Effect.flip(service.updateSettings({ defaultAutoPull: true }));
         assert.equal(error.operation, "write-file");
         assert.include(error.message, "Try again");
         assert.equal(yield* fs.readFileString(settingsPath), replacement);
-        assert.equal((yield* service.getSettings).sealedConnections, "only");
+        assert.isFalse((yield* service.getSettings).keepAwakeWhileAgentsWork);
 
         yield* service.updateSettings({ defaultAutoPull: true });
         const saved = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
-        assert.equal(saved.sealedConnections, "only");
+        assert.isFalse(saved.keepAwakeWhileAgentsWork);
         assert.isTrue(saved.defaultAutoPull);
       }).pipe(
         Effect.provide(layerServerSettings()),

@@ -4,7 +4,7 @@ import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 import { managedConnectServerUrl } from "../../lib/managedAppConfig";
-import { launchConnectServerRecord } from "./connectServerRecord";
+import { launchConnectServerRecords } from "./connectServerRecord";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
@@ -87,10 +87,7 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
   return {
     clerk: NO_CLERK,
     relay: {
-      url:
-        launchConnectServerRecord === "unreadable"
-          ? null
-          : (launchConnectServerRecord?.server.url ?? managedConnectServerUrl ?? null),
+      url: launchConnectServerRecords === "unreadable" ? null : managedConnectServerUrl,
     },
     observability: { tracesUrl: null, tracesDataset: null, tracesToken: null },
   };
@@ -113,17 +110,7 @@ export function buildHasConnectServer(): boolean {
  * Only a launch before the first unlock cannot, while it does not know which server is in use.
  */
 export function hasCloudPublicConfig(): boolean {
-  return launchConnectServerRecord !== "unreadable";
-}
-
-/** Whether the server in use can reach this device while the app is closed. T3's own always can. */
-export function connectServerSendsPushes(): boolean {
-  return (
-    (launchConnectServerRecord === null && managedConnectServerUrl === undefined) ||
-    (launchConnectServerRecord !== null &&
-      launchConnectServerRecord !== "unreadable" &&
-      launchConnectServerRecord.server.pushNotifications)
-  );
+  return launchConnectServerRecords !== "unreadable";
 }
 
 type Configured<T> = {

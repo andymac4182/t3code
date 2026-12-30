@@ -184,7 +184,10 @@ import type { DraftComposerAttachment } from "../lib/composerImages";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
 import { startComposerDraftOperation } from "./composerDraftOperations";
-import { moveQuestionAttachmentsToThread } from "./question-attachment-preparation";
+import {
+  appendUnsentQuestionAttachments,
+  moveQuestionAttachmentsToThread,
+} from "./question-attachment-preparation";
 import { threadOutboxManager } from "./thread-outbox";
 import {
   appendComposerDraftAttachments,
@@ -357,46 +360,38 @@ function modelReconciliationHarness(
 }
 
 describe("mobile composer drafts", () => {
-  it.each([false])(
-    "restores visible file chips from legacy drafts (archived: %s)",
-    async (archived) => {
-      const file = {
-        type: "file" as const,
-        id: "legacy-file",
-        name: "notes.txt",
-        mimeType: "text/plain",
-        sizeBytes: 10,
-        fileUri: "file:///notes.txt",
-      };
-      const image = { ...file, id: "photo", name: "photo.png", mimeType: "image/png" };
-      const video = { ...file, id: "video", name: "clip.mp4", mimeType: "video/mp4" };
-      const legacy = { text: "Review these", attachments: [file, image, video] };
-      const document = {
-        schemaVersion: 1,
-        drafts: archived ? {} : { thread: legacy },
-        ...(archived
-          ? { signedOutDrafts: { account: { drafts: { thread: legacy }, queuedMessages: [] } } }
-          : {}),
-      };
-      const decoded = decodePersistedComposerState(document);
-      const restored = archived
-        ? decoded.cloudDrafts.signedOut.account?.drafts.thread
-        : decoded.drafts.thread;
-      expect(restored?.text).toBe("Review these [notes.txt](t3-context://v1/file/legacy-file) ");
-      expect(restored?.attachments).toEqual(legacy.attachments);
-      expect(restored?.context?.records).toEqual([
-        expect.objectContaining({ kind: "file", attachmentId: file.id }),
-      ]);
-      expect(
-        decodePersistedComposerState({ schemaVersion: 1, drafts: { thread: restored } }).drafts
-          .thread,
-      ).toEqual(restored);
-      appAtomRegistry.set(composerDraftsAtom, { thread: restored! });
-      setComposerDraftText("thread", "Review these");
-      expect(getComposerDraftSnapshot("thread").attachments).toEqual([image, video]);
-      await releaseUnusedComposerAttachmentFiles([file]);
-    },
-  );
+  it("restores file chips from visible legacy drafts", async () => {
+    const file = {
+      type: "file" as const,
+      id: "legacy-file",
+      name: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 10,
+      fileUri: "file:///notes.txt",
+    };
+    const image = { ...file, id: "photo", name: "photo.png", mimeType: "image/png" };
+    const video = { ...file, id: "video", name: "clip.mp4", mimeType: "video/mp4" };
+    const legacy = { text: "Review these", attachments: [file, image, video] };
+    const document = {
+      schemaVersion: 1,
+      drafts: { thread: legacy },
+    };
+    const decoded = decodePersistedComposerState(document);
+    const restored = decoded.drafts.thread;
+    expect(restored?.text).toBe("Review these [notes.txt](t3-context://v1/file/legacy-file) ");
+    expect(restored?.attachments).toEqual(legacy.attachments);
+    expect(restored?.context?.records).toEqual([
+      expect.objectContaining({ kind: "file", attachmentId: file.id }),
+    ]);
+    expect(
+      decodePersistedComposerState({ schemaVersion: 1, drafts: { thread: restored } }).drafts
+        .thread,
+    ).toEqual(restored);
+    appAtomRegistry.set(composerDraftsAtom, { thread: restored! });
+    setComposerDraftText("thread", "Review these");
+    expect(getComposerDraftSnapshot("thread").attachments).toEqual([image, video]);
+    await releaseUnusedComposerAttachmentFiles([file]);
+  });
   it.each([true])(
     "restores deleted file chips and releases undo history (uploaded: %s)",
     async (uploaded) => {
@@ -766,13 +761,21 @@ describe("mobile composer drafts", () => {
     await releaseUnusedComposerAttachmentFiles(images);
     expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
 
+    // A stopped question has nowhere else to keep them, so they go past the caps.
+    expect(appendUnsentQuestionAttachments(threadKey, images, { uncapped: true })).toBe(0);
+    expect(getComposerDraftSnapshot(threadKey).attachments).toEqual(images);
+
+    appAtomRegistry.set(composerDraftsAtom, {
+      [threadKey]: thread,
+      [questionKey]: { text: "", attachments: images },
+    });
     setComposerDraftText(threadKey, "");
     expect(moveQuestionAttachmentsToThread(questionKey, threadKey)).toBe(true);
     expect(getComposerDraftSnapshot(threadKey).attachments).toEqual(images);
     expect(getComposerDraftSnapshot(questionKey).attachments).toEqual([]);
   });
 
-  it.each(["attachment"])("releases a selected file when replaced by %s", async (kind) => {
+  it("releases a selected file when replaced by attachment", async () => {
     const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
     onTestFinished(() => outboxLoad.mockRestore());
     const cleanup = Promise.withResolvers<void>();
@@ -795,44 +798,9 @@ describe("mobile composer drafts", () => {
     expect(countComposerDraftAttachmentsAfterSelection(key, insertion)).toBe(99);
     expect(getComposerDraftAfterSelection(key, insertion).context?.records).toHaveLength(99);
     const replacement = { ...files[0]!, id: "replacement", fileUri: "file:///replacement.txt" };
-    if (kind === "attachment") {
-      expect(
-        appendComposerDraftAttachments(key, [replacement], { appendReference: true, insertion }),
-      ).toBe(0);
-    } else if (kind === "imported context") {
-      const record = {
-        version: 1 as const,
-        kind: "file" as const,
-        contextId: ComposerContextId.make("replacement"),
-        attachmentId: replacement.id,
-        label: replacement.name,
-        name: replacement.name,
-        mimeType: replacement.mimeType,
-        sizeBytes: replacement.sizeBytes,
-      };
-      expect(
-        insertComposerDraftContext(
-          key,
-          {
-            text: formatComposerContextReference(record),
-            context: { version: 1, records: [record] },
-            attachments: [replacement],
-          },
-          insertion,
-        ),
-      ).toBe(true);
-      expect(getComposerDraftSnapshot(key).attachments).toHaveLength(100);
-      expect(getComposerDraftSnapshot(key).context?.records).toContainEqual(record);
-      expect(getComposerDraftSnapshot(key).text).toBe(
-        `${formatComposerContextReference(record)}${insertion.text.slice(firstLink.length)}`,
-      );
-    } else {
-      insertComposerDraftContext(
-        key,
-        { text: "replacement", context: { version: 1, records: [] } },
-        insertion,
-      );
-    }
+    expect(
+      appendComposerDraftAttachments(key, [replacement], { appendReference: true, insertion }),
+    ).toBe(0);
     const draft = getComposerDraftSnapshot(key);
     expect(draft.attachments.map((file) => file.id)).not.toContain("file-0");
     expect(draft.attachments.slice(0, 99)).toEqual(files.slice(1));
@@ -1134,6 +1102,68 @@ describe("mobile composer drafts", () => {
     expect(getComposerDraftSnapshot(key).attachments).toHaveLength(2);
   });
 
+  it("moves a legacy custom owner out of the hosted slot before cleanup", async () => {
+    const url = "https://work.example.test:8443";
+    const owner = url + "#sam";
+    composerDraftFileMocks.setDocument({ schemaVersion: 1, drafts: {}, cloudAccountId: owner });
+    expect(await getComposerCloudAccountId()).toBeNull();
+    expect(await getComposerCloudAccountId(url)).toBe(owner);
+    await restoreCloudComposerDrafts("hosted");
+    resetComposerDraftsLoadState();
+    expect(await getComposerCloudAccountId(url)).toBe(owner);
+    expect(await getComposerCloudAccountId()).toBe("hosted");
+  });
+
+  it("restores each server's drafts on concurrent sign-in without changing the hosted owner", async () => {
+    const load = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
+    onTestFinished(() => load.mockRestore());
+    const first = "https://first.example.test";
+    const second = "https://second.example.test";
+    const firstOwner = first + "#sam";
+    const secondOwner = second + "#sam";
+    const one = EnvironmentId.make("home");
+    const two = EnvironmentId.make("work");
+    const home = `${one}:thread`;
+    const work = `${two}:thread`;
+    const restart = async () => {
+      appAtomRegistry.set(composerDraftsAtom, {});
+      appAtomRegistry.set(composerCloudDraftsAtom, { accountId: null, signedOut: {} });
+      resetComposerDraftsLoadState();
+      await waitForComposerDraftsLoaded();
+    };
+    await restoreCloudComposerDrafts("hosted");
+    await Promise.all([
+      restoreCloudComposerDrafts(firstOwner, first),
+      restoreCloudComposerDrafts(secondOwner, second),
+    ]);
+    setComposerDraftText(home, "At home");
+    setComposerDraftText(work, "At work");
+    await flushComposerDrafts();
+    await restart();
+    expect(await getComposerCloudAccountId()).toBe("hosted");
+    expect(await getComposerCloudAccountId(first)).toBe(firstOwner);
+    expect(await getComposerCloudAccountId(second)).toBe(secondOwner);
+
+    // Both sessions expired while the app was closed. Each server has to
+    // recover its previous owner from disk before a new account signs in.
+    await archiveCloudComposerDrafts(null, new Set([one]), [one, two], first);
+    expect(getComposerDraftSnapshot(work).text).toBe("At work");
+    await archiveCloudComposerDrafts(null, new Set([two]), [one, two], second);
+    await restart();
+    await restoreCloudComposerDrafts(first + "#alex", first);
+    expect(getComposerDraftSnapshot(home).text).toBe("");
+    expect(getComposerDraftSnapshot(work).text).toBe("");
+    await Promise.all([
+      restoreCloudComposerDrafts(firstOwner, first),
+      restoreCloudComposerDrafts(secondOwner, second),
+    ]);
+    await restart();
+    expect(getComposerDraftSnapshot(home).text).toBe("At home");
+    expect(getComposerDraftSnapshot(work).text).toBe("At work");
+    expect(await getComposerCloudAccountId()).toBe("hosted");
+    expect(appAtomRegistry.get(composerCloudDraftsAtom).signedOut).toEqual({});
+  });
+
   it.each(["file", "image"] as const)(
     "keeps signed-out %s attachments through cleanup and restart, and restores only the owning account",
     async (type) => {
@@ -1327,73 +1357,40 @@ describe("mobile composer drafts", () => {
     expect(composerAttachmentCleanupMocks.remove).toHaveBeenCalledWith(file.fileUri);
   });
 
-  it.each(["draft"] as const)(
-    "preserves relocated files still referenced by a persisted %s",
-    async (owner) => {
-      const fileName = "33333333-3333-4333-8333-333333333333-report.pdf";
-      const oldFile = {
-        id: "file-relocated",
-        type: "file" as const,
-        name: "report.pdf",
-        mimeType: "application/pdf",
-        sizeBytes: 42,
-        fileUri: `file:///private/var/mobile/Containers/Data/Application/11111111-1111-4111-8111-111111111111/Documents/t3-composer-attachments/${fileName}`,
-      };
-      const currentFile = {
-        ...oldFile,
-        fileUri: `file:///var/mobile/Containers/Data/Application/22222222-2222-4222-8222-222222222222/Documents/t3-composer-attachments/${fileName}`,
-      };
-      const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
-      onTestFinished(() => outboxLoad.mockRestore());
-      if (owner === "draft") {
-        composerDraftFileMocks.setDocument({
-          schemaVersion: 1,
-          drafts: { "environment-1:thread-1": { text: "Saved draft", attachments: [oldFile] } },
-        });
-        resetComposerDraftsLoadState();
-      } else if (owner === "outbox") {
-        outboxLoad.mockImplementation(async () => {
-          appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {
-            "environment-1:thread-1": [
-              {
-                environmentId: EnvironmentId.make("environment-1"),
-                threadId: ThreadId.make("thread-1"),
-                messageId: MessageId.make("message-relocated"),
-                commandId: CommandId.make("command-relocated"),
-                text: "Queued draft",
-                attachments: [oldFile],
-                createdAt: "2026-08-28T12:00:00.000Z",
-              },
-            ],
-          });
-          return true;
-        });
-      } else {
-        incomingShareStorageMocks.load.mockResolvedValue([
-          {
-            schemaVersion: 1,
-            id: "share-relocated",
-            createdAt: "2026-08-28T12:00:00.000Z",
-            text: "Incoming file",
-            attachments: [oldFile],
-            warnings: [],
-          },
-        ]);
-      }
+  it("preserves relocated files still referenced by a persisted draft", async () => {
+    const fileName = "33333333-3333-4333-8333-333333333333-report.pdf";
+    const oldFile = {
+      id: "file-relocated",
+      type: "file" as const,
+      name: "report.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 42,
+      fileUri: `file:///private/var/mobile/Containers/Data/Application/11111111-1111-4111-8111-111111111111/Documents/t3-composer-attachments/${fileName}`,
+    };
+    const currentFile = {
+      ...oldFile,
+      fileUri: `file:///var/mobile/Containers/Data/Application/22222222-2222-4222-8222-222222222222/Documents/t3-composer-attachments/${fileName}`,
+    };
+    const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
+    onTestFinished(() => outboxLoad.mockRestore());
+    composerDraftFileMocks.setDocument({
+      schemaVersion: 1,
+      drafts: { "environment-1:thread-1": { text: "Saved draft", attachments: [oldFile] } },
+    });
+    resetComposerDraftsLoadState();
 
-      await releaseUnusedComposerAttachmentFiles([currentFile]);
+    await releaseUnusedComposerAttachmentFiles([currentFile]);
 
-      expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
+    expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
 
-      appAtomRegistry.set(composerDraftsAtom, {});
-      appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
-      outboxLoad.mockResolvedValue(true);
-      incomingShareStorageMocks.load.mockResolvedValue([]);
-      await releaseUnusedComposerAttachmentFiles([currentFile]);
+    appAtomRegistry.set(composerDraftsAtom, {});
+    appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
+    outboxLoad.mockResolvedValue(true);
+    incomingShareStorageMocks.load.mockResolvedValue([]);
+    await releaseUnusedComposerAttachmentFiles([currentFile]);
 
-      expect(composerAttachmentCleanupMocks.remove).toHaveBeenCalledWith(currentFile.fileUri);
-    },
-  );
+    expect(composerAttachmentCleanupMocks.remove).toHaveBeenCalledWith(currentFile.fileUri);
+  });
 
   it("migrates project-keyed new-task drafts to id keys with the project stamped in", () => {
     const now = "2026-09-05T12:00:00.000Z";

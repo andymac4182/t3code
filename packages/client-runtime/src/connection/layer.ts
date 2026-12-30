@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { RelayConnectionRegistration } from "./catalog.ts";
+import { RelayConnectionRegistration, type ConnectionCatalogEntry } from "./catalog.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import { RelayConnectionTarget } from "./model.ts";
 
@@ -13,11 +13,17 @@ import * as ConnectionResolver from "./resolver.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import * as ConnectionOnboarding from "./onboarding.ts";
-import { connectionRoutes, hasRelayRoute, isRelayLearnedRoute } from "./routes.ts";
+import { connectionRoutes, isRelayLearnedRoute } from "./routes.ts";
 import * as PlatformConnectionSource from "../platform/source.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
+
+function savedRelay(entry: ConnectionCatalogEntry) {
+  return connectionRoutes(entry)
+    .map((route) => route.target)
+    .find((target) => target._tag === "RelayConnectionTarget");
+}
 
 const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscoveredCompatibility")(
   function* () {
@@ -46,7 +52,8 @@ const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscoveredCompat
             // An independently saved route can reach a different server with the same
             // environment id, such as a preview app that shares the home directory.
             const saved = registered.get(environmentId);
-            if (saved === undefined || !hasRelayRoute(saved)) continue;
+            const relay = saved && savedRelay(saved);
+            if (saved === undefined || !relay || relay.relayUrl !== entry.relayUrl) continue;
             const independentRoutes = connectionRoutes(saved).filter(
               (route) => !isRelayLearnedRoute(route),
             );
@@ -98,7 +105,8 @@ const wakeBackedOffDiscoveredEnvironments = Effect.fn(
           if (seenOnlineChecks.get(environmentId) === status.checkedAt) continue;
           seenOnlineChecks.set(environmentId, status.checkedAt);
           const saved = registered.get(environmentId);
-          if (saved === undefined || !saved.enabled || !hasRelayRoute(saved)) continue;
+          const relay = saved && savedRelay(saved);
+          if (!saved?.enabled || !relay || relay.relayUrl !== entry.relayUrl) continue;
           if (
             status.descriptor !== undefined &&
             orchestrationProtocolCompatibilityError(status.descriptor) !== null
@@ -121,8 +129,9 @@ const wakeBackedOffDiscoveredEnvironments = Effect.fn(
 
 /**
  * Saves every compatible environment the T3 Connect account lists, so a signed-in client
- * connects to all of them. Each state carries the relay generation captured when its refresh
- * started, so a listing queued across sign-out cannot re-adopt old environments.
+ * connects to all of them, and drops the T3 Connect routes of those it no longer lists. Each state
+ * carries the relay generation captured when its refresh started, so a listing queued across
+ * sign-out changes nothing.
  */
 const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnvironments")(
   function* () {
@@ -142,6 +151,8 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
           }
           const generation = current.relayGeneration;
           if (!current.listed || generation === undefined) return;
+          if (current.listings)
+            yield* registry.dropUnlisted(current.listings, { adopt: generation });
           const saved = yield* SubscriptionRef.get(registry.entries);
           for (const {
             environment,
@@ -212,6 +223,16 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       return yield* RelayEnvironmentDiscovery.make({
         readRelayGeneration: registry.relayGeneration,
+        savedRelays: SubscriptionRef.get(registry.entries).pipe(
+          Effect.map((entries) => {
+            const owners = new Map<string, string | null>();
+            for (const [id, entry] of entries) {
+              const relay = savedRelay(entry);
+              if (relay) owners.set(id, relay.relayUrl ?? null);
+            }
+            return owners;
+          }),
+        ),
         isSaved: (environmentId) =>
           SubscriptionRef.get(registry.entries).pipe(
             Effect.map((entries) => entries.has(environmentId)),

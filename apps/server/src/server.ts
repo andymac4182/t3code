@@ -60,6 +60,7 @@ import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
 import * as SpawnWorker from "./process/SpawnWorker.ts";
+import * as WatchWorker from "./process/WatchWorker.ts";
 import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
 import * as PullRequestHttp from "./pullRequest/http.ts";
 import * as PreviewHttp from "./preview/http.ts";
@@ -115,6 +116,7 @@ import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceR
 import * as ProviderHostPathWatcher from "./provider/ProviderHostPathWatcher.ts";
 import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
+import * as LaunchNotices from "./mcp/LaunchNotices.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
@@ -234,6 +236,8 @@ import * as HostEnrollment from "./cloud/HostEnrollment.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
 import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
+import * as AccountSignIn from "./cloud/AccountSignIn.ts";
+import * as CloudConnectRenewal from "./cloud/ConnectRenewal.ts";
 import * as SealedConnections from "./cloud/SealedConnections.ts";
 import { installSealedHostIngress, type HostSealedSettings } from "./cloud/SealedHostIngress.ts";
 import { isSealedHostSocket } from "./cloud/SealedHostHttp.ts";
@@ -419,7 +423,10 @@ const layerRelayClient = Layer.unwrap(
 
 // NodeServices and NodeHttpServer each output Node's own spawner and file system, so each is
 // followed by these.
-const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
+const layerFileSystem = WatchWorker.layer.pipe(
+  Layer.provide(AsarSafeFileSystem.layer),
+  Layer.provide(NodeServices.layer),
+);
 
 class SealedListenerError extends Schema.TaggedError<SealedListenerError>()("SealedListenerError", {
   cause: Schema.Defect(),
@@ -462,6 +469,7 @@ const layerHttpServer = Layer.unwrap(
             keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
           ),
           () => Ref.getUnsafe(migrationProgress.current),
+          () => sealedHost?.routesReady(),
         );
         if (config.privateNetworkOnly) {
           runSync(closeNonPrivateNetworkConnections(server, isSealedHostSocket));
@@ -1098,7 +1106,11 @@ const layerCommandReadiness = HttpRouter.middleware(
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
-      Layer.provide(AuthHttp.layer),
+      Layer.provide(
+        AuthHttp.layer.pipe(
+          Layer.provide(CloudConnectRenewal.layer.pipe(Layer.provide(AccountSignIn.layer))),
+        ),
+      ),
       Layer.provide(McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer))),
       Layer.provide(PeerClientPairingHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
       Layer.provide(CloudHttp.layer),
@@ -1157,8 +1169,14 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),
-  // delegate_task to a linked environment, from /mcp and the follower above.
-  Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+  // delegate_task to a linked environment, from /mcp and the follower above, and what
+  // t3_thread_launch owes its caller when the launch ends.
+  Layer.provide(
+    Layer.merge(
+      RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
+      LaunchNotices.layer,
+    ),
+  ),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),
   // Moving a thread to a linked environment, from Settings, menus and agents,
@@ -1213,6 +1231,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerSelfUpdate.layer.pipe(
       Layer.provide(layerDesktopAppUpdate),
       Layer.provide(ServerSecretStore.layer),
+      Layer.provideMerge(ServerSelfUpdate.layerRefusedUpdates),
     ),
   ),
   Layer.provide(ProviderMaintenanceRunner.layer),

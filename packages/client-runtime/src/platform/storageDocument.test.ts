@@ -31,6 +31,9 @@ import {
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
   setLastConnectedRouteInCatalog,
+  signOutOfCatalog,
+  remoteDpopGeneration,
+  unlistedConnectionsInCatalog,
 } from "./storageDocument.ts";
 
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocument);
@@ -42,6 +45,36 @@ const RELAY_TARGET = new RelayConnectionTarget({
   environmentId: ENVIRONMENT_ID,
   label: "Remote",
 });
+it("cleans up only the signed-out server's removals and offline data after a reload", () => {
+  const relayUrl = "https://custom.example.test";
+  const custom = new RelayConnectionTarget({ ...RELAY_TARGET, relayUrl });
+  const hidden = new RelayConnectionTarget({
+    ...custom,
+    environmentId: EnvironmentId.make("hidden"),
+  });
+  const hosted = new RelayConnectionTarget({
+    ...RELAY_TARGET,
+    environmentId: EnvironmentId.make("hosted"),
+  });
+  let catalog: ConnectionCatalogDocument = {
+    ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+    targets: [custom, hidden, hosted],
+  };
+  catalog = removeConnectionFromCatalog(catalog, custom.environmentId, { connectOnly: true });
+  catalog = removeConnectionFromCatalog(catalog, hosted.environmentId, { connectOnly: true });
+  catalog = removeConnectionFromCatalog(catalog, hidden.environmentId);
+  const reloaded = decodeCatalogDocument(JSON.parse(JSON.stringify(catalog)));
+  expect(unlistedConnectionsInCatalog(reloaded, relayUrl)).toEqual([custom.environmentId]);
+  expect(unlistedConnectionsInCatalog(reloaded, null)).toEqual([hosted.environmentId]);
+  const afterHosted = signOutOfCatalog(reloaded, null).catalog;
+  expect(afterHosted.removedEnvironmentIds).toEqual([hidden.environmentId]);
+  expect(unlistedConnectionsInCatalog(afterHosted)).toEqual([custom.environmentId]);
+  const afterBoth = signOutOfCatalog(afterHosted, relayUrl).catalog;
+  expect(afterBoth.removedEnvironmentIds ?? []).toEqual([]);
+  expect(afterBoth.removedRelayServers ?? []).toEqual([]);
+  expect(unlistedConnectionsInCatalog(afterBoth)).toEqual([]);
+});
+
 const BEARER_TARGET = new BearerConnectionTarget({
   environmentId: ENVIRONMENT_ID,
   label: "Remote",
@@ -221,6 +254,70 @@ describe("ConnectionCatalogDocument", () => {
       removedEnvironmentIds: [ENVIRONMENT_ID],
     });
     expect(registerConnectionInCatalog(removed, registration).removedEnvironmentIds).toEqual([]);
+  });
+
+  it("drops only the T3 Connect routes of a machine that left the account", () => {
+    const connected = setConnectionPinnedInCatalog(
+      setConnectionEnabledInCatalog(
+        registerConnectionInCatalog(
+          EMPTY_CONNECTION_CATALOG_DOCUMENT,
+          new RelayConnectionRegistration({ target: RELAY_TARGET }),
+        ),
+        ENVIRONMENT_ID,
+        false,
+      ),
+      ENVIRONMENT_ID,
+      true,
+    );
+    // Saved by another tab, so the one that drops the machine has never seen it.
+    const paired = registerConnectionInCatalog(
+      connected,
+      new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: BEARER_PROFILE,
+        credential: BEARER_CREDENTIAL,
+      }),
+      [RELAY_TARGET, BEARER_TARGET],
+    );
+    const authenticated = putRemoteDpopTokenInCatalog(paired, REMOTE_TOKEN);
+    const direct = removeConnectionFromCatalog(authenticated, ENVIRONMENT_ID, {
+      connectOnly: true,
+    });
+    expect(direct.targets).toEqual([BEARER_TARGET]);
+    expect(direct.credentials).toEqual(paired.credentials);
+    expect(direct.profiles).toEqual(paired.profiles);
+    expect(direct.remoteDpopTokens).toEqual([]);
+    expect(remoteDpopGeneration(direct, ENVIRONMENT_ID)).toBeGreaterThan(
+      remoteDpopGeneration(authenticated, ENVIRONMENT_ID),
+    );
+    expect(direct.pinnedEnvironmentIds).toEqual([ENVIRONMENT_ID]);
+    expect(direct.disabledEnvironmentIds).toEqual([ENVIRONMENT_ID]);
+
+    // With no route left it can come back, as a new machine.
+    const gone = removeConnectionFromCatalog(connected, ENVIRONMENT_ID, { connectOnly: true });
+    expect(gone).toMatchObject({
+      ...connected,
+      targets: [],
+      disabledEnvironmentIds: [],
+      pinnedEnvironmentIds: [],
+      unlistedEnvironmentIds: [ENVIRONMENT_ID],
+    });
+    const back = new RelayConnectionRegistration({ target: RELAY_TARGET });
+    expect(registerConnectionInCatalog(gone, back).unlistedEnvironmentIds).toEqual([]);
+  });
+
+  it("does not cache a late token from a previous server for a replacement route", () => {
+    const target = new RelayConnectionTarget({
+      ...RELAY_TARGET,
+      relayUrl: "https://new.example.test",
+    });
+    const changed = setRoutesInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, ENVIRONMENT_ID, [target]);
+    expect(putRemoteDpopTokenInCatalog(changed, REMOTE_TOKEN).remoteDpopTokens).toEqual([]);
+    const token = new TokenStore.RemoteDpopAccessToken({
+      ...REMOTE_TOKEN,
+      relayUrl: target.relayUrl!,
+    });
+    expect(putRemoteDpopTokenInCatalog(changed, token).remoteDpopTokens).toEqual([token]);
   });
 
   it("stores a DPoP token for a registered relay environment", () => {

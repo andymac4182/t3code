@@ -183,6 +183,49 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
     },
   );
 
+  it.effect("tries T3 Connect when SSH preparation used the entire setup budget", () => {
+    const host = Story.Host.define("env-ssh-fallback", {
+      label: "Devbox",
+      httpBaseUrl: "https://devbox.example.test",
+      dpopEnabled: true,
+      acceptedBearerTokens: ["ssh-token"],
+    });
+
+    const expectFallback = () => [
+      Story.advance("30 seconds"),
+      Connection.expectState(host, { failure: { reason: "timeout" } }),
+      // Keep SSH stalled for the retry too.
+      Onboarding.configureSsh(host, { prepare: { firstAttemptDelay: "4 minutes" } }),
+      Connection.stepUntil(host, { step: "1 second", maxSteps: 15, connected: true }),
+      Connection.expectState(host, {
+        phase: "connected",
+        prepared: { targetTag: "RelayConnectionTarget" },
+      }),
+    ];
+
+    return Story.make({
+      name: "ssh-prepare-timeout-fallback",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [host],
+    })(
+      Story.Relay.linkHost(host),
+      Story.Client.registerRelay(host),
+      Story.Client.awaitConnected(host),
+      Onboarding.configureSsh(host, {
+        provision: { label: "Devbox", bearerToken: "ssh-token" },
+        prepare: { firstAttemptDelay: "4 minutes" },
+      }),
+      Onboarding.registerSsh({ expectedEnvironmentId: host.environmentId }),
+      Connection.expectEntry(host, { targetTag: "SshConnectionTarget", alternateRouteCount: 1 }),
+      Story.Client.awaitPhase(host, "connecting"),
+      ...expectFallback(),
+      // Even a relay cooling down from a brief drop must get another turn.
+      Story.Host.dropSockets(host),
+      Connection.stepUntil(host, { step: "1 second", maxSteps: 5, phase: "connecting" }),
+      ...expectFallback(),
+    );
+  });
+
   it.effect(
     "uses only T3 Connect once the organization forbids direct pairing, also for saved machines",
     () => {
@@ -708,6 +751,43 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
         Story.advance("41 seconds"),
         Story.Client.awaitConnected(desk, { minGeneration: 2 }),
         Connection.expectTransport(desk, { socketCount: 2 }),
+
+        // The connected settings APIs still cross the slow link behind the local gateway.
+        Connection.setEndpoint(desk, { origin, httpDelay: "0 millis" }),
+        Story.HttpAuth.respond(desk, "session", { kind: "gate-then-ok" }),
+        Story.HttpAuth.startFetch("slow-sealed-session", desk, "connected-session", {
+          timeoutMs: 8_000,
+        }),
+        Story.HttpAuth.awaitRequest(desk, "session", {
+          racePending: { name: "slow-sealed-session", expect: "sent" },
+        }),
+        Story.advance("12 seconds"),
+        Story.HttpAuth.releaseGate(desk, "session"),
+        Story.HttpAuth.awaitPending("slow-sealed-session"),
+        Story.HttpAuth.expectSuccess(Story.HttpAuth.SESSION),
+        Story.HttpAuth.expectLastCall({ requestCount: 1, abortedFlags: [false] }),
+
+        Story.HttpAuth.respond(desk, "session", { kind: "gate-then-ok" }),
+        Story.HttpAuth.startFetch("stuck-sealed-session", desk, "session", {
+          auth: "current-prepared",
+          timeoutMs: 8_000,
+        }),
+        Story.HttpAuth.awaitRequest(desk, "session"),
+        Story.advance("80 seconds"),
+        Story.HttpAuth.releaseGate(desk, "session"),
+        Story.HttpAuth.awaitPending("stuck-sealed-session"),
+        Story.HttpAuth.expectFailure({ _tag: "RemoteEnvironmentAuthTimeoutError" }),
+        Story.HttpAuth.expectLastCall({ requestCount: 1, abortedFlags: [true] }),
+
+        // A persistent gateway error is visible to the caller after one read retry.
+        Story.HttpAuth.respond(desk, "session", { kind: "status", status: 502, body: {} }),
+        Story.HttpAuth.fetch(desk, "connected-session"),
+        Story.HttpAuth.expectFailure({ _tag: "RemoteEnvironmentAuthUndeclaredStatusError" }),
+        Story.HttpAuth.expectLastCall({ requestCount: 2 }),
+        Story.HttpAuth.respond(desk, "pr-diff", { kind: "status", status: 502, body: {} }),
+        Story.HttpAuth.fetch(desk, "pr-diff", { auth: "current-prepared" }),
+        Story.HttpAuth.expectFailure({ _tag: "RemoteEnvironmentAuthUndeclaredStatusError" }),
+        Story.HttpAuth.expectLastCall({ requestCount: 1 }),
       );
     },
   );

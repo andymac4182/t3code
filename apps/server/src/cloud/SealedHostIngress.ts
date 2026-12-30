@@ -91,6 +91,11 @@ export function installSealedHostIngress(
   const carriers = new Set<NodeStream.Duplex>();
   const directCarriers = new Set<NodeStream.Duplex>();
   const pending = new Set<NodeStream.Duplex>();
+  // A carrier can arrive while migrations are running. The first admitted connection
+  // installs request and upgrade markers which the startup guard would mistake for
+  // application handlers. Keep these sockets under the existing pending limit and
+  // deadline, before the host reads a one-use invite.
+  let starting: Map<NodeStream.Duplex, () => Promise<void>> | undefined = new Map();
   const sessions = new Map<NodeStream.Duplex, string>();
   const oldUpgrades = new Set<NodeStream.Duplex>();
   const directSockets = new Set<NodeNet.Socket>();
@@ -193,16 +198,19 @@ export function installSealedHostIngress(
     pending.add(socket);
     carriers.add(socket);
     if (direct) directCarriers.add(socket);
+    const timer = setTimeout(() => socket.destroy(), 5000);
+    timer.unref();
     socket.once("close", () => {
+      clearTimeout(timer);
+      starting?.delete(socket);
       carriers.delete(socket);
       directCarriers.delete(socket);
       pending.delete(socket);
       sessions.delete(socket);
     });
-    const timer = setTimeout(() => socket.destroy(), 5000);
-    timer.unref();
-    void (async () => {
+    const proceed = async () => {
       try {
+        if (socket.destroyed || !allowsCarrier(direct)) return;
         if (direct && !(await takeDirectPass(first, request.headers[PASS]))) {
           socket.destroy();
           return;
@@ -221,7 +229,9 @@ export function installSealedHostIngress(
       } finally {
         clearTimeout(timer);
       }
-    })();
+    };
+    if (starting) starting.set(socket, proceed);
+    else void proceed();
   };
 
   const emit = server.emit.bind(server);
@@ -377,8 +387,15 @@ export function installSealedHostIngress(
 
   return {
     refresh,
+    routesReady() {
+      const waiting = starting;
+      if (!waiting || closed) return;
+      starting = undefined;
+      for (const proceed of waiting.values()) void proceed();
+    },
     close() {
       closed = true;
+      starting?.clear();
       clearInterval(recheck);
       closeDirect();
       for (const carrier of carriers) carrier.destroy();

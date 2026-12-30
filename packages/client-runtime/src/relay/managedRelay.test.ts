@@ -112,6 +112,46 @@ describe("managed device enrollment", () => {
     });
   });
 
+  it.effect(
+    "keeps the configured enrollment token off other servers and their caches independent",
+    () => {
+      const relay: DeviceRelay = { accepts: null, enrolled: false, requests: [] };
+      let reads = 0;
+      return Effect.gen(function* () {
+        const primary = yield* ManagedRelay.ManagedRelayClient;
+        const sibling = yield* ManagedRelay.resolveManagedRelayClient(
+          primary,
+          "https://other.example.test",
+        );
+        const status = sibling.getEnvironmentStatus({
+          clerkToken: clerkToken("user-1", "session-1"),
+          scopes: [RelayEnvironmentStatusScope],
+          environmentId: EnvironmentId.make("env-1"),
+        });
+        yield* status;
+        yield* primary.resetTokenCache;
+        yield* status;
+        expect(relay.requests).toEqual([EXCHANGE, STATUS, STATUS]);
+        expect(reads).toBe(0);
+        yield* sibling.resetTokenCache;
+        yield* status;
+        expect(relay.requests).toEqual([EXCHANGE, STATUS, STATUS, EXCHANGE, STATUS]);
+      }).pipe(
+        Effect.provide(
+          layerManagedRelayTest(
+            deviceRelayFetch(relay),
+            "https://relay.example.test",
+            undefined,
+            () => {
+              reads += 1;
+              return "device-token";
+            },
+          ),
+        ),
+      );
+    },
+  );
+
   it.effect("enrolls before the first exchange, and again when the relay forgets the key", () => {
     const relay: DeviceRelay = { accepts: "device-token", enrolled: false, requests: [] };
     return Effect.gen(function* () {

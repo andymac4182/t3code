@@ -192,6 +192,132 @@ it.each(["no admission", "zero capacity"])(
   },
 );
 
+it.each([
+  { lost: "relay", change: "close" },
+  { lost: "direct", change: "close" },
+  { lost: "relay", change: "retry" },
+  { lost: "direct", change: "retry" },
+  { lost: "relay", change: "promotion" },
+])(
+  "moves new upgrades off $lost on $change while an earlier socket drains",
+  async ({ lost, change }) => {
+    setup("0");
+    const relay = await peer("relay");
+    const direct = await peer("direct");
+    const initial = lost === "relay" ? relay : direct;
+    const other = lost === "relay" ? direct : relay;
+    const route = lost === "relay" ? "direct" : "relay";
+    const app = await client(relay.address, true, [direct.address]);
+    const connect = async (target: typeof relay) => {
+      if (target === relay) (await direct.next()).drop();
+      const lane = await target.connect();
+      lane.welcome();
+      return lane;
+    };
+    const opening = app.open();
+    const http = await connect(initial);
+    http.admit();
+    await opening;
+    NodeAssert.equal(await app.ask(), lost + "/read");
+
+    // A route probe starts after 5–6 seconds. Open the socket halfway through
+    // so the direct route returns before its first heartbeat.
+    if (change === "promotion") vi.advanceTimersByTime(3_000);
+    // The connector can lose one carrier several seconds before the other.
+    const inFlight = upgrade(app.port, "/in-flight");
+    const old = await connect(initial);
+    const first = Promise.withResolvers<NodeHttp2.ServerHttp2Stream>();
+    old.admit(undefined, (stream) => {
+      stream.respond({ ":status": 200 });
+      first.resolve(stream);
+      if (stream.id !== 1) stream.write(Buffer.from([0x81, 0x03, 0x6f, 0x6c, 0x64]));
+    });
+    const pending = await first.promise;
+    if (change === "promotion") {
+      vi.advanceTimersByTime(3_000);
+      (await connect(other)).admit();
+      await http.closed;
+      NodeAssert.equal(await app.ask(), route + "/read");
+    } else {
+      if (change === "retry") {
+        // The HTTP retry can see a closing HTTP/2 session before its close event.
+        app.listener.prependOnceListener("request", app.closeFirstSession);
+      } else {
+        http.drop();
+        await app.closed[0];
+      }
+      const read = app.ask();
+      (await connect(other)).admit();
+      NodeAssert.equal(await read, route + "/read");
+    }
+
+    const fresh = upgrade(app.port, "/new");
+    const winner = await Promise.race([fresh.message, connect(other)]);
+    NodeAssert.ok(typeof winner !== "string", "sent a fresh upgrade to the failed route");
+    winner.admit();
+    NodeAssert.equal(await fresh.message, route);
+    pending.write(Buffer.from([0x81, 0x02, 0x6f, 0x6b]));
+    NodeAssert.equal(await inFlight.message, "ok");
+    inFlight.cancel();
+    await old.closed;
+    NodeAssert.deepEqual(initial.submitted, ["GET /read", "CONNECT /in-flight"]);
+    NodeAssert.deepEqual(other.submitted, ["GET /read", "CONNECT /new"]);
+  },
+);
+
+it("keeps an upload on the relay when the socket fails over first and sends new reads direct", async () => {
+  setup("0");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const opening = app.open();
+  (await direct.next()).drop();
+  const http = await relay.connect();
+  const uploaded = Promise.withResolvers<NodeHttp2.ServerHttp2Stream>();
+  const body = Buffer.alloc(256 * 1024, 0x2a);
+  const received: Buffer[] = [];
+  http.welcome();
+  http.admit(undefined, (stream) => {
+    if (stream.id !== 1) {
+      stream.end("stale");
+      return;
+    }
+    stream.on("data", (chunk: Buffer) => received.push(chunk));
+    stream.once("end", () => uploaded.resolve(stream));
+  });
+  await opening;
+  const write = localRequest(app.port, "POST", "/upload", body);
+  const pending = await uploaded.promise;
+  const before = upgrade(app.port);
+  (await direct.next()).drop();
+  const socket = await relay.connect();
+  socket.welcome();
+  socket.admit();
+  NodeAssert.equal(await before.message, "relay");
+  socket.drop();
+  await app.closed[1];
+
+  const after = upgrade(app.port);
+  const replacement = await direct.connect();
+  replacement.welcome();
+  replacement.admit();
+  NodeAssert.equal(await after.message, "direct");
+  const read = app.ask();
+  const next = await Promise.race([read, direct.connect()]);
+  NodeAssert.ok(typeof next !== "string", "sent a fresh read to the failed route");
+  next.welcome();
+  next.admit();
+  NodeAssert.equal(await read, "direct/read");
+
+  NodeAssert.deepEqual(Buffer.concat(received), body);
+  pending.respond({ ":status": 204 });
+  pending.end();
+  NodeAssert.equal(await write.status, 204);
+  await http.closed;
+  NodeAssert.deepEqual(relay.submitted, ["POST /upload", "CONNECT /socket"]);
+  NodeAssert.deepEqual(direct.submitted, ["CONNECT /socket", "GET /read"]);
+});
+
 it("returns to fixed direct access on the same network while the relay still works", async () => {
   setup("0");
   const relay = await peer("relay");
@@ -216,6 +342,38 @@ it("returns to fixed direct access on the same network while the relay still wor
   NodeAssert.equal(relay.attempts(), 1);
 });
 
+it("keeps new sockets on the working relay if only direct HTTP recovers", async () => {
+  setup("0");
+  const relay = await peer("relay");
+  const direct = await peer("direct");
+  const app = await client(relay.address, true, [direct.address]);
+  const opening = app.open();
+  (await direct.next()).drop();
+  const http = await relay.connect();
+  http.welcome();
+  http.admit();
+  await opening;
+
+  vi.advanceTimersByTime(3_000);
+  const current = upgrade(app.port);
+  (await direct.next()).drop();
+  const sockets = await relay.connect();
+  sockets.welcome();
+  sockets.admit();
+  NodeAssert.equal(await current.message, "relay");
+
+  vi.advanceTimersByTime(3_000);
+  const recovered = await direct.connect();
+  recovered.welcome();
+  recovered.admit({ enableConnectProtocol: false });
+  await http.closed;
+  NodeAssert.equal(await app.ask(), "direct/read");
+
+  const next = upgrade(app.port, "/new");
+  NodeAssert.equal(await Promise.race([next.message, direct.next().then(() => "redial")]), "relay");
+  NodeAssert.deepEqual(relay.submitted, ["CONNECT /socket", "CONNECT /new"]);
+});
+
 it("retries a temporary direct offer on the same network before its lease expires", async () => {
   setup("1");
   const relay = await peer("relay");
@@ -236,34 +394,101 @@ it("retries a temporary direct offer on the same network before its lease expire
   NodeAssert.deepEqual(app.addresses.get(), []);
 });
 
-it("detects an active stalled direct request and reconnects without resubmitting it", async () => {
-  setup("0");
-  const direct = await peer("direct");
-  const relay = await peer("relay");
-  const app = await client(relay.address, true, [direct.address]);
-  const opening = app.open();
-  const lane = await direct.connect();
-  const submitted = Promise.withResolvers<void>();
-  lane.welcome();
-  lane.admit(undefined, () => submitted.resolve());
-  await opening;
+it.each(["delayed", "lost"])(
+  "submits an upload once when its heartbeat is %s",
+  async (heartbeat) => {
+    setup("0");
+    const relay = await peer("relay");
+    const app = await client(relay.address);
+    const opening = app.open();
+    const lane = await relay.connect();
+    const received = Promise.withResolvers<NodeHttp2.ServerHttp2Stream>();
+    const body = Buffer.alloc(640 * 1024, 42);
+    let bytes = 0;
+    lane.welcome();
+    lane.admit(undefined, (stream) => {
+      stream.on("data", (chunk: Buffer) => {
+        bytes += chunk.length;
+      });
+      stream.once("end", () => received.resolve(stream));
+    });
+    await opening;
 
-  const write = localRequest(app.port, "POST", "/once");
-  await submitted.promise;
-  vi.advanceTimersByTime(8_000);
-  await lane.closed;
-  NodeAssert.equal(await write.status, 502);
+    const write = localRequest(app.port, "POST", "/attachment", body);
+    const stream = await received.promise;
+    // No round trip can finish while the clock advances. The heartbeat shares the
+    // ordered connection with the upload and its reply can be delayed behind it.
+    vi.advanceTimersByTime(8_000);
+    if (heartbeat === "delayed") {
+      stream.respond({ ":status": 204 });
+      stream.end();
+      NodeAssert.equal(await write.status, 204);
+    } else {
+      vi.advanceTimersByTime(12_000);
+      await lane.closed;
+      NodeAssert.equal(await write.status, 502);
+    }
+    NodeAssert.equal(bytes, body.length);
+    NodeAssert.deepEqual(relay.submitted, ["POST /attachment"]);
+  },
+);
 
-  const next = app.ask();
-  for (let lane = 0; lane < 2; lane++) {
-    const backup = await relay.connect();
-    backup.welcome();
-    backup.admit();
-  }
-  NodeAssert.equal(await next, "relay/read");
-  NodeAssert.deepEqual(direct.submitted, ["POST /once"]);
-  NodeAssert.deepEqual(relay.submitted, ["GET /read"]);
-});
+it.each(["closed", "open"])(
+  "detects a stall after an upload whose response stays %s without repeating a write",
+  async (response) => {
+    setup("0");
+    const direct = await peer("direct");
+    const relay = await peer("relay");
+    const app = await client(relay.address, true, [direct.address]);
+    const opening = app.open();
+    const lane = await direct.connect();
+    const submitted = Promise.withResolvers<void>();
+    lane.welcome();
+    lane.admit(undefined, (stream) => {
+      if (direct.submitted.length === 1) {
+        stream.once("end", () => {
+          stream.respond({ ":status": 200 });
+          if (response === "closed") stream.end();
+        });
+        stream.resume();
+        return;
+      }
+      if (direct.submitted.at(-1) === "GET /ready") {
+        stream.respond({ ":status": 204 });
+        stream.end();
+        return;
+      }
+      submitted.resolve();
+    });
+    await opening;
+
+    // Progress from the previous stream must not extend this request's heartbeat.
+    const upload = localRequest(app.port, "POST", "/upload", Buffer.alloc(128 * 1024, 42));
+    NodeAssert.equal(await upload.status, 200);
+    // If the streams overlap, the second response proves the earlier bytes reached the host.
+    if (response === "open") {
+      NodeAssert.equal(await localRequest(app.port, "GET", "/ready").status, 204);
+    }
+    const write = localRequest(app.port, "POST", "/once");
+    await submitted.promise;
+    vi.advanceTimersByTime(8_000);
+    await lane.closed;
+    NodeAssert.equal(await write.status, 502);
+
+    const next = app.ask();
+    for (let lane = 0; lane < 2; lane++) {
+      const backup = await relay.connect();
+      backup.welcome();
+      backup.admit();
+    }
+    NodeAssert.equal(await next, "relay/read");
+    NodeAssert.deepEqual(
+      direct.submitted.filter((path) => path.startsWith("POST ")),
+      ["POST /upload", "POST /once"],
+    );
+    NodeAssert.deepEqual(relay.submitted, ["GET /read"]);
+  },
+);
 
 it("delayed relay failure resolves direct addresses on the new network", async () => {
   const network = setup("1");

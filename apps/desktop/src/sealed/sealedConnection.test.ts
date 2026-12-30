@@ -12,7 +12,7 @@ import {
   openTls,
   passFor,
   probeSealedHttp,
-  setSealedHttpActive,
+  setSealedHttpActivity,
 } from "./sealedConnection.ts";
 import { MACHINE } from "./testKeys.ts";
 
@@ -149,7 +149,9 @@ it.each([5_000, 10_000])("keeps a %ims link alive and detects a later silent pee
     return true;
   });
   try {
-    setSealedHttpActive(session, true);
+    const request = session.request({ ":path": "/read" });
+    request.on("error", () => undefined);
+    setSealedHttpActivity(session, request);
     // A cold connection may still be waiting for the server to speak HTTP/2.
     vi.advanceTimersByTime(25_000);
     expect(ping).not.toHaveBeenCalled();
@@ -176,7 +178,7 @@ it.each([5_000, 10_000])("keeps a %ims link alive and detects a later silent pee
   }
 });
 
-// agentuplink has the same line in its tests (`tunnel-sealed`, `pass.rs`).
+// Keep this interoperability vector fixed across client and relay implementations.
 it("tells the machine that a connection comes from a link it made", () => {
   const options = {
     machine: { hostname: "machine.invalid", key: MACHINE.digest },

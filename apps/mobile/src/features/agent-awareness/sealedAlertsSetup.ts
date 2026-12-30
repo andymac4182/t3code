@@ -204,10 +204,11 @@ export function makeSealedAlertsSetup<R>(ports: SealedAlertsPorts<R>) {
       phone = null;
       sent.clear();
       ports.setStatus("off");
-      const saved = yield* optional(ports.loadAddress);
-      if (Option.isNone(saved) || saved.value === null) return;
+      // Address storage and the native keychain are independent. Losing the record must
+      // not leave the old account's key available on a shared device.
       yield* optional(ports.deleteKeys);
-      yield* cancelSaved(saved.value);
+      const saved = yield* optional(ports.loadAddress);
+      if (Option.isSome(saved) && saved.value !== null) yield* cancelSaved(saved.value);
     }).pipe(Effect.withSpan("mobile.sealedAlerts.stop")),
   };
 }

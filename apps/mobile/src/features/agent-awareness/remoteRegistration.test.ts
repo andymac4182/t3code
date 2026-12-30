@@ -191,14 +191,7 @@ vi.mock("react-native", () => ({
   },
 }));
 
-const connectServer = vi.hoisted(() => ({
-  record: null as { server: { url: string; pushNotifications: boolean } } | null,
-}));
-vi.mock("../cloud/connectServerRecord", () => ({
-  get launchConnectServerRecord() {
-    return connectServer.record;
-  },
-}));
+vi.mock("../cloud/connectServerRecord", () => ({ launchConnectServerRecords: [] }));
 
 vi.mock("../../lib/managedAppConfig", () => ({
   managedConnectServerUrl: undefined,
@@ -296,7 +289,7 @@ const layerRelayTest = ManagedRelayLayer.layer("https://relay.example.test").pip
 
 // A relay that issues a DPoP token and accepts every registration.
 const stubRelayFetch = () => {
-  const fetchMock = vi.fn((request: RequestInfo | URL) => {
+  const fetchMock = vi.fn((request: RequestInfo | URL, _init?: RequestInit) => {
     const url = request instanceof Request ? request.url : String(request);
     return Promise.resolve(
       Response.json(
@@ -364,7 +357,8 @@ describe("makeRelayDeviceRegistrationRequest", () => {
     Constants.expoConfig!.extra = {};
     __resetAgentAwarenessRemoteRegistrationForTest();
     appStateMock.listeners.length = 0;
-    connectServer.record = null;
+    sealedAlerts.startSealedAlerts.mockClear();
+    sealedAlerts.stopSealedAlerts.mockClear();
     registrationRecordStore.current = null;
     vi.mocked(saveAgentAwarenessRegistrationRecord).mockClear();
     vi.mocked(loadAgentAwarenessRegistrationRecord).mockClear();
@@ -419,6 +413,21 @@ describe("makeRelayDeviceRegistrationRequest", () => {
       tokenListener?.({ pushToken: "rotated-activity-token" });
       yield* runBackgroundOperations();
 
+      expect(registeredTokens).toEqual(["activity-token", "rotated-activity-token"]);
+
+      // The phone can finish looking up the old token after another account has taken over.
+      activity.getPushToken.mockImplementationOnce(async () => {
+        setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-b"), "user-b");
+        return "old-account-token";
+      });
+      expect(yield* registerLiveActivityPushToken({ activity: activity as never })).toBe(false);
+      yield* runBackgroundOperations();
+      setAgentAwarenessRelayTokenProvider(() => Promise.resolve("custom-user"), "custom", {
+        url: "https://relay.example.test",
+        pushNotifications: false,
+      });
+      tokenListener?.({ pushToken: "token-for-an-ended-card" });
+      yield* runBackgroundOperations();
       expect(registeredTokens).toEqual(["activity-token", "rotated-activity-token"]);
     }).pipe(
       Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
@@ -504,6 +513,47 @@ describe("makeRelayDeviceRegistrationRequest", () => {
     expect(appStateMock.listeners).toHaveLength(0);
   });
 
+  it.effect(
+    "moves device registration to the selected relay and keeps sealed delivery tokens private",
+    () => {
+      const fetchMock = stubRelayFetch();
+      Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test/" } };
+      const home = { url: "https://home.example.test", pushNotifications: false };
+      const work = { url: "https://work.example.test", pushNotifications: true };
+      const registrations = () =>
+        fetchMock.mock.calls.flatMap(([request, init]) => {
+          const url = request instanceof Request ? request.url : String(request);
+          return url.endsWith("/v1/mobile/devices") ? [{ url, request, init }] : [];
+        });
+      return Effect.gen(function* () {
+        setAgentAwarenessRelayTokenProvider(async () => "home-token", "home", home);
+        yield* runBackgroundOperations();
+        expect(registrations().map(({ url }) => url)).toEqual([home.url + "/v1/mobile/devices"]);
+        expect(sealedAlerts.startSealedAlerts).toHaveBeenCalledWith(
+          { accountId: "home", relayUrl: home.url },
+          {
+            phone: { platform: "ios", pushToken: "apns-token", apsEnvironment: "production" },
+            preferences: expect.objectContaining({ notificationsEnabled: true }),
+          },
+        );
+        setAgentAwarenessRelayTokenProvider(async () => "work-token", "work", work);
+        yield* runBackgroundOperations();
+        const calls = registrations();
+        expect(calls.map(({ url }) => url)).toEqual([
+          home.url + "/v1/mobile/devices",
+          work.url + "/v1/mobile/devices",
+        ]);
+        const bodies = yield* Effect.forEach(calls, ({ request, init }) =>
+          Effect.promise(() => new Request(request, init).text()),
+        );
+        expect(bodies[0]).not.toContain("apns-token");
+        expect(bodies[1]).toContain("apns-token");
+        expect(sealedAlerts.stopSealedAlerts).toHaveBeenCalledOnce();
+        expect(sealedAlerts.startSealedAlerts).toHaveBeenCalledOnce();
+      }).pipe(Effect.provide(layerRelayTest));
+    },
+  );
+
   it.effect("registers the APNs device when cloud auth becomes available", () => {
     const fetchMock = stubRelayFetch();
     Constants.expoConfig!.extra = {
@@ -545,10 +595,7 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         }),
       ).toMatchObject({ ok: true });
       expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
-      expect(sealedAlerts.startSealedAlerts).toHaveBeenLastCalledWith({
-        phone: { platform: "ios", pushToken: "apns-token", apsEnvironment: "production" },
-        preferences: expect.objectContaining({ notificationsEnabled: true }),
-      });
+      expect(sealedAlerts.startSealedAlerts).not.toHaveBeenCalled();
     }).pipe(Effect.provide(layerRelayTest));
   });
 
@@ -768,9 +815,11 @@ describe("makeRelayDeviceRegistrationRequest", () => {
 
   it("starts a Live Activity only on a server that can update it", async () => {
     vi.mocked(loadPreferences).mockResolvedValue({ liveActivitiesEnabled: true } as Preferences);
-    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("token"), "user-1");
     const sendOn = (pushNotifications: boolean) => {
-      connectServer.record = { server: { url: "https://home.example.test", pushNotifications } };
+      setAgentAwarenessRelayTokenProvider(() => Promise.resolve("token"), "user-1", {
+        url: "https://home.example.test",
+        pushNotifications,
+      });
       armAgentAwarenessLiveActivityForLocalWork({
         environmentId: "env-1" as EnvironmentId,
         threadTitle: pushNotifications ? "with pushes" : "without pushes",
@@ -856,12 +905,12 @@ describe("makeRelayDeviceRegistrationRequest", () => {
 
     it.effect("ends a Live Activity the server cannot update and keeps the widget", () =>
       Effect.gen(function* () {
-        connectServer.record = {
-          server: { url: "https://home.example.test", pushNotifications: false },
-        };
         const end = vi.fn(() => Promise.resolve());
         widgetMocks.getInstances.mockReturnValue([{ end }] as never);
-        setAgentAwarenessRelayTokenProvider(() => Promise.resolve("token"), "user-1");
+        setAgentAwarenessRelayTokenProvider(() => Promise.resolve("token"), "user-1", {
+          url: "https://relay.example.test",
+          pushNotifications: false,
+        });
 
         yield* refreshActiveLiveActivityRemoteRegistration().pipe(
           Effect.provide(fakeRelay(() => Effect.succeed({ aggregate }))),

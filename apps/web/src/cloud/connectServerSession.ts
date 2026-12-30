@@ -170,11 +170,10 @@ const takePendingSignIn = Effect.fn("web.connectServer.takePendingSignIn")(funct
       return null;
     }
   })();
-  const matched =
-    (state !== null ? pending.find((entry) => entry.request.state === state) : undefined) ??
-    (pending.length === 1 ? pending[0] : undefined);
+  // Back navigation can deliver an old callback while another server's
+  // sign-in is still open. Only the matching answer consumes a request.
+  const matched = pending.find((entry) => entry.request.state === state);
   if (matched === undefined) {
-    window.sessionStorage.removeItem(PENDING_SIGN_IN_STORAGE_KEY);
     return yield* new ConnectServerBrowserError({ cause: "No matching pending sign-in request." });
   }
   const remaining = pending.filter((entry) => entry !== matched);

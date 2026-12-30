@@ -65,11 +65,12 @@ import {
   connectionRouteId,
   connectionRoutes,
   isRelayLearnedRoute,
-  isSealedTarget,
+  relayForTarget,
   routeEntry,
   sealedConnectionId,
   signsInThroughConnect,
   sshTargetKey,
+  typedAddressRoute,
 } from "./routes.ts";
 
 export interface PairingConnectionInput {
@@ -399,6 +400,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
         msg("Only an address T3 Connect found can be paired directly."),
       );
     }
+    const { relayUrl } = relayForTarget(route.target);
     const mintCode = Effect.gen(function* () {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const prepared = Option.getOrNull(yield* SubscriptionRef.get(supervisor.prepared));
@@ -411,7 +413,11 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       const active = savedRoutes.find(
         (candidate) => connectionRouteId(candidate.target) === connectionRouteId(prepared.target),
       );
-      if (!signsInThroughConnect(active)) {
+      if (
+        active === undefined ||
+        !signsInThroughConnect(active) ||
+        relayForTarget(active.target).relayUrl !== relayUrl
+      ) {
         return yield* directPairingError(
           msg("Connect to this environment through T3 Connect before pairing directly."),
         );
@@ -475,6 +481,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
         ...paired.profile,
         ...(learned.network === undefined ? {} : { network: learned.network }),
         pairedOver: "t3-connect",
+        ...(relayUrl === undefined ? {} : { pairedRelayUrl: relayUrl }),
       }),
     });
     const directPairing = { generation, routeId: input.routeId };
@@ -513,13 +520,7 @@ const updateBearerConnection = Effect.fn(
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const saved = (yield* SubscriptionRef.get(registry.entries)).get(input.environmentId);
-  const route =
-    saved === undefined
-      ? undefined
-      : connectionRoutes(saved).find(
-          (candidate) =>
-            candidate.target._tag === "BearerConnectionTarget" && !isSealedTarget(candidate.target),
-        );
+  const route = saved === undefined ? undefined : typedAddressRoute(saved);
   const entry = saved === undefined || route === undefined ? saved : routeEntry(saved, route);
   const credential =
     entry?.target._tag === "BearerConnectionTarget"
@@ -590,6 +591,9 @@ export const prepareBearerConnectionUpdate = Effect.fn(
       ...(entry.profile.value.pairedOver === undefined
         ? {}
         : { pairedOver: entry.profile.value.pairedOver }),
+      ...(entry.profile.value.pairedRelayUrl === undefined
+        ? {}
+        : { pairedRelayUrl: entry.profile.value.pairedRelayUrl }),
     }),
     credential: credential.value,
   });

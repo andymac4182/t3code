@@ -18,7 +18,7 @@ import {
   type RelayLiveActivityRegistrationRequest,
 } from "@t3tools/contracts/relay";
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
-import { ManagedRelay } from "@t3tools/client-runtime/relay";
+import { type ConnectServer, ManagedRelay } from "@t3tools/client-runtime/relay";
 import {
   isAtomCommandInterrupted,
   settleAsyncResult,
@@ -46,7 +46,7 @@ import {
   startAgentLiveActivity,
 } from "./agentLiveActivity";
 import { checkSealedAlerts, startSealedAlerts, stopSealedAlerts } from "./sealedAlerts";
-import { connectServerSendsPushes, resolveCloudPublicConfig } from "../cloud/publicConfig";
+import { resolveCloudPublicConfig } from "../cloud/publicConfig";
 import { supportsAgentAwarenessPush } from "./capabilities";
 import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
 
@@ -145,6 +145,15 @@ export function subscribeAgentAwarenessRegistrationStatus(listener: () => void):
 let activeLiveActivityRegistrationRetry: ReturnType<typeof setTimeout> | null = null;
 let relayTokenProvider: (() => Promise<string | null>) | null = null;
 let relayTokenProviderIdentity: string | null = null;
+type DeviceServer = Pick<ConnectServer, "url" | "pushNotifications">;
+let deviceServer: DeviceServer | undefined;
+function connectServerSendsPushes(): boolean {
+  return deviceServer?.pushNotifications ?? true;
+}
+const clientForDevice = (url: string | undefined) =>
+  ManagedRelay.ManagedRelayClient.pipe(
+    Effect.flatMap((client) => ManagedRelay.resolveManagedRelayClient(client, url)),
+  );
 let deviceRegistrationGeneration = 0;
 // Queued, settings and Live Activity registrations each read preferences, then send. Holding one
 // permit from read to send keeps an older read from reaching the relay after a newer one.
@@ -176,7 +185,7 @@ function mergeAgentAwarenessRegistrationPreferences(
 }
 
 function readRelayConfig(): { readonly url: string } | null {
-  const relayUrl = resolveCloudPublicConfig().relay.url;
+  const relayUrl = deviceServer?.url ?? resolveCloudPublicConfig().relay.url;
   if (!relayUrl) {
     return null;
   }
@@ -202,12 +211,16 @@ function shouldRegisterAgentAwarenessDeviceForProvider(
 export function setAgentAwarenessRelayTokenProvider(
   provider: (() => Promise<string | null>) | null,
   identity?: string,
+  server?: DeviceServer,
 ): void {
   const isExistingIdentity =
     provider !== null &&
+    deviceServer?.url === server?.url &&
+    deviceServer?.pushNotifications === server?.pushNotifications &&
     !shouldRegisterAgentAwarenessDeviceForProvider(relayTokenProviderIdentity, identity);
   if (!isExistingIdentity) {
     // An unset JS identity may mean remount; native configure checks the persisted account on cold start.
+    if (provider && deviceServer && !deviceServer.pushNotifications) stopSealedAlerts();
     if (relayTokenProviderIdentity && identity !== relayTokenProviderIdentity) {
       clearAndroidAgentNotifications();
     }
@@ -220,6 +233,7 @@ export function setAgentAwarenessRelayTokenProvider(
     pendingDeviceRegistration = null;
     registeredActivityPushTokens.clear();
   }
+  deviceServer = provider ? server : undefined;
   relayTokenProvider = provider;
   relayTokenProviderIdentity = provider ? (identity ?? null) : null;
   if (!provider) {
@@ -261,6 +275,8 @@ export function setAgentAwarenessRelayTokenProvider(
 export function releaseAgentAwarenessRelayTokenProvider(): void {
   relayTokenProvider = null;
   relayTokenProviderIdentity = null;
+  deviceServer = undefined;
+  registeredActivityPushTokens.clear();
   deviceRegistrationGeneration++;
   activeDeviceRegistration = null;
   pendingDeviceRegistration = null;
@@ -400,6 +416,7 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
   if (expectedGeneration !== deviceRegistrationGeneration) {
     return;
   }
+  const customUrl = deviceServer?.url;
   const relayConfig = readRelayConfig();
   if (!relayConfig) {
     setRegistrationStatus("unknown");
@@ -425,7 +442,10 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
     // record or report the previous account's registration as current.
     return;
   }
-  const payload = body;
+  // A server without native delivery receives device metadata for the widget. Only the
+  // publisher's approved sealed-alerts gateway needs the phone's push token.
+  const { pushToken, ...device } = body;
+  const payload: RelayDeviceRegistrationRequest = connectServerSendsPushes() ? body : device;
   const signature = `${relayConfig.url}|${registrationSignature(payload)}`;
   // Android registration also silently replays the current card. Collapse
   // foreground bursts, but repair missed pushes on cold start or a return
@@ -442,7 +462,7 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
     persisted.signature === signature &&
     !needsAndroidReplay
   ) {
-    setRegistrationStatus("registered", Boolean(payload.pushToken));
+    setRegistrationStatus("registered", Boolean(pushToken));
     return;
   }
 
@@ -460,7 +480,8 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
     );
     if (expectedGeneration !== deviceRegistrationGeneration) return;
   }
-  const client = yield* ManagedRelay.ManagedRelayClient;
+  const client = yield* clientForDevice(customUrl);
+  if (expectedGeneration !== deviceRegistrationGeneration) return;
   yield* client.registerDevice({
     clerkToken: token,
     payload,
@@ -472,7 +493,7 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
     return;
   }
   if (body.platform === "android") androidDeviceReplayedAt = yield* Clock.currentTimeMillis;
-  setRegistrationStatus("registered", Boolean(payload.pushToken));
+  setRegistrationStatus("registered", Boolean(pushToken));
   yield* storage.saveAgentAwarenessRegistrationRecord({ identity, signature }).pipe(
     Effect.catch((error) =>
       Effect.sync(() => {
@@ -486,8 +507,9 @@ const unregisterDeviceWithRelay = Effect.fn("remoteRegistration.unregisterDevice
   function* (input: {
     readonly deviceId: string;
     readonly tokenProvider: () => Promise<string | null>;
+    readonly relayUrl: string | undefined;
   }): Effect.fn.Return<void, AgentAwarenessRegistrationError, ManagedRelay.ManagedRelayClient> {
-    if (!readRelayConfig()) return;
+    if (!input.relayUrl && !resolveCloudPublicConfig().relay.url) return;
     const token = yield* Effect.tryPromise({
       try: input.tokenProvider,
       catch: (cause) =>
@@ -500,7 +522,7 @@ const unregisterDeviceWithRelay = Effect.fn("remoteRegistration.unregisterDevice
       return;
     }
 
-    const client = yield* ManagedRelay.ManagedRelayClient;
+    const client = yield* clientForDevice(input.relayUrl);
     yield* client.unregisterDevice({
       clerkToken: token,
       deviceId: input.deviceId,
@@ -527,10 +549,14 @@ export function armAgentAwarenessLiveActivityForLocalWork(input: {
   if (!environmentPublishesAgentActivity(input.environmentId)) {
     return;
   }
+  const generation = deviceRegistrationGeneration;
   void loadPreferences()
     .catch(() => null)
     .then((preferences) => {
-      if (preferences?.liveActivitiesEnabled === false) {
+      if (
+        generation !== deviceRegistrationGeneration ||
+        preferences?.liveActivitiesEnabled === false
+      ) {
         return;
       }
       void armAgentAwarenessLiveActivityForLocalWorkNow(input);
@@ -542,8 +568,9 @@ async function armAgentAwarenessLiveActivityForLocalWorkNow(input: {
   readonly projectTitle: string;
 }): Promise<void> {
   try {
+    const generation = deviceRegistrationGeneration;
     const m = await getMessages();
-    if (getAgentLiveActivities().length > 0) {
+    if (generation !== deviceRegistrationGeneration || getAgentLiveActivities().length > 0) {
       return;
     }
     const nowIso = new Date(Date.now()).toISOString();
@@ -589,11 +616,14 @@ const readAgentActivitySnapshot: () => Effect.Effect<
 > = Effect.fn("remoteRegistration.readAgentActivitySnapshot")(
   function* () {
     if (!readRelayConfig()) return null;
+    const generation = deviceRegistrationGeneration;
+    const customUrl = deviceServer?.url;
     const token = yield* relayToken("read-live-activity-registration-relay-token");
     if (!token) {
       return null;
     }
-    const client = yield* ManagedRelay.ManagedRelayClient;
+    const client = yield* clientForDevice(customUrl);
+    if (generation !== deviceRegistrationGeneration) return null;
     return yield* client.getAgentActivitySnapshot({ clerkToken: token });
   },
   Effect.catch((error) =>
@@ -609,12 +639,15 @@ const registerLiveActivityWithRelay = Effect.fn("remoteRegistration.registerLive
     body: RelayLiveActivityRegistrationRequest,
   ): Effect.fn.Return<boolean, AgentAwarenessRegistrationError, ManagedRelay.ManagedRelayClient> {
     if (!readRelayConfig()) return false;
+    const generation = deviceRegistrationGeneration;
+    const customUrl = deviceServer?.url;
     const token = yield* relayToken("read-live-activity-registration-relay-token");
     if (!token) {
       return false;
     }
 
-    const client = yield* ManagedRelay.ManagedRelayClient;
+    const client = yield* clientForDevice(customUrl);
+    if (generation !== deviceRegistrationGeneration) return false;
     yield* client.registerLiveActivity({
       clerkToken: token,
       payload: body,
@@ -785,8 +818,15 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
         notificationsEnabled: pushTokenRegistration.notificationsEnabled,
         preferences,
       });
-      if (relayTokenProvider && registration.pushToken) {
-        startSealedAlerts({
+      const sealedOwner =
+        relayTokenProvider &&
+        relayTokenProviderIdentity &&
+        deviceServer &&
+        !deviceServer.pushNotifications
+          ? { accountId: relayTokenProviderIdentity, relayUrl: deviceServer.url }
+          : null;
+      if (sealedOwner && registration.pushToken) {
+        startSealedAlerts(sealedOwner, {
           phone: {
             platform: registration.platform,
             pushToken: registration.pushToken,
@@ -795,8 +835,8 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
           },
           preferences: registration.preferences,
         });
-      } else if (relayTokenProvider) {
-        checkSealedAlerts();
+      } else if (sealedOwner) {
+        checkSealedAlerts(sealedOwner);
       }
       yield* registerDeviceWithRelay(registration, expectedGeneration, input.force);
     }),
@@ -922,6 +962,7 @@ export function __resetAgentAwarenessRemoteRegistrationForTest(): void {
   }
   relayTokenProvider = null;
   relayTokenProviderIdentity = null;
+  deviceServer = undefined;
   deviceRegistrationGeneration++;
   deviceRegistrationSendLock = Semaphore.makeUnsafe(1);
   activeDeviceRegistration = null;
@@ -939,10 +980,11 @@ export function __resetAgentAwarenessRemoteRegistrationForTest(): void {
 
 export const unregisterAgentAwarenessDeviceForCurrentUser: (
   tokenProvider: () => Promise<string | null>,
+  relayUrl?: string,
 ) => Effect.Effect<void, never, AgentAwarenessRegistrationServices> = Effect.fn(
   "remoteRegistration.unregisterAgentAwarenessDeviceForCurrentUser",
 )(
-  function* (tokenProvider: () => Promise<string | null>) {
+  function* (tokenProvider: () => Promise<string | null>, relayUrl?: string) {
     const storage = yield* MobileStorage.MobileStorage;
     const deviceId = yield* storage.loadAgentAwarenessDeviceId.pipe(
       Effect.mapError(
@@ -956,7 +998,7 @@ export const unregisterAgentAwarenessDeviceForCurrentUser: (
     if (!deviceId) {
       return;
     }
-    yield* unregisterDeviceWithRelay({ deviceId, tokenProvider });
+    yield* unregisterDeviceWithRelay({ deviceId, tokenProvider, relayUrl });
   },
   Effect.catch((error) =>
     Effect.sync(() => {
@@ -974,6 +1016,8 @@ export const registerLiveActivityPushToken = Effect.fn(
     return false;
   }
 
+  if (!relayTokenProvider || !connectServerSendsPushes()) return false;
+  const generation = deviceRegistrationGeneration;
   const lock = observeLiveActivityPushTokens(input.activity);
   return yield* lock.withPermit(
     Effect.gen(function* () {
@@ -989,7 +1033,7 @@ export const registerLiveActivityPushToken = Effect.fn(
         return false;
       }
 
-      return yield* registerLiveActivityPushTokenValue({ activityPushToken });
+      return yield* registerLiveActivityPushTokenValue({ activityPushToken, generation });
     }),
   );
 });
@@ -1006,7 +1050,12 @@ function observeLiveActivityPushTokens(
   activity.addPushTokenListener((event) => {
     if (!event.pushToken) return;
     runRegistrationInBackground(
-      lock.withPermit(registerLiveActivityPushTokenValue({ activityPushToken: event.pushToken })),
+      lock.withPermit(
+        registerLiveActivityPushTokenValue({
+          activityPushToken: event.pushToken,
+          generation: deviceRegistrationGeneration,
+        }),
+      ),
       "live activity token listener registration failed",
     );
   });
@@ -1017,7 +1066,15 @@ const registerLiveActivityPushTokenValue = Effect.fn(
   "remoteRegistration.registerLiveActivityPushTokenValue",
 )(function* (input: {
   readonly activityPushToken: string;
+  readonly generation: number;
 }): Effect.fn.Return<boolean, AgentAwarenessRegistrationError, AgentAwarenessRegistrationServices> {
+  const { generation } = input;
+  if (
+    generation !== deviceRegistrationGeneration ||
+    !relayTokenProvider ||
+    !connectServerSendsPushes()
+  )
+    return false;
   const acceptedAt = registeredActivityPushTokens.get(input.activityPushToken);
   if (
     acceptedAt !== undefined &&
@@ -1025,7 +1082,6 @@ const registerLiveActivityPushTokenValue = Effect.fn(
   ) {
     return true;
   }
-  const generation = deviceRegistrationGeneration;
   const storage = yield* MobileStorage.MobileStorage;
   const deviceId = yield* storage.loadOrCreateAgentAwarenessDeviceId.pipe(
     Effect.mapError(
@@ -1036,6 +1092,7 @@ const registerLiveActivityPushTokenValue = Effect.fn(
         }),
     ),
   );
+  if (generation !== deviceRegistrationGeneration) return false;
   const register = registerLiveActivityWithRelay({
     deviceId,
     activityPushToken: input.activityPushToken,
@@ -1055,6 +1112,7 @@ const registerLiveActivityPushTokenValue = Effect.fn(
           ),
     ),
   );
+  if (generation !== deviceRegistrationGeneration) return false;
   if (registered) {
     registeredActivityPushTokens.set(input.activityPushToken, yield* Clock.currentTimeMillis);
   }

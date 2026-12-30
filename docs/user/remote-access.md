@@ -9,7 +9,7 @@ T3 Connect links your host to your other devices without router port-forwarding.
 - **Desktop host**: Open **Settings → Sharing & access**, sign in, and turn on **T3 Connect**. Closing the desktop app's last window stops its local server unless you turn on **Settings → Labs → Keep running in tray** on Windows or Linux; then T3 Code keeps running in the system tray until you choose **Quit** from the tray icon. Use the [background service](./background-service.md) for unattended access.
 - **CLI / headless host**: Run `t3 up` (or `t3 connect` / `t3 up --connect --lan --yes` for non-interactive scripts) and complete the printed sign-in link on any device. Check status with `t3 status [--json]`.
 - **Other devices**: Sign in to the same T3 Connect account. Every environment on the account is added and connects by itself. To leave one out on a device, switch it off or remove it in **Settings → Environments**. A removed environment stays removed on that device until you add it again or sign out.
-- **Your own T3 Connect server**: Choose **Use your own server** and enter its address. The phone and desktop apps show it on the first page, and every app offers it wherever you sign in to T3 Connect. You sign in on that server's page in the browser. Signing out removes its environments from the device. Notifications arrive on the phone only if that server sends them.
+- To add **your own T3 Connect server**, choose **Use your own server**, enter its HTTPS address and check the host before signing in. You can keep the hosted account and add other servers. Signing out of one server removes its connections from this device and leaves the others signed in. Push notifications depend on the server and the app you installed.
 
 On Linux, **Keep running in tray** needs a desktop with a system tray. Without one, closing the window quits T3 Code.
 
@@ -17,25 +17,23 @@ While T3 Code is hidden in the tray, it can still notify you when a thread finis
 
 ### Pair a desktop with end-to-end encryption
 
-This experimental option is off by default. On a standard hosted T3 Connect link, T3 Code ends the encrypted connection itself. Cloudflare and its local tunnel carry encrypted application data. Direct encrypted connections also end in T3 Code and work without the hosted tunnel when the desktop can reach a saved private address. The desktop verifies the host key from the pairing link, and the host verifies the desktop key against its list of paired devices.
+Encrypted pairing is experimental and off by default. It requires a desktop app and a T3 Code host that support it. Signing in to Connect alone does not encrypt your connection end to end.
 
-Use a desktop app and a T3 Code host that support sealed mutual TLS. A custom relay can use its own connector and pairing keys.
+The desktop and the T3 Code service verify each other's keys. A private connection goes straight to the service. Hosted T3 Connect and compatible custom relays can carry the same encrypted connection. A relay can see connection metadata such as timing and traffic volume. The pairing keys stay with the desktop and host.
 
-1. On the host, run `t3 connect encryption set on`. This keeps regular connections available for your other devices. Nearby devices can also reach the host without the T3 Connect server, including when that server is down.
-2. Run `t3 connect encryption link` on the host. For an older hosted link that has no saved public address, use `t3 connect encryption link --host <tunnel-hostname>`. Keep the pairing link private. Anyone with it can use it once within ten minutes.
-3. In the other desktop app, choose **Add environment** and paste the link. Run `t3 connect encryption devices` on the host to check the paired device.
+1. On the host, run `t3 connect encryption set on`. This keeps ordinary connections available and requires approval for new Connect devices.
+2. Run `t3 connect encryption link` on the host. If an older tunnel has no saved public address, use `t3 connect encryption link --host <tunnel-hostname>`. Share the link privately. It admits one device and expires in ten minutes.
+3. Choose **Add environment** on the other desktop and paste the link. Run `t3 connect encryption devices` on the host to check the paired device.
 
-To require encryption, run `t3 connect encryption set only`. For a standard hosted or direct-only host, this restricts HTTP and WebSocket access to sealed sessions. Keep the host CLI available to issue links, manage devices, or change the setting. To remove one device, run `t3 connect encryption remove <id>` with the ID from `devices`.
+To require encrypted connections, run `t3 connect encryption set only`. **This disconnects browsers, phones and older apps that lack encrypted pairing.** Keep the host CLI available to issue links and change the setting. To revoke a desktop's key, run `t3 connect encryption remove <id>` with the ID from `devices`. Remove its ordinary access separately if you granted it any.
 
 #### Direct connections
 
-You can use encrypted direct access without signing in to T3 Connect. Enable encryption on the host and share its encrypted pairing link with the desktop.
+For direct access alone, pair on your private network. You can do this without signing in to Connect. By default the host listens on `0.0.0.0:7443` while encryption is enabled. On shared networks, limit the listener to a trusted interface with `t3 connect encryption listen <ip>:<port>`, or use `t3 connect encryption listen off`.
 
-While encryption is on, the host listens on `0.0.0.0:7443` for nearby devices. The desktop app tries those addresses first and uses T3 Connect when direct access is unavailable. New requests return to direct access after the desktop verifies that a saved private address works again. If T3 Connect becomes unreachable, a paired desktop can reconnect on a saved private address.
+For automatic failover, include both a private address and a working tunnel in the pairing link. The desktop tries direct access first, uses the tunnel when necessary and returns to a verified private address when it recovers. A connection can be interrupted during the switch. Check whether an upload or command finished before repeating it.
 
-To listen only when a desktop asks, run `t3 connect encryption listen ask`. That path needs the server for the first request. To stop offering direct connections, run `t3 connect encryption listen off`. Start the desktop app with `T3CODE_SEALED_DIRECT_ON_REQUEST=0` to stop it asking. To turn off encrypted connections, run `t3 connect encryption set off` on the host.
-
-On a café's or a hotel's Wi-Fi, strangers there can try the open port. They cannot get in or read anything. For a computer that travels, listen on its Tailscale address, or turn direct connections off.
+To open the direct listener on demand, use `t3 connect encryption listen ask`. This needs a working tunnel for the initial request. Start the desktop app with `T3CODE_SEALED_DIRECT_ON_REQUEST=0` to stop it asking. Run `t3 connect encryption set off` on the host to disable encrypted pairing.
 
 ### Add a machine without signing in on it
 
@@ -55,7 +53,7 @@ Run `t3 connect request status` to check progress or `t3 connect request cancel`
 
 ### Name your environments
 
-Environments use their machine's name. To rename one on every device, choose **Rename…** from its menu in **Settings → Environments**, run `t3 environment name "Big Box"` on the host, or set `"environmentName"` in its `userdata/settings.json`. Connected devices show the new name right away.
+Environments use their machine's name. To rename one on every device, choose **Rename…** from its menu in **Settings → Environments** (on mobile, open it and tap its name; tap its icon to change that), run `t3 environment name "Big Box"` on the host, or set `"environmentName"` in its `userdata/settings.json`. Connected devices show the new name right away.
 
 ### Approve new devices
 
@@ -67,11 +65,11 @@ Free T3 Connect accounts can link up to **3 host machines** (phones and browsers
 
 ### Cloud machines
 
-A T3 Connect server that you or your team runs can start machines for you in the cloud. T3's own server has none. When yours does, **Settings > Environments** has a **Cloud machines** section. Choose **New machine**, a repository and a size, and T3 Code on the machine joins your account by itself.
+A T3 Connect server that you or your team runs can start machines for you in the cloud. T3's own server has none. When yours does, **Settings > Environments** lists **Cloud machines** under that server’s host name. Choose **New machine**, a repository and a size, and T3 Code on the machine joins your account by itself.
 
-Every device you sign in on shows the same machines. A device connects to one when you select **Open** there, so a long list costs nothing. After that it is an environment like any other. The machine does not have the repository yet: clone it there.
+Every device you sign in on shows the same machines. A device connects to one when you select **Open** there, so a long list costs nothing. After that it is an environment like any other. Check the repository status before you start work.
 
-A machine that nobody uses is paused, and **Resume** starts it again with its files. It is not paused while an agent works on it, or while you use a thread on it in the web or desktop app.
+A machine that nobody uses is paused, and **Resume** starts it again with its files. It is not paused while an agent works on it, or while you use a thread on it in the web, desktop or mobile app.
 
 Before a machine is deleted, it is checked for work that is saved nowhere else, and you are told what would be lost. The check covers uncommitted files, unpushed commits and stashes. It does not cover files that git ignores. Conversations on the machine are deleted with it.
 
@@ -84,9 +82,9 @@ Before a machine is deleted, it is checked for work that is saved nowhere else, 
 
 ### Reach one machine several ways
 
-A host can have multiple routes (LAN, Tailscale, VPN, public URL, SSH, T3 Connect). T3 Code learns LAN and Tailscale routes from any host that has T3 Connect or network access on. It reconnects over the route that worked last, then moves to a higher-priority route once that one is connected, so switching never interrupts your session. Reorder or add routes in **Settings → Environments** (**Add route**).
+A host can have multiple routes (LAN, Tailscale, VPN, public URL, SSH, T3 Connect). T3 Code learns LAN and Tailscale routes from any host that has T3 Connect or network access on. It reconnects over the route that worked last, then moves to a higher-priority route once that one is connected, so switching never interrupts your session. Reorder or add routes in **Settings → Environments** (**Add route**). On mobile, open the environment and hold a route to drag it; tap a route for its address and to remove it.
 
-Routes T3 Code finds for a machine you added through T3 Connect still sign in through T3 Connect, so they stop working within an hour if T3 Connect is unreachable. To make one independent, choose **Pair directly** on that route while you are connected through T3 Connect. The button appears only when the machine runs a T3 Code version that supports it; update the machine if you don't see it. The host then lists this device under **Sharing & access** like any paired device, and you can revoke it there. Signing out of T3 Connect, or switching accounts, removes these routes from the device.
+Routes T3 Code finds for a machine you added through T3 Connect still sign in through T3 Connect. During a T3 Connect outage they keep working for up to a day on a device that is still signed in to your T3 account, if the device and the machine both run a version that supports this and the machine's tunnel is up. Otherwise they stop working within an hour. To make one independent, choose **Pair directly** on that route while you are connected through T3 Connect. The button appears only when the machine runs a T3 Code version that supports it; update the machine if you don't see it. The host then lists this device under **Sharing & access** like any paired device, and you can revoke it there. Signing out of T3 Connect, or switching accounts, removes these routes from the device.
 
 ### Tailscale HTTPS
 
@@ -142,6 +140,7 @@ Link two T3 Code machines so agents on one can launch, message, delegate to, and
 
 - **Access boundary**: Agents never get more permissions on the target than the link's access level or their own thread mode. Below Full access, linked agents can only modify threads they started and skip project setup scripts.
 - **Delegation**: Agents can target a linked machine with `delegate_task`, or ask you to link an unlinked machine via an in-thread approval card.
+- **Plain HTTP on a LAN**: A link can use a machine's plain `http://` IP address in a private range (`10.x`, `172.16–31.x`, `192.168.x`) when it is the only kind of address offered. If you also offer an HTTPS, Tailscale, or T3 Connect address, as picking a machine from the list does when it has one, the link uses only that and never falls back to plain HTTP. Forget an existing encrypted link before switching to plain HTTP. Plain HTTP to any other address or hostname is refused, except loopback and Tailscale addresses. If the server sends its requests through a proxy, add the exact LAN address to `NO_PROXY` (ranges like `192.168.0.0/16` don't work). Otherwise the link's credentials pass through the proxy unencrypted.
 
 ### Read a linked machine's threads
 
@@ -159,7 +158,7 @@ A **No project** thread continues in its own new folder under **No project** on 
 
 A Git checkout continues in a new worktree of the project with the same repository. After either kind of move, the copy here becomes read-only with a way to open it there.
 
-If the thread's branch is already checked out on the other machine, that checkout is left alone and the new worktree starts without a branch, on the thread's commit. Scheduled tasks that send to the thread stay on this machine and turn off the next time they run, so create them again on the other machine. Ignored files such as `.env` stay behind, and a move larger than 50 MB asks you to push the branch first. A long conversation arrives with its most recent messages. Submodules are checked out on the other machine from their remotes according to its worktree submodule setting (a move with uncommitted submodule or parent gitlink changes is refused if that setting is **Skip**—commit the parent gitlink change or choose another submodule setting on the other machine), so commit and push any changes inside a submodule first; run `git submodule init -- <path>` there if you later run Git submodule commands in the moved worktree.
+If the thread's branch is already checked out on the other machine, that checkout is left alone and the new worktree starts without a branch, on the thread's commit. Scheduled tasks that send to the thread stay on this machine and turn off the next time they run, so create them again on the other machine. Ignored files such as `.env` stay behind, and a move larger than 50 MB asks you to push the branch first. A long conversation arrives with its most recent messages. Review comments, terminal excerpts and page annotations come along when T3 Code is up to date on both machines. Submodules are checked out on the other machine from their remotes according to its worktree submodule setting (a move with uncommitted submodule or parent gitlink changes is refused if that setting is **Skip**—commit the parent gitlink change or choose another submodule setting on the other machine), so commit and push any changes inside a submodule first; run `git submodule init -- <path>` there if you later run Git submodule commands in the moved worktree.
 
 If the other machine's branch is not checked out there and has commits this one lacks, the move is refused and nothing changes on either side. Outside **No project**, the thread's folder must be a Git repository with at least one commit.
 
@@ -186,7 +185,7 @@ The switches below, such as **Require approval** and the managed tunnel, change 
 Open a device to revoke it on every environment shown that lists it and that you can manage. **Sign out all other clients** signs out every client except this one, ends unused pairing links, and breaks the links other machines have to these environments. The app names any environment where a client may still have access, so you can try again there. Clients that only look alike stay separate sessions, because T3 Code can't tell whether they are the same device. If a device you revoke is also listed as a separate client, revoke that one too.
 
 - **Scoped tokens**: Pass `--scope <scope>` (repeatable) to `t3 pair`, `t3 auth pairing create`, or `t3 auth session issue` to restrict permissions (e.g. `orchestration:read`, `source-control:write`, `filesystem:read`, `filesystem:write`, `terminal:operate`, `relay:configure`). Re-pair with a fresh link to change an existing client's scopes.
-- **Deregister from T3 Connect**: Open your account menu → **T3 Connect → Deregister** (or `t3 connect unlink` / `t3 connect logout` on CLI hosts). Idle tunnels are automatically cleaned up after 5–10 minutes offline and recreated on reconnect (hosts on older versions offline for 7+ days need an update first).
+- **Deregister from T3 Connect**: Open your account menu → **T3 Connect → Deregister** (or `t3 connect unlink` / `t3 connect logout` on CLI hosts). Your other devices drop it the next time they check your account, and keep any connection you added another way. Restarting the machine does not add it back: link it again to do that. Idle tunnels are automatically cleaned up after 5–10 minutes offline and recreated on reconnect (hosts on older versions offline for 7+ days need an update first).
 - Treat pairing URLs and codes as passwords—never paste them into logs or screenshots.
 
 ## Desktop app as a remote only

@@ -35,6 +35,8 @@ export class BearerConnectionProfile extends Schema.TaggedClass<BearerConnection
      * holds it for the signed-in account, so signing out or switching accounts removes it.
      */
     pairedOver: Schema.optionalKey(Schema.Literal("t3-connect")),
+    /** Absent on an address paired through hosted Connect. */
+    pairedRelayUrl: Schema.optionalKey(Schema.String),
     /**
      * Reached only over connections that the server between cannot read. The base URLs then name
      * nothing that answers: the address to use exists while the app runs, and a client that does

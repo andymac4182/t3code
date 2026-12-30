@@ -2,6 +2,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { createMemoryStorage } from "../lib/storage";
+import { finishConnectServerCallback } from "./connectServerSession";
 
 const SERVER = {
   url: "https://home.t3.example.test",
@@ -30,7 +31,6 @@ function openPage(saved: unknown, address = "https://app.example.test/") {
       history: { state: null, replaceState },
     }),
   );
-  vi.resetModules();
   return { location };
 }
 
@@ -46,8 +46,10 @@ describe("the user's own T3 Connect server", () => {
     vi.stubEnv("VITE_T3CODE_RELAY_URL", "https://relay.example.test");
 
     openPage({ server: SERVER, account: null, replacedServer: false });
+    vi.resetModules();
     const chosen = (await import("./publicConfig")).resolveCloudPublicConfig();
-    const { launchConnectServerRecords } = await import("./connectServerRecord");
+    const { launchConnectServerRecords, readConnectServerRecords } =
+      await import("./connectServerRecord");
     expect(chosen.clerkPublishableKey).not.toBeNull();
     expect(new URL(chosen.relayUrl ?? "").origin).toBe("https://relay.example.test");
     expect(launchConnectServerRecords.map((entry) => entry.server.url)).toEqual([SERVER.url]);
@@ -64,23 +66,36 @@ describe("the user's own T3 Connect server", () => {
         { server: secondServer, account: null },
       ],
     });
-    const multi = (await import("./connectServerRecord")).launchConnectServerRecords;
+    const multi = readConnectServerRecords();
     expect(multi.map((entry) => entry.server.url)).toEqual([SERVER.url, secondServer.url]);
 
     openPage({ server: { ...SERVER, url: 1 } });
-    const broken = (await import("./connectServerRecord")).launchConnectServerRecords;
+    const broken = readConnectServerRecords();
     expect(broken).toEqual([]);
   });
 
-  it("refuses an answer this tab did not ask for and takes its code out of the address", async () => {
+  it("removes a stale answer from history without cancelling sign-ins to other servers", async () => {
     const { location } = openPage(
       null,
       "https://app.example.test/connect/callback?code=forged&state=forged",
     );
-    const { finishConnectServerCallback } = await import("./connectServerSession");
+    const pending = ["home", "work"].map((name) => ({
+      request: {
+        server: { ...SERVER, url: `https://${name}.t3.example.test` },
+        clientId: "test-web",
+        redirectUri: "https://app.example.test/connect/callback",
+        state: name,
+        nonce: "test",
+        verifier: "test",
+      },
+      returnTo: "/settings/connections",
+    }));
+    const key = "t3code:connect-server-sign-in:v1";
+    window.sessionStorage.setItem(key, JSON.stringify(pending));
     const result = await finishConnectServerCallback();
     if (result._tag !== "Failure") throw new Error("The forged answer was accepted.");
     expect(squashAtomCommandFailure(result)).toMatchObject({ _tag: "ConnectServerBrowserError" });
     expect(location.href).toBe("https://app.example.test/connect/callback");
+    expect(window.sessionStorage.getItem(key)).toBe(JSON.stringify(pending));
   });
 });

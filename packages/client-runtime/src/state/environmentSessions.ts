@@ -20,6 +20,9 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
 
+import { SEALED_ROUTE_PROBE_TIMEOUT_MS } from "@t3tools/shared/remote";
+import * as EnvironmentRegistry from "../connection/registry.ts";
+import { isSealedEntry } from "../connection/routes.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection, SupervisorConnectionState } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -66,8 +69,8 @@ export const fetchEnvironmentSessionState = Effect.fn(
       // A timeout says nothing about grants; failing would show a busy host as read-only.
       Effect.catchTags({
         RemoteEnvironmentAuthTimeoutError: (error) => {
-          const nextTimeoutMs = Math.min(timeoutMs * 2, MAX_SESSION_STATE_TIMEOUT_MS);
-          return nextTimeoutMs > timeoutMs ? request(nextTimeoutMs) : Effect.fail(error);
+          const nextTimeoutMs = Math.min(error.timeoutMs * 2, MAX_SESSION_STATE_TIMEOUT_MS);
+          return nextTimeoutMs > error.timeoutMs ? request(nextTimeoutMs) : Effect.fail(error);
         },
       }),
     );
@@ -258,6 +261,7 @@ interface SessionEntry {
 }
 
 const make = Effect.gen(function* () {
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const services = yield* sessionStateServices;
   // Covered by the enclosing `EnvironmentSessions.sync` span; per-stream spans add noise on every env.
   const follow = Effect.fnUntraced(function* <A, R>(
@@ -420,8 +424,11 @@ const make = Effect.gen(function* () {
   ) {
     const scopes = clientRpcRequiredScopes(method, input);
     if (scopes.length === 0) return;
+    const entry = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
     const state = yield* sessionState(environmentId).pipe(
-      Effect.timeoutOption(AUTHORIZE_TIMEOUT),
+      Effect.timeoutOption(
+        entry && isSealedEntry(entry) ? SEALED_ROUTE_PROBE_TIMEOUT_MS : AUTHORIZE_TIMEOUT,
+      ),
       Effect.map(Option.flatten),
       Effect.orElseSucceed(() => Option.none<AuthSessionState>()),
     );

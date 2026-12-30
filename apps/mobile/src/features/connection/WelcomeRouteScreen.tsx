@@ -23,7 +23,6 @@ import {
 import { rootNavigationRef, whenRootNavigationReady } from "../../lib/rootNavigation";
 import { environmentCatalog } from "../../connection/catalog";
 import { useCloudAccount } from "../cloud/cloudAccount";
-import { connectServerSession } from "../cloud/connectServerSession";
 import {
   accountSheetPresentedAtom,
   openAccount,
@@ -157,7 +156,7 @@ export function WelcomeRouteScreen() {
             />
           </Pressable>
           <View className="mt-1.5 w-full">
-            {connectServerSession === null && managedConnectServerUrl === undefined ? (
+            {managedConnectServerUrl === undefined ? (
               <WelcomeLink label={ownServer} colors={colors} onPress={openOwnServerSignIn} />
             ) : null}
             {launchPairingDenial === null ? (

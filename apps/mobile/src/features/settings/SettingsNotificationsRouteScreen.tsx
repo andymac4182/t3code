@@ -1,13 +1,14 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { getMessages, msg, useGT, useMessages } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
-import { connectServerHost } from "@t3tools/client-runtime/relay";
+import { connectServerHost, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { AuthRelayConfigureScope, AuthRelayWriteScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { readEnvironmentScope } from "../../state/session";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { serverEnvironment } from "../../state/server";
+import { relayEnvironmentDiscovery } from "../../state/relay";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import * as Notifications from "expo-notifications";
@@ -49,8 +50,7 @@ import {
 } from "../agent-awareness/remoteRegistration";
 import { canReceiveSealedAlerts, sealedAlertsStatusAtom } from "../agent-awareness/sealedAlerts";
 import { connectionAtomRuntime } from "../../connection/runtime";
-import { useCloudAccount } from "../cloud/cloudAccount";
-import { connectServerSession } from "../cloud/connectServerSession";
+import { useCloudAccount, useConnectServerSessions } from "../cloud/cloudAccount";
 import {
   CloudEnvironmentLinkError,
   linkEnvironmentToCloudWithPreference,
@@ -109,7 +109,11 @@ const saveLocalPreference = (liveActivitiesEnabled: boolean) =>
 
 const linkEnvironmentWithPreference = Effect.fn("linkEnvironmentWithPreference")(function* (
   environmentId: EnvironmentId,
-  input: { readonly clerkToken: string; readonly liveActivitiesEnabled: boolean },
+  input: {
+    readonly clerkToken: string;
+    readonly liveActivitiesEnabled: boolean;
+    readonly relayUrl?: string;
+  },
 ) {
   const resolveMessage = yield* Effect.promise(() => getMessages());
   const exit = yield* Effect.exit(
@@ -157,6 +161,7 @@ const notificationStatusAtom = makePermissionStatusAtom<NotificationStatus>({
 });
 
 type LiveActivityBasis = {
+  readonly accountId: string | undefined;
   readonly isLoaded: boolean;
   readonly isSignedIn: boolean | undefined;
   readonly preferencesResult: unknown;
@@ -222,7 +227,19 @@ function ConfiguredSettingsNotificationsRouteScreen() {
       ? gt`Install a newer app build to enable notifications`
       : agentAwarenessPlatform.subtitle;
   const insets = useSafeAreaInsets();
-  const { getToken, isLoaded, isSignedIn } = useCloudAccount();
+  const account = useCloudAccount();
+  const primary = useAtomValue(managedRelaySessionAtom);
+  const connectServerSession = useConnectServerSessions().find(
+    (session) => session.server.url === primary?.relayUrl,
+  );
+  const isCustom = primary?.relayUrl !== undefined;
+  const isLoaded = isCustom || account.isLoaded;
+  const isSignedIn = isCustom ? connectServerSession?.getAccount() != null : account.isSignedIn;
+  const getToken = () =>
+    isCustom ? (connectServerSession?.readToken() ?? Promise.resolve(null)) : account.getToken();
+  const sealedAlertsStatus = useAtomValue(sealedAlertsStatusAtom);
+  const sendsPushes = !isCustom || connectServerSession?.server.pushNotifications === true;
+  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const { savedConnectionsById } = useSavedRemoteConnections();
   const notificationStatus = useAtomValue(notificationStatusAtom);
   const setNotificationStatus = useAtomSet(notificationStatusAtom);
@@ -232,9 +249,15 @@ function ConfiguredSettingsNotificationsRouteScreen() {
     readonly status: LiveActivityStatus;
     readonly basis: LiveActivityBasis;
   } | null>(null);
-  const liveActivityBasis: LiveActivityBasis = { isLoaded, isSignedIn, preferencesResult };
+  const liveActivityBasis: LiveActivityBasis = {
+    accountId: primary?.accountId,
+    isLoaded,
+    isSignedIn,
+    preferencesResult,
+  };
   const liveActivityStatus =
     liveActivityOverride !== null &&
+    liveActivityOverride.basis.accountId === primary?.accountId &&
     liveActivityOverride.basis.isLoaded === isLoaded &&
     liveActivityOverride.basis.isSignedIn === isSignedIn &&
     liveActivityOverride.basis.preferencesResult === preferencesResult
@@ -245,7 +268,6 @@ function ConfiguredSettingsNotificationsRouteScreen() {
   const liveActivityWriteInFlight = useRef(false);
   const deviceRegistered = useDeviceRegistered();
   const notificationsReady = useNotificationsReady();
-  const sealedAlertsStatus = useAtomValue(sealedAlertsStatusAtom);
   const liveActivitiesPreferenceEnabled = AsyncResult.isSuccess(preferencesResult)
     ? preferencesResult.value.liveActivitiesEnabled !== false
     : true;
@@ -259,7 +281,22 @@ function ConfiguredSettingsNotificationsRouteScreen() {
     AsyncResult.isSuccess(preferencesResult) &&
     preferencesResult.value.liveActivitiesEnabled !== false;
 
-  const connections = Object.values(savedConnectionsById);
+  // A device preference belongs to the same account as the native push registration.
+  // Missing listings must not turn another server's linked machine into a manual pairing.
+  const connections = Object.values(savedConnectionsById).filter((connection) => {
+    const listed = discovery.environments.get(connection.environmentId);
+    return listed
+      ? listed.accountId === primary?.accountId && listed.relayUrl === primary?.relayUrl
+      : !connection.relayManaged;
+  });
+  const linkForAccount: Parameters<typeof setLiveActivityUpdatesEnabled>[0]["linkEnvironment"] = (
+    id,
+    input,
+  ) =>
+    linkEnvironmentWithPreference(id, {
+      ...input,
+      ...(primary?.relayUrl ? { relayUrl: primary.relayUrl } : {}),
+    });
   const environmentCount = connections.length;
 
   const requestNotifications = async () => {
@@ -408,7 +445,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
       runtime.runPromiseExit(
         setLiveActivityUpdatesEnabled({
           updateEnvironment: updateEnvironmentPreference,
-          linkEnvironment: linkEnvironmentWithPreference,
+          linkEnvironment: linkForAccount,
           saveLocalPreference,
           canConfigureEnvironment: (id) =>
             canManageConnect(id, AuthRelayConfigureScope) &&
@@ -499,7 +536,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
       runtime.runPromiseExit(
         setLiveActivityUpdatesEnabled({
           updateEnvironment: updateEnvironmentPreference,
-          linkEnvironment: linkEnvironmentWithPreference,
+          linkEnvironment: linkForAccount,
           saveLocalPreference,
           canConfigureEnvironment: (id) =>
             canManageConnect(id, AuthRelayConfigureScope) &&
@@ -609,7 +646,10 @@ function ConfiguredSettingsNotificationsRouteScreen() {
             }
             subtitle={agentAwarenessSubtitle}
             value={
-              agentAwarenessPushAvailable && notificationStatus === "enabled" && notificationsReady
+              agentAwarenessPushAvailable &&
+              notificationStatus === "enabled" &&
+              notificationsReady &&
+              (sendsPushes || sealedAlertsStatus === "ready")
             }
             onValueChange={handleDeviceNotificationsChange}
           />
@@ -630,6 +670,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
             disabled={
               !agentAwarenessPlatform.supported ||
               !agentAwarenessPushAvailable ||
+              !sendsPushes ||
               !isLoaded ||
               liveActivityStatus === "checking" ||
               liveActivityStatus === "linking"
@@ -645,6 +686,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
             subtitle={agentAwarenessSubtitle}
             value={
               agentAwarenessPushAvailable &&
+              sendsPushes &&
               (liveActivityStatus === "enabled" || liveActivityStatus === "linking") &&
               deviceRegistered
             }

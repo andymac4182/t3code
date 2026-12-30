@@ -17,6 +17,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { onTestFinished, vi } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { makeTestSealedIdentity } from "@t3tools/shared/testing/sealedIdentity";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
@@ -26,6 +27,9 @@ import { generateAppKey } from "./sealedConnection.ts";
 import { openSealedGateway } from "./sealedGateway.ts";
 import * as SealedMachines from "./SealedMachines.ts";
 import { assertClientCertificateMatchesHello, MACHINE } from "./testKeys.ts";
+
+// The relay terminates the outer WebSocket. Only the machine holds the inner TLS key.
+const RELAY = await makeTestSealedIdentity("host", "relay.invalid");
 
 const FLAG = "T3CODE_SEALED_DIRECT_ON_REQUEST";
 export const A = "127.0.0.10";
@@ -62,7 +66,7 @@ export function setup(flag?: string) {
       NodeAssert.equal(options.host, "127.0.0.1");
       network.relayDials++;
       if (network.relaySetupMs) vi.advanceTimersByTime(network.relaySetupMs);
-      return request({ ...options, ca: MACHINE.certificate, servername: "machine.invalid" });
+      return request({ ...options, ca: RELAY.certificate, servername: "relay.invalid" });
     },
   );
   vi.useFakeTimers({
@@ -82,7 +86,7 @@ export function setup(flag?: string) {
 export async function peer(route: "relay" | "direct") {
   const server =
     route === "relay"
-      ? NodeHttps.createServer({ key: MACHINE.key, cert: MACHINE.certificate })
+      ? NodeHttps.createServer({ key: RELAY.key, cert: RELAY.certificate })
       : NodeHttp.createServer();
   const sockets = new NodeWS.WebSocketServer({ noServer: true, perMessageDeflate: false });
   const upgrades = NodeEvents.EventEmitter.on(server, "upgrade");
@@ -266,6 +270,11 @@ export async function client(hostname: string, pairing = true, fixed: string[] =
     addresses,
     updated: updated.promise,
     ask: () => read(gateway.port),
+    closeFirstSession: () => {
+      const first = sessions.mock.calls[0]?.result;
+      NodeAssert.ok(first);
+      first.close();
+    },
     closed,
     pair,
     listener,
@@ -295,7 +304,7 @@ export function upgrade(port: number, path = "/socket") {
   return { message, cancel: () => socket.terminate() };
 }
 
-export function localRequest(port: number, method: string, path: string) {
+export function localRequest(port: number, method: string, path: string, body?: Buffer) {
   const request = NodeHttp.request({ host: "127.0.0.1", port, method, path, agent: false });
   const status = new Promise<number | undefined>((resolve) => {
     request.once("error", () => resolve(undefined));
@@ -304,7 +313,7 @@ export function localRequest(port: number, method: string, path: string) {
       resolve(response.statusCode);
     });
   });
-  request.end();
+  request.end(body);
   onTestFinished(() => {
     request.destroy();
   });

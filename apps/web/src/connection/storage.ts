@@ -14,6 +14,7 @@ import {
   remoteDpopGeneration,
   removeCatalogValue,
   forgetRemovedConnectionsInCatalog,
+  unlistedConnectionsInCatalog,
   removeConnectionFromCatalog,
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
@@ -882,20 +883,22 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
           Effect.map((document) => catalogEntry(document, id)),
           Effect.mapError((cause) => persistenceError("list-targets", cause)),
         ),
-      signOut: Effect.fn("Persistence.ConnectionRegistrationStore.signOut")(function* (generation) {
-        let affected: ReadonlyArray<EnvironmentId> = [];
-        const { catalog, changed } = yield* lock
-          .withPermits(1)(
-            transact((document) => {
-              if ((document.relayGeneration ?? 0) !== generation) return undefined;
-              const result = signOutOfCatalog(document);
-              affected = result.affected;
-              return result.catalog;
-            }),
-          )
-          .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
-        return { generation: catalog.relayGeneration ?? 0, affected: changed ? affected : [] };
-      }),
+      signOut: Effect.fn("Persistence.ConnectionRegistrationStore.signOut")(
+        function* (generation, relayUrl) {
+          let affected: ReadonlyArray<EnvironmentId> = [];
+          const { catalog, changed } = yield* lock
+            .withPermits(1)(
+              transact((document) => {
+                if ((document.relayGeneration ?? 0) !== generation) return undefined;
+                const result = signOutOfCatalog(document, relayUrl);
+                affected = result.affected;
+                return result.catalog;
+              }),
+            )
+            .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause)));
+          return { generation: catalog.relayGeneration ?? 0, affected: changed ? affected : [] };
+        },
+      ),
     },
     register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
       function (registration, routes, claim, guard) {
@@ -1032,7 +1035,11 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
 
   const remoteToken = (document: ConnectionCatalogDocumentType, id: EnvironmentId) =>
     document.remoteDpopTokens.find((token) => token.environmentId === id);
-  const removeRemoteToken = (environmentId: EnvironmentId, expected?: string) =>
+  const rejectRemoteToken = (
+    environmentId: EnvironmentId,
+    expected?: string,
+    action: "expire" | "remove" = "remove",
+  ) =>
     lock
       .withPermits(1)(
         transact((document) => {
@@ -1040,7 +1047,11 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
           if (!current || (expected !== undefined && current.accessToken !== expected)) {
             return undefined;
           }
-          return evictRemoteDpopToken(document, environmentId);
+          if (action === "remove") return evictRemoteDpopToken(document, environmentId);
+          if (current.expiresAtEpochMs <= 0) return undefined;
+          const expired = new TokenStore.RemoteDpopAccessToken({ ...current, expiresAtEpochMs: 0 });
+          const saved = putRemoteDpopTokenInCatalog(document, expired);
+          return saved === document ? undefined : saved;
         }),
       )
       .pipe(Effect.map(({ changed }) => changed));
@@ -1076,8 +1087,8 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         }),
       ),
     put: (token) => update((document) => putRemoteDpopTokenInCatalog(document, token)),
-    remove: (environmentId) => removeRemoteToken(environmentId).pipe(Effect.asVoid),
-    removeIfCurrent: removeRemoteToken,
+    remove: (environmentId) => rejectRemoteToken(environmentId).pipe(Effect.asVoid),
+    rejectIfCurrent: rejectRemoteToken,
   });
 
   return {
@@ -1235,7 +1246,7 @@ export const layer = Layer.effectContext(
     const threadWriteOrder = makeThreadCacheWriteOrder();
 
     const targetStore = Persistence.ConnectionTargetStore.of({
-      list: catalog.read.pipe(
+      list: catalog.readStored.pipe(
         Effect.map((document) => document.targets),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),
       ),
@@ -1246,6 +1257,12 @@ export const layer = Layer.effectContext(
       listRemoved: catalog.readStored.pipe(
         Effect.map((document) => document.removedEnvironmentIds ?? []),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),
+      ),
+      listUnlisted: Effect.fn("Persistence.ConnectionTargetStore.listUnlisted")((relayUrl) =>
+        catalog.readStored.pipe(
+          Effect.map((document) => unlistedConnectionsInCatalog(document, relayUrl)),
+          Effect.mapError((cause) => persistenceError("list-targets", cause)),
+        ),
       ),
       listPinned: catalog.read.pipe(
         Effect.map((document) => document.pinnedEnvironmentIds),
@@ -1266,9 +1283,12 @@ export const layer = Layer.effectContext(
             .pipe(Effect.mapError((cause) => persistenceError("set-connection-enabled", cause)));
         },
       ),
-      forgetRemoved: catalog
-        .update(forgetRemovedConnectionsInCatalog)
-        .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause))),
+      forgetRemoved: Effect.fn("Persistence.ConnectionRegistrationStore.forgetRemoved")(
+        (relayUrl) =>
+          catalog
+            .update((document) => forgetRemovedConnectionsInCatalog(document, relayUrl))
+            .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause))),
+      ),
       setPinned: Effect.fn("Persistence.ConnectionRegistrationStore.setPinned")(
         function (environmentId, pinned) {
           return catalog

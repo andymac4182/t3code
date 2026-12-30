@@ -95,7 +95,8 @@ function withIdleOnlyClientPings(
   options: {
     readonly pingInterval: Duration.Duration;
     readonly pingTimeout: Duration.Duration;
-    readonly onPingTimeout: () => void;
+    readonly sealed?: boolean;
+    readonly onPingTimeout: (silence: Duration.Duration) => void;
     readonly pingCohort: PingCohort;
   },
 ): Socket.Socket {
@@ -105,9 +106,8 @@ function withIdleOnlyClientPings(
     return socket;
   }
   const intervalNanos = Duration.toNanosUnsafe(options.pingInterval);
-  const timeoutNanos = Duration.toNanosUnsafe(options.pingTimeout);
   // A delayed first tick still needs time for a reply, but a longer idle interval
-  // must not extend the 15s silence deadline by another full interval after sleep.
+  // must not extend the silence deadline by another full interval after sleep.
   const probeReplyWindowNanos = minBigInt(intervalNanos, MAX_PING_REPLY_GRACE_NANOS);
   // Sockets that just received a frame stay quiet while other idle sockets share the burst.
   const minCoalescedIdleNanos = minBigInt(intervalNanos / 4n, MIN_COALESCED_PING_IDLE_NANOS);
@@ -118,6 +118,10 @@ function withIdleOnlyClientPings(
       type PullResult = Effect.Success<typeof reader.pull>;
       type PullError = Effect.Error<typeof reader.pull>;
       let lastInboundNanos = clock.monotonicTimeNanosUnsafe();
+      // Until a socket delivers its first frame, a longer timeout would only hold up the next route.
+      let silenceLimit = options.sealed
+        ? options.pingTimeout
+        : Duration.min(options.pingTimeout, Duration.fromInputUnsafe(PING_TIMEOUT));
       let firstPingSentNanos: bigint | undefined;
       let lastPingSentNanos: bigint | undefined;
       let closed = false;
@@ -202,6 +206,7 @@ function withIdleOnlyClientPings(
           }
           if (closed) return;
           lastInboundNanos = clock.monotonicTimeNanosUnsafe();
+          silenceLimit = options.pingTimeout;
           firstPingSentNanos = undefined;
           lastPingSentNanos = undefined;
           if (consumerWaiter !== undefined) {
@@ -226,13 +231,13 @@ function withIdleOnlyClientPings(
           coalescedPingRequested = false;
           if (firstPingSentNanos !== undefined) {
             const timeoutAt = maxBigInt(
-              lastInboundNanos + timeoutNanos,
+              lastInboundNanos + Duration.toNanosUnsafe(silenceLimit),
               firstPingSentNanos + probeReplyWindowNanos,
             );
             if (now >= timeoutAt) {
               closed = true;
               readyBatch = undefined;
-              options.onPingTimeout();
+              options.onPingTimeout(silenceLimit);
               failPull(
                 Effect.fail(
                   new Socket.SocketError({
@@ -329,12 +334,14 @@ export interface RpcSessionOptions {
   readonly providerStatusDeltas?: boolean;
   readonly modelCapabilityProfiles?: boolean;
   readonly pingInterval?: Duration.Input;
+  /** Silence that drops the socket once a ping went unanswered. Defaults to `PING_TIMEOUT`. */
+  readonly pingTimeout?: Duration.Input;
   readonly onInitialConfig?: () => void;
 }
 
 export type ServerConfigSubscriptionDefaults = Omit<
   RpcSessionOptions,
-  "pingInterval" | "onInitialConfig"
+  "pingInterval" | "pingTimeout" | "onInitialConfig"
 >;
 
 /** Config subscription options the connection's sessions were opened with. */
@@ -410,7 +417,6 @@ function serverConfigReplayEvents(
 }
 
 const isSocketErrorReason = Schema.is(Socket.SocketErrorReason);
-const PING_TIMEOUT_DURATION = Duration.fromInputUnsafe(PING_TIMEOUT);
 
 function mapSessionRpcError(
   error: InitialConfigError | ProbeError | ServerConfigSubscriptionError | ConnectionAttemptError,
@@ -506,6 +512,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     options.pingInterval === undefined
       ? DEFAULT_PING_INTERVAL
       : Duration.fromInputUnsafe(options.pingInterval);
+  const defaultPingTimeout = Duration.fromInputUnsafe(options.pingTimeout ?? PING_TIMEOUT);
   const pingCohort: PingCohort = new Set();
   const withoutDeltaOptions = (
     input: ServerConfigSubscriptionInput,
@@ -523,7 +530,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const sealed = isSealedTarget(connection.target);
     const pingTimeout = sealed
       ? Duration.millis(SEALED_ROUTE_PROBE_TIMEOUT_MS)
-      : PING_TIMEOUT_DURATION;
+      : defaultPingTimeout;
     const openTimeout = sealed ? SEALED_ROUTE_OPEN_TIMEOUT_MS : SOCKET_OPEN_TIMEOUT;
     const serverConfigInput = serverConfigInputFor(connection.target);
     const sessionWireSubscriptionInput = normalizedSubscriptionInput(serverConfigInput);
@@ -546,7 +553,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     const connected = yield* Deferred.make<void>();
     const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
-    let pingTimedOut = false;
+    let pingTimedOutAfter: Duration.Duration | undefined;
     const socketFailure = () =>
       new ConnectionTransientErrorClass({
         reason: "transport",
@@ -558,9 +565,9 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               msg`${{ host: connection.label }} could not establish a WebSocket connection.`,
               ...(via === "relay" ? [NETWORK_BLOCKING_HINT] : []),
             )
-          : pingTimedOut
+          : pingTimedOutAfter
             ? translatableDetail(
-                msg`${{ host: connection.label }} stopped responding for ${{ seconds: String(Duration.toSeconds(pingTimeout)) }}s.`,
+                msg`${{ host: connection.label }} stopped responding for ${{ seconds: String(Duration.toSeconds(pingTimedOutAfter)) }}s.`,
                 UNRESPONSIVE_HOST_HINT,
               )
             : translatableDetail(msg`${{ host: connection.label }} disconnected.`)),
@@ -602,8 +609,9 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         return withIdleOnlyClientPings(socket, clock, {
           pingInterval,
           pingTimeout,
-          onPingTimeout: () => {
-            pingTimedOut = true;
+          sealed,
+          onPingTimeout: (silence) => {
+            pingTimedOutAfter = silence;
           },
           pingCohort,
         });

@@ -7,6 +7,7 @@ import {
   createCloudAccountService,
   isClientFromClerkApi,
   ManagedRelay,
+  type ManagedRelaySessionInput,
   removeManagedRelaySession,
   upsertManagedRelaySession,
 } from "@t3tools/client-runtime/relay";
@@ -33,18 +34,18 @@ export function deactivateManagedRelayAuthentication(relayUrl?: string): void {
 export function activateManagedRelayAuthentication(
   accountId: string,
   readClerkToken: () => Promise<string | null>,
-  options?: { readonly relayUrl?: string; readonly serverName?: string },
+  options?: Pick<ManagedRelaySessionInput, "relayUrl" | "serverName" | "readSignIn">,
 ): void {
   upsertManagedRelaySession(appAtomRegistry, {
     accountId,
     readClerkToken,
-    ...(options?.relayUrl !== undefined ? { relayUrl: options.relayUrl } : {}),
-    ...(options?.serverName !== undefined ? { serverName: options.serverName } : {}),
+    ...options,
   });
 }
 
 /** An account source that also gives the relay its bearer token. */
 interface CloudAccountSession extends CloudAccountSource {
+  readonly readSignIn?: ManagedRelaySessionInput["readSignIn"];
   readonly readToken: () => Promise<string | null>;
   /** Runs once the account that signed out has nothing left on this device. */
   readonly finishSignOut?: () => Promise<void>;
@@ -55,10 +56,19 @@ type ClerkInstance = ReturnType<typeof useClerk>;
 function clerkAccountSession(clerk: ClerkInstance): CloudAccountSession {
   return {
     addListener: (listener) => clerk.addListener(listener),
+    readSignIn: signInReader(clerk),
     readToken: async () =>
       clerk.session ? await clerk.session.getToken(resolveRelayClerkTokenOptions()) : null,
   };
 }
+
+/** The plain session token only says who is signed in. Fresh, so a sign-out elsewhere shows. */
+const signInReader = (clerk: ClerkInstance) => () => {
+  const { session } = clerk;
+  return session
+    ? { id: session.id, readToken: () => session.getToken({ skipCache: true }) }
+    : null;
+};
 
 let restoredAccountId: string | null = null;
 
@@ -108,7 +118,11 @@ const managedRelayAccountService = createCloudAccountService<CloudAccountSession
   detach: () => deactivateManagedRelayAuthentication(undefined),
   cleanUp: ({ source }) => cleanUpManagedRelayAccount({ source, relayUrl: null }),
   activate: ({ source, accountId }) =>
-    activateManagedRelayAuthentication(accountId, source.readToken),
+    activateManagedRelayAuthentication(
+      accountId,
+      source.readToken,
+      source.readSignIn ? { readSignIn: source.readSignIn } : {},
+    ),
 });
 
 const CLERK_RELOAD_RETRY_MS = 2_000;

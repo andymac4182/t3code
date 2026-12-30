@@ -11,7 +11,7 @@ import { setConnectionTracesEnabled } from "./diagnosticsSetting";
 import * as Tracing from "./tracing";
 
 vi.mock("../../lib/managedAppConfig", () => ({ managedConnectServerUrl: undefined }));
-vi.mock("../cloud/connectServerRecord", () => ({ launchConnectServerRecord: null }));
+vi.mock("../cloud/connectServerRecord", () => ({ launchConnectServerRecords: [] }));
 
 vi.mock("expo-constants", () => ({
   default: {

@@ -7,6 +7,7 @@ import {
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   CLOUD_MACHINES_NEED_SAVING,
+  cloudMachineAccountsAtom,
   cloudMachineDetailText,
   cloudMachineName,
   type CloudMachineQuestion,
@@ -28,7 +29,6 @@ import { useState } from "react";
 import { type AlertButton, View } from "react-native";
 
 import { environmentCatalog } from "../../connection/catalog";
-import { appAtomRegistry } from "../../state/atom-registry";
 import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
@@ -43,15 +43,32 @@ const SHOWN_AT_FIRST = 20;
 
 /** The cloud machines of the account, for a server that has them. */
 export function CloudMachinesSection() {
-  const available = useCloudMachines();
+  const accounts = useAtomValue(cloudMachineAccountsAtom);
+  return accounts.map(({ accountId, server }) => (
+    <ServerMachines key={accountId} accountId={accountId} server={server} />
+  ));
+}
+
+function ServerMachines({
+  accountId,
+  server,
+}: {
+  readonly accountId: string;
+  readonly server: string;
+}) {
+  const available = useCloudMachines(accountId);
   return available === null ? null : (
     <View className="mt-5">
-      <Machines {...available} />
+      <Machines {...available} server={server} />
     </View>
   );
 }
 
-function Machines({ accountId, options }: NonNullable<ReturnType<typeof useCloudMachines>>) {
+function Machines({
+  accountId,
+  options,
+  server,
+}: NonNullable<ReturnType<typeof useCloudMachines>> & { readonly server: string }) {
   const gt = useGT();
   const m = useMessages();
   const navigation = useNavigation();
@@ -64,7 +81,7 @@ function Machines({ accountId, options }: NonNullable<ReturnType<typeof useCloud
   const count = machines?.length ?? 0;
   return (
     <ListSection
-      title={gt`Cloud machines`}
+      title={[gt`Cloud machines`, server].join(" · ")}
       separated
       problem={
         error !== null
@@ -96,7 +113,7 @@ function Machines({ accountId, options }: NonNullable<ReturnType<typeof useCloud
         icon="plus"
         label={gt`New machine`}
         disabled={options.needsSaving === true}
-        onPress={() => navigation.navigate("SettingsCloudMachineNew")}
+        onPress={() => navigation.navigate("SettingsCloudMachineNew", { accountId })}
       />
     </ListSection>
   );
@@ -138,7 +155,7 @@ function MachineRow({
     const result = await action;
     setAsking(false);
     return result._tag === "Success"
-      ? { done: true as const }
+      ? { done: true as const, value: result.value }
       : { done: false as const, error: squashAtomCommandFailure(result) };
   };
 
@@ -162,9 +179,7 @@ function MachineRow({
   const open = async (environmentId: EnvironmentId) => {
     const linked = await attempt(waitForLink({ accountId, environmentId }));
     if (!linked.done) return fail(gt`Could not open ${{ name }}`, linked.error);
-    const relayUrl = appAtomRegistry
-      .get(relayEnvironmentDiscovery.stateValueAtom)
-      .environments.get(environmentId)?.relayUrl;
+    const { relayUrl } = linked.value;
     const result = await attempt(
       register(
         new RelayConnectionRegistration({

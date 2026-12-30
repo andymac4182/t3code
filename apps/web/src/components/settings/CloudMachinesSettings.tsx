@@ -27,12 +27,12 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { CloudIcon, EllipsisIcon, PlusIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { environmentCatalog } from "~/connection/catalog";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-import { cloudMachines, useCloudMachines } from "~/state/cloudMachines";
+import { cloudMachines, cloudMachineSettingsAtom } from "~/state/cloudMachines";
 import { useEnvironment } from "~/state/environments";
 import { relayEnvironmentDiscovery } from "~/state/relay";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -59,27 +59,41 @@ const DOT: Readonly<Record<CloudMachineTone, string>> = {
   failed: "bg-destructive",
 };
 
-/** The cloud machines of the account, for a server that has them. */
 export function CloudMachinesSettings() {
-  const found = useCloudMachines();
-  if (found === null) return null;
-  const { accountId, options, isAdmin } = found;
-  return (
-    <>
-      {options === null ? null : <CloudMachinesSection accountId={accountId} options={options} />}
-      {isAdmin ? <CloudMachineTeamSettings accountId={accountId} /> : null}
-    </>
-  );
+  const { servers, firstAvailable, firstAdmin } = useAtomValue(cloudMachineSettingsAtom);
+  return servers.map(({ accountId, server, options, isAdmin }) => (
+    <Fragment key={accountId}>
+      {options === null ? null : (
+        <CloudMachinesSection
+          accountId={accountId}
+          options={options}
+          server={server}
+          searchTarget={accountId === firstAvailable}
+        />
+      )}
+      {isAdmin ? (
+        <CloudMachineTeamSettings
+          accountId={accountId}
+          server={server}
+          searchTarget={accountId === firstAdmin}
+        />
+      ) : null}
+    </Fragment>
+  ));
 }
 
 function CloudMachinesSection({
   accountId,
   options,
+  server,
+  searchTarget,
 }: {
+  readonly searchTarget: boolean;
+  readonly server: string;
   readonly accountId: string;
   readonly options: AvailableCloudMachineOptions;
 }) {
-  const searchableSetting = useSearchableSetting();
+  const setting = useSearchableSetting()("cloud-machines");
   const gt = useGT();
   const m = useMessages();
   const [creating, setCreating] = useState(false);
@@ -92,7 +106,8 @@ function CloudMachinesSection({
   const { idleMinutes, pauseKeeps, needsSaving = false } = options;
   return (
     <SettingsSection
-      {...searchableSetting("cloud-machines")}
+      id={searchTarget ? setting.id : undefined}
+      title={[setting.title, server].join(" · ")}
       description={
         pauseKeeps === null
           ? gt`Machines your server starts for you. All your devices see the same ones.`
@@ -181,7 +196,6 @@ function CloudMachineRow({
   const m = useMessages();
   const locale = useFormattingLocale();
   const environment = useEnvironment(machine.environmentId ?? null);
-  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const quiet = { reportFailure: false };
   const pause = useAtomCommand(cloudMachines.pause, quiet);
   const resume = useAtomCommand(cloudMachines.resume, quiet);
@@ -208,7 +222,7 @@ function CloudMachineRow({
     const result = await action;
     setAsking(false);
     return result._tag === "Success"
-      ? { done: true as const }
+      ? { done: true as const, value: result.value }
       : { done: false as const, error: squashAtomCommandFailure(result) };
   };
 
@@ -224,7 +238,7 @@ function CloudMachineRow({
   const open = async (environmentId: EnvironmentId) => {
     const linked = await attempt(waitForLink({ accountId, environmentId }));
     if (!linked.done) return fail(gt`Could not open ${{ name }}`, linked.error);
-    const relayUrl = discovery.environments.get(environmentId)?.relayUrl;
+    const { relayUrl } = linked.value;
     const result = await attempt(
       register(
         new RelayConnectionRegistration({

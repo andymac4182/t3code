@@ -17,6 +17,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
+import { fakeClerkToken } from "../../testkit/FakePlatform.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import { orchestrationProtocolCompatibilityError } from "../connection/compatibility.ts";
@@ -61,7 +62,11 @@ function status(
   };
 }
 
-const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
+const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* (custom?: {
+  readonly relayUrl: string;
+  readonly listed: ReadonlyArray<RelayClientEnvironmentRecord>;
+  readonly saved?: string;
+}) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>("online");
   const listCalls = yield* Ref.make(0);
   const listCallCount = yield* SubscriptionRef.make(0);
@@ -70,7 +75,7 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
     yield* Ref.make<ReadonlyArray<RelayClientEnvironmentRecord>>(environments);
   const listFailure = yield* Ref.make<ManagedRelay.ManagedRelayClientError | null>(null);
   const secondListCall = yield* Deferred.make<void>();
-  const clerkToken = yield* Ref.make<string | null>("clerk-token");
+  const clerkToken = yield* Ref.make<string | null>(fakeClerkToken("account-1"));
   const sessionIdentity = { accountId: "account-1" };
   const wakeups = yield* SubscriptionRef.make<{
     readonly sequence: number;
@@ -141,13 +146,64 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
     status: SubscriptionRef.get(networkStatus),
     changes: SubscriptionRef.changes(networkStatus),
   });
-  const layer = RelayEnvironmentDiscovery.layer.pipe(
+  const customCalls: string[] = [];
+  const hosted = {
+    identity: sessionIdentity,
+    clerkToken: Effect.succeed(fakeClerkToken(sessionIdentity.accountId)),
+  };
+  const other = {
+    identity: { accountId: "work", relayUrl: custom?.relayUrl ?? "" },
+    clerkToken: Effect.succeed("opaque"),
+  };
+  const discoveryLayer =
+    custom?.saved === undefined
+      ? RelayEnvironmentDiscovery.layer
+      : Layer.effect(
+          RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+          RelayEnvironmentDiscovery.make({
+            savedRelays: Effect.succeed(new Map([[custom.saved, custom.relayUrl]])),
+            isSaved: (id) => Effect.succeed(id === custom.saved),
+          }),
+        );
+  const layer = discoveryLayer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.succeed(ManagedRelay.ManagedRelayClient, client),
+        Layer.succeed(
+          ManagedRelay.ManagedRelayClient,
+          custom === undefined
+            ? client
+            : {
+                ...client,
+                forRelay: (relayUrl) =>
+                  Effect.succeed({
+                    ...client,
+                    relayUrl,
+                    listEnvironments: ({ clerkToken }) =>
+                      Effect.sync(() => {
+                        customCalls.push(`list ${relayUrl} ${clerkToken}`);
+                        return custom.listed;
+                      }),
+                    getEnvironmentStatus: ({ clerkToken, environmentId }) =>
+                      Effect.sync(() => {
+                        customCalls.push(`status ${relayUrl} ${clerkToken}`);
+                        return status(
+                          custom.listed.find((item) => item.environmentId === environmentId)!,
+                          "online",
+                        );
+                      }),
+                  }),
+              },
+        ),
         Layer.succeed(
           ClientCapabilities.CloudSession,
           ClientCapabilities.CloudSession.of({
+            ...(custom === undefined
+              ? {}
+              : {
+                  sessions: Effect.succeed([hosted, other]),
+                  forRelay: (url: string | undefined) =>
+                    Effect.succeedSome(url === undefined ? hosted : other),
+                }),
             identity: Ref.get(clerkToken).pipe(
               Effect.map((token) =>
                 token === null ? Option.none() : Option.some(sessionIdentity),
@@ -181,6 +237,7 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
 
   return {
     layer,
+    customCalls,
     listCalls,
     awaitListCalls: (count: number) =>
       SubscriptionRef.changes(listCallCount).pipe(
@@ -270,6 +327,80 @@ describe("currentEnvironmentLabel", () => {
 });
 
 describe("RelayEnvironmentDiscovery", () => {
+  it.effect("keeps successful custom listings authoritative when hosted Connect cannot list", () =>
+    Effect.gen(function* () {
+      const relayUrl = "https://team.example.test";
+      const [desk, laptop] = environments;
+      const harness = yield* makeHarness({ relayUrl, listed: [laptop!] });
+      yield* Ref.set(
+        harness.listFailure,
+        new ManagedRelay.ManagedRelayRequestFailedError({
+          action: "list relay-managed environments",
+          cause: new Error("offline"),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        yield* discovery.refresh;
+        const state = yield* SubscriptionRef.get(discovery.state);
+        expect(state.environments.get(laptop!.environmentId)).toMatchObject({
+          availability: "online",
+          relayUrl,
+          accountId: "work",
+        });
+        expect(harness.customCalls).toEqual([
+          `list ${relayUrl} opaque`,
+          `status ${relayUrl} opaque`,
+        ]);
+        expect(state.listings?.has(null)).toBe(false);
+        expect(state.listings?.get(relayUrl)?.has(laptop!.environmentId)).toBe(true);
+        expect(
+          RelayEnvironmentDiscovery.relayEnvironmentRegistration(state, desk!.environmentId),
+        ).toBe("unknown");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("checks a duplicate environment only at its already saved server", () =>
+    Effect.gen(function* () {
+      const relayUrl = "https://team.example.test";
+      const desk = { ...environments[0]!, cloudMachineId: "shared-id" };
+      const harness = yield* makeHarness({ relayUrl, listed: [desk], saved: desk.environmentId });
+      yield* Ref.set(harness.listedEnvironments, [desk]);
+      const requests = yield* Ref.get(harness.statusRequests);
+      yield* Deferred.succeed(requests.get(desk.environmentId)!, status(desk, "offline"));
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        yield* discovery.refresh;
+        const state = yield* SubscriptionRef.get(discovery.state);
+        expect(state.environments.get(desk.environmentId)).toMatchObject({
+          availability: "online",
+          relayUrl,
+        });
+        expect(yield* Ref.get(harness.statusCalls)).toBe(0);
+        expect(state.cloudMachines.get(desk.environmentId)).toEqual({
+          accountId: "work",
+          machineId: "shared-id",
+        });
+        expect(state.listings?.size).toBe(2);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("does not list with a hosted token belonging to another sign-in", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* Ref.set(harness.clerkToken, fakeClerkToken("another-account"));
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        yield* discovery.refresh;
+        const state = yield* SubscriptionRef.get(discovery.state);
+        expect(Option.getOrThrow(state.error)).toMatchObject({ reason: "authentication" });
+        expect(yield* Ref.get(harness.listCalls)).toBe(0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("leaves cloud machines alone until one is opened, and still knows them", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
@@ -285,7 +416,9 @@ describe("RelayEnvironmentDiscovery", () => {
         yield* discovery.refresh;
         const state = yield* SubscriptionRef.get(discovery.state);
         expect([...state.environments.keys()]).toEqual([ordinary!.environmentId]);
-        expect([...state.cloudMachines]).toEqual([[machine!.environmentId, "machine-1"]]);
+        expect([...state.cloudMachines]).toEqual([
+          [machine!.environmentId, { accountId: "account-1", machineId: "machine-1" }],
+        ]);
         expect(
           RelayEnvironmentDiscovery.relayEnvironmentRegistration(state, machine!.environmentId),
         ).toBe("registered");

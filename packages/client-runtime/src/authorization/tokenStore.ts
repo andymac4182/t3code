@@ -12,6 +12,7 @@ export class RemoteDpopAccessToken extends Schema.Class<RemoteDpopAccessToken>(
 )({
   environmentId: EnvironmentId,
   accountId: Schema.optionalKey(Schema.String),
+  relayUrl: Schema.optionalKey(Schema.String),
   label: Schema.String,
   endpoint: RelayManagedEndpoint,
   accessToken: Schema.String,
@@ -37,10 +38,11 @@ export class RemoteDpopAccessTokenStore extends Context.Service<
       ConnectionAttemptError
     >;
     readonly remove: (environmentId: EnvironmentId) => Effect.Effect<void, ConnectionAttemptError>;
-    /** Check and remove atomically. On mismatch the next read must see the saved replacement. */
-    readonly removeIfCurrent?: (
+    /** Compare and mutate atomically across clients. On mismatch the next read sees the replacement. */
+    readonly rejectIfCurrent?: (
       environmentId: EnvironmentId,
       rejectedAccessToken: string,
+      action: "expire" | "remove",
     ) => Effect.Effect<boolean, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/authorization/tokenStore/RemoteDpopAccessTokenStore") {}

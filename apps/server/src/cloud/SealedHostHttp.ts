@@ -166,10 +166,11 @@ function makeHttp2Transport(socket: NodeTls.TLSSocket): Http2Transport {
     if (!duplex.push(chunk)) socket.pause();
   };
   socket.on("data", onData);
-  socket.once("end", () => duplex.push(null));
-  socket.once("close", () => {
-    if (!duplex.destroyed) duplex.destroy();
-  });
+  // The carrier cannot drain another HTTP/2 frame after EOF. A half-close lets
+  // Node start shutting down the stream while HTTP/2 still has writes queued.
+  const lost = () => duplex.destroy();
+  socket.once("end", lost);
+  socket.once("close", lost);
 
   return {
     duplex,

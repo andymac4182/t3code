@@ -232,7 +232,9 @@ function SignInView({
             </div>
           ) : (
             <div className="rounded-lg border px-3 py-2.5">
-              <p className="truncate text-sm font-medium">{host}</p>
+              <p dir="ltr" className="text-sm font-medium wrap-anywhere">
+                {host}
+              </p>
               <p dir="auto" className="truncate text-xs text-muted-foreground">
                 {server.name}
               </p>

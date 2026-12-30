@@ -57,7 +57,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import type * as HttpMethod from "effect/http/HttpMethod";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { msg } from "gt-i18n";
-import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
+import { NETWORK_BLOCKING_HINT, RELAY_TIMEOUT_HINT } from "../errors/network.ts";
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
 import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import { relayRequestFailureText } from "./errorPresentation.ts";
@@ -187,7 +187,7 @@ export class ManagedRelayRequestTimeoutError extends Schema.TaggedError<ManagedR
   }
 
   get i18nMessage(): MarkedText {
-    return [REQUEST_TIMED_OUT_TEXT[this.activity], NETWORK_BLOCKING_HINT];
+    return [REQUEST_TIMED_OUT_TEXT[this.activity], RELAY_TIMEOUT_HINT];
   }
 }
 
@@ -450,9 +450,11 @@ export interface ManagedRelayClientService {
     readonly clerkToken: string;
     readonly payload: RelayEnvironmentLinkRequest;
   }) => Effect.Effect<RelayEnvironmentLinkResponse, ManagedRelayClientError>;
+  /** With linkedAt, a replacement link survives a delayed unlink. */
   readonly unlinkEnvironment: (input: {
     readonly clerkToken: string;
     readonly environmentId: RelayClientEnvironmentRecord["environmentId"];
+    readonly linkedAt?: string;
   }) => Effect.Effect<RelayOkResponse, ManagedRelayClientError>;
   readonly getT3ChatLink: (input: {
     readonly clerkToken: string;
@@ -521,9 +523,9 @@ export const resolveManagedRelayClient = (
   client: ManagedRelayClientService,
   relayUrl?: string,
 ): Effect.Effect<ManagedRelayClientService> =>
-  relayUrl && relayUrl !== client.relayUrl && client.forRelay
-    ? client.forRelay(relayUrl)
-    : Effect.succeed(client);
+  relayUrl === undefined || relayUrl === client.relayUrl
+    ? Effect.succeed(client)
+    : (client.forRelay?.(relayUrl) ?? Effect.succeed(disabledManagedRelayClient(relayUrl)));
 
 const isRelayProtectedError = Schema.is(RelayProtectedError);
 const decodeRelayProtectedError = Schema.decodeUnknownOption(RelayProtectedError);
@@ -563,6 +565,35 @@ function proofCreationErrorFields(error: ManagedRelayDpopProofCreationError) {
     url: error.url,
     cause: error,
   };
+}
+
+const RELAY_FAULT_ERRORS: ReadonlySet<string> = new Set<RelayProtectedErrorType["_tag"]>([
+  "RelayInternalError",
+  "RelayEnvironmentLinkUnavailableError",
+]);
+
+/**
+ * The relay gave no decision: it did not answer, could not be reached, or failed (5xx). A host it
+ * can't reach is the host's failure.
+ * False for every refusal, and for any answer this client does not recognize.
+ */
+export function isRelayOutage(error: ManagedRelayClientError): boolean {
+  if (error._tag === "ManagedRelayRequestTimeoutError") return true;
+  if (error._tag !== "ManagedRelayRequestFailedError") return false;
+  if (error.relayError !== undefined) return RELAY_FAULT_ERRORS.has(error.relayError._tag);
+  return error.status === undefined ? error.transportFailed === true : error.status >= 500;
+}
+
+/** The relay says this sign-in or link no longer counts, perhaps in a way only newer clients know. */
+export function isRelayRefusal(error: ManagedRelayClientError): boolean {
+  if (error._tag !== "ManagedRelayRequestFailedError") return false;
+  const { relayError, status } = error;
+  if (relayError === undefined) return status === 401 || status === 403;
+  return (
+    relayError._tag === "RelayAuthInvalidError" ||
+    (relayError._tag === "RelayEnvironmentConnectNotAuthorizedError" &&
+      relayError.reason === "environment_link_not_found")
+  );
 }
 
 function isRejectedDpopAccessToken(
@@ -1123,6 +1154,7 @@ const makeSingle = Effect.fn("ManagedRelayClient.makeSingle")(function* (
           .unlinkEnvironment({
             headers: bearerHeaders(input.clerkToken),
             params: { environmentId: input.environmentId },
+            query: input.linkedAt === undefined ? {} : { linkedAt: input.linkedAt },
           })
           .pipe(
             Effect.mapError(relayRequestError("unlink relay environment")),
@@ -1447,22 +1479,16 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
     if (existing !== undefined) {
       return existing;
     }
-    const { accessTokenStore: _ignored, ...siblingOptions } = options;
-    const created = yield* makeSingle({ ...siblingOptions, relayUrl: normalized }, signer, http);
+    // Enrollment and persistent token storage belong to the configured server alone.
+    const created = yield* makeSingle(
+      { clientId: options.clientId, relayUrl: normalized },
+      signer,
+      http,
+    );
     siblings.set(normalized, created);
     return created;
   });
-  return ManagedRelayClient.of({
-    ...primary,
-    forRelay,
-    resetTokenCache: primary.resetTokenCache.pipe(
-      Effect.andThen(
-        Effect.forEach([...siblings.values()], (sibling) => sibling.resetTokenCache, {
-          discard: true,
-        }),
-      ),
-    ),
-  });
+  return ManagedRelayClient.of({ ...primary, forRelay });
 });
 
 export const layer = (options: ManagedRelayClientLayerOptions) =>

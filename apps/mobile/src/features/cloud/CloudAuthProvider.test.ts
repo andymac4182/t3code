@@ -1,9 +1,14 @@
-import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  createConnectServerRegistry,
+  managedRelaySessionAtom,
+  managedRelaySessionsAtom,
+} from "@t3tools/client-runtime/relay";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
   activateCloudRelayAccount,
+  attachConnectServerSessions,
   cloudAccountService,
   deactivateCloudRelayAccount,
 } from "./cloudAccountService";
@@ -104,8 +109,60 @@ describe("cloudAccountService", () => {
     await vi.waitFor(() =>
       expect(appAtomRegistry.get(managedRelaySessionAtom)?.accountId).toBe("account-1"),
     );
-    expect(vi.mocked(restoreCloudComposerDrafts)).toHaveBeenCalledWith("account-1");
+    expect(vi.mocked(restoreCloudComposerDrafts)).toHaveBeenCalledWith("account-1", null);
     // Clerk already had this account on its first emission, so this is not a fresh sign-in.
     expect(vi.mocked(requestConnectOnboarding)).not.toHaveBeenCalled();
+  });
+
+  it("lets a second server activate while the first is still restoring its drafts", async () => {
+    const first = "https://first.example.test";
+    const second = "https://second.example.test";
+    const waiting = Promise.withResolvers<void>();
+    vi.mocked(restoreCloudComposerDrafts).mockImplementation(async (id) => {
+      if (id === first + "#sam") await waiting.promise;
+    });
+    const registry = createConnectServerRegistry({
+      initialRecords: [first, second].map((url) => ({
+        server: {
+          url,
+          name: new URL(url).host,
+          authorizationEndpoint: url + "/authorize",
+          tokenEndpoint: url + "/token",
+          revocationEndpoint: url + "/revoke",
+          pushNotifications: false,
+        },
+        account: {
+          subject: "sam",
+          email: null,
+          grant: {
+            accessToken: "test",
+            refreshToken: "test",
+            expiresAtMillis: Number.MAX_SAFE_INTEGER,
+          },
+        },
+      })),
+      clientId: "test",
+      save: async () => undefined,
+      runPromise: async () => {
+        throw new Error("Unexpected token refresh");
+      },
+    });
+    const signedIn = () =>
+      appAtomRegistry
+        .get(managedRelaySessionsAtom)
+        .map(({ accountId }) => accountId)
+        .toSorted();
+    try {
+      attachConnectServerSessions(registry);
+      await vi.waitFor(() => expect(signedIn()).toContain(second + "#sam"));
+      expect(signedIn()).toEqual([second + "#sam"]);
+      waiting.resolve();
+      await vi.waitFor(() => expect(signedIn()).toEqual([first + "#sam", second + "#sam"]));
+    } finally {
+      waiting.resolve();
+      vi.mocked(restoreCloudComposerDrafts).mockResolvedValue(undefined);
+      deactivateCloudRelayAccount(first);
+      deactivateCloudRelayAccount(second);
+    }
   });
 });

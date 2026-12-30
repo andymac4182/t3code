@@ -199,6 +199,54 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       }),
   );
 
+  it.effect("fences a stale listing and allows re-adoption after one custom server signs out", () =>
+    Effect.gen(function* () {
+      const relayUrl = "https://one.example.test";
+      const target = new RelayConnectionTarget({ environmentId, label: "Desk", relayUrl });
+      const other = new RelayConnectionTarget({
+        environmentId: EnvironmentId.make("laptop"),
+        label: "Laptop",
+        relayUrl: "https://two.example.test",
+      });
+      const via = address("via");
+      const paired = new BearerConnectionRegistration({
+        ...via,
+        profile: new BearerConnectionProfile({
+          ...via.profile,
+          pairedOver: "t3-connect",
+          pairedRelayUrl: relayUrl,
+        }),
+      });
+      const open = sharedCatalog(
+        registerConnectionInCatalog({ ...emptyCatalog, targets: [target, other] }, paired, [
+          target,
+          paired.target,
+        ]),
+      );
+      const active = yield* open();
+      const stale = yield* open();
+      const registration = new RelayConnectionRegistration({ target });
+      const { generation, affected } = yield* active.registrations.shared.signOut(0, relayUrl);
+      expect(affected).toEqual([environmentId]);
+      const persisted = yield* stale.readStored;
+      expect(persisted.targets).toEqual([other]);
+      expect(persisted.credentials).toEqual([]);
+      expect(
+        yield* stale.registrations.register(registration, [target], undefined, {
+          expected: [],
+          adopt: 0,
+        }),
+      ).toBe(false);
+      expect(
+        yield* active.registrations.register(registration, [target], undefined, {
+          expected: [],
+          adopt: generation,
+        }),
+      ).toBe(true);
+      expect((yield* (yield* open()).read).targets).toEqual([other, target]);
+    }),
+  );
+
   it.effect("keeps independent routes when a concurrent pairing changes sign-out", () =>
     Effect.gen(function* () {
       const relay = new RelayConnectionTarget({ environmentId, label: "Desk" });
@@ -343,49 +391,58 @@ describe("ConnectionStorage.makeCatalogStore", () => {
     }),
   );
 
-  it.effect.each(["before rejection", "between read and commit"])(
-    "keeps another tab's relay renewal saved %s",
-    (when) =>
-      Effect.gen(function* () {
-        const target = new RelayConnectionTarget({ environmentId, label: "Desk" });
-        const original = new TokenStore.RemoteDpopAccessToken({
-          environmentId,
-          label: target.label,
-          endpoint: {
-            httpBaseUrl: "https://desk.example.test",
-            wsBaseUrl: "wss://desk.example.test",
-            providerKind: "cloudflare_tunnel",
-          },
-          accessToken: expired.accessToken,
-          expiresAtEpochMs: 100,
-          dpopThumbprint: "fixture",
-        });
-        const replacement = new TokenStore.RemoteDpopAccessToken({
-          ...original,
-          accessToken: refreshed.accessToken,
-          expiresAtEpochMs: 200,
-        });
-        const open = sharedCatalog({
-          ...emptyCatalog,
-          targets: [target],
-          remoteDpopTokens: [original],
-        });
-        const second = yield* open();
-        const renew = second.remoteTokens.put(replacement).pipe(Effect.orDie);
-        const first = yield* open(when === "before rejection" ? Effect.void : renew);
-        const read = first.remoteTokens.get(environmentId);
-        expect(Option.getOrThrow(yield* read).expiresAtEpochMs).toBe(100);
-        if (when === "before rejection") yield* renew;
+  it.effect.each([
+    { action: "expire", when: "before rejection" },
+    { action: "expire", when: "between read and commit" },
+    { action: "remove", when: "before rejection" },
+    { action: "remove", when: "between read and commit" },
+  ] as const)("does not $action another tab's relay renewal saved $when", ({ action, when }) =>
+    Effect.gen(function* () {
+      const target = new RelayConnectionTarget({ environmentId, label: "Desk" });
+      const original = new TokenStore.RemoteDpopAccessToken({
+        environmentId,
+        label: target.label,
+        endpoint: {
+          httpBaseUrl: "https://desk.example.test",
+          wsBaseUrl: "wss://desk.example.test",
+          providerKind: "cloudflare_tunnel",
+        },
+        accessToken: expired.accessToken,
+        expiresAtEpochMs: 100,
+        dpopThumbprint: "fixture",
+      });
+      const replacement = new TokenStore.RemoteDpopAccessToken({
+        ...original,
+        accessToken: refreshed.accessToken,
+        expiresAtEpochMs: 200,
+      });
+      const open = sharedCatalog({
+        ...emptyCatalog,
+        targets: [target],
+        remoteDpopTokens: [original],
+      });
+      const second = yield* open();
+      const renew = second.remoteTokens.put(replacement).pipe(Effect.orDie);
+      const first = yield* open(when === "before rejection" ? Effect.void : renew);
+      const read = first.remoteTokens.get(environmentId);
+      expect(Option.getOrThrow(yield* read).expiresAtEpochMs).toBe(100);
+      if (when === "before rejection") yield* renew;
 
-        const reject = first.remoteTokens.removeIfCurrent!;
-        expect(yield* reject(environmentId, original.accessToken)).toBe(false);
-        expect(Option.getOrThrow(yield* read).expiresAtEpochMs).toBe(200);
-        const reopened = yield* open();
-        const saved = yield* reopened.remoteTokens.get(environmentId);
-        expect(Option.getOrThrow(saved).expiresAtEpochMs).toBe(200);
-        expect(yield* reject(environmentId, replacement.accessToken)).toBe(true);
-        expect((yield* reopened.readStored).remoteDpopTokens).toHaveLength(0);
-      }),
+      const reject = first.remoteTokens.rejectIfCurrent!;
+      expect(yield* reject(environmentId, original.accessToken, action)).toBe(false);
+      expect(Option.getOrThrow(yield* read).expiresAtEpochMs).toBe(200);
+      const reopened = yield* open();
+      const saved = yield* reopened.remoteTokens.get(environmentId);
+      expect(Option.getOrThrow(saved).expiresAtEpochMs).toBe(200);
+      expect(yield* reject(environmentId, replacement.accessToken, action)).toBe(true);
+      const tokens = (yield* reopened.readStored).remoteDpopTokens;
+      if (action === "expire") {
+        expect(tokens).toEqual([{ ...replacement, expiresAtEpochMs: 0 }]);
+        expect(yield* reject(environmentId, replacement.accessToken, action)).toBe(false);
+      } else {
+        expect(tokens).toHaveLength(0);
+      }
+    }),
   );
 
   it.effect(

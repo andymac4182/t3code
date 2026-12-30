@@ -37,7 +37,7 @@ export type ConnectionRouteKind =
   | "ssh"
   | "sealed";
 
-const RELAY_ROUTE_ID = "relay";
+export const RELAY_ROUTE_ID = "relay";
 
 const SEALED_ROUTE_PREFIX = "sealed:";
 
@@ -432,6 +432,9 @@ export function mergeLearnedRoutes(input: {
     authorization === undefined && active._tag === "BearerConnectionTarget"
       ? credentialConnectionId(active.connectionId)
       : undefined;
+  const { relayUrl } = relayForTarget(active);
+  const learningCredential =
+    relayUrl === undefined ? sharedCredential : `${RELAY_ROUTE_ID}:${relayUrl}`;
   const reported = new Map<string, URL>();
   const tailscaleOrigins = new Set<string>();
   for (const endpoint of input.reported) {
@@ -464,6 +467,7 @@ export function mergeLearnedRoutes(input: {
           : withNetwork(route, tailscaleOrigins.has(normalized(url))),
       ];
     }
+    if (!hasLearningRelay(saved, route)) return [];
     if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
     if (sendsTokenInClear(saved, route, tailscaleOrigins.has(normalized(url)))) return [];
     known.add(normalized(url));
@@ -484,7 +488,7 @@ export function mergeLearnedRoutes(input: {
     const connectionId = learnedConnectionId(
       entry.target.environmentId,
       url.origin,
-      sharedCredential,
+      learningCredential,
     );
     next = insertRoute(next, {
       target: new BearerConnectionTarget({
@@ -559,7 +563,9 @@ export function sendsTokenInClear(
 export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
   const routes = connectionRoutes(entry);
   if (isSealedEntry(entry)) return routes.filter((route) => isSealedTarget(route.target));
-  return routes.filter((route) => !sendsTokenInClear(routes, route));
+  return routes.filter(
+    (route) => hasLearningRelay(routes, route) && !sendsTokenInClear(routes, route),
+  );
 }
 
 export interface ReportedEndpoint {
@@ -584,6 +590,7 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
         ...(profile.authorization === undefined ? {} : { authorization: profile.authorization }),
         ...(tailscale ? { network: "tailscale" as const } : {}),
         ...(profile.pairedOver === undefined ? {} : { pairedOver: profile.pairedOver }),
+        ...(profile.pairedRelayUrl === undefined ? {} : { pairedRelayUrl: profile.pairedRelayUrl }),
       }),
     ),
   };
@@ -606,9 +613,52 @@ export function credentialConnectionId(connectionId: string): string {
     : connectionId;
 }
 
+/** The relay that issues this route's credential, even when the connection itself is direct. */
+export function relayForTarget(target: ConnectionTarget): { readonly relayUrl?: string } {
+  if (target._tag === "RelayConnectionTarget" && target.relayUrl !== undefined) {
+    return { relayUrl: target.relayUrl };
+  }
+  if (target._tag === "BearerConnectionTarget" && target.connectionId.startsWith("learned:")) {
+    const credential = credentialConnectionId(target.connectionId);
+    const prefix = `${RELAY_ROUTE_ID}:`;
+    if (credential.startsWith(prefix)) return { relayUrl: credential.slice(prefix.length) };
+  }
+  return {};
+}
+
+// Older clients omitted the issuer on learned addresses. Relearn them from a custom relay
+// instead of trying the hosted sign-in when there is no matching hosted route.
+function hasLearningRelay(routes: ReadonlyArray<ConnectionRoute>, route: ConnectionRoute) {
+  if (!isRelayLearnedRoute(route)) return true;
+  const { relayUrl } = relayForTarget(route.target);
+  return routes.some(
+    ({ target }) => target._tag === "RelayConnectionTarget" && target.relayUrl === relayUrl,
+  );
+}
+
 export function isLearned(route: ConnectionRoute): boolean {
   const profile = Option.getOrNull(route.profile);
   return profile?._tag === "BearerConnectionProfile" && profile.learned === true;
+}
+
+/**
+ * The route whose address the user typed, and can change. One found through another route borrows
+ * that route's sign-in, and T3 Connect keeps its own routes current.
+ */
+export const typedAddressRoute = (entry: ConnectionCatalogEntry): ConnectionRoute | undefined =>
+  connectionRoutes(entry).find(
+    (route) =>
+      route.target._tag === "BearerConnectionTarget" &&
+      !isLearned(route) &&
+      !isSealedTarget(route.target),
+  );
+
+/** Whether a route's address can be changed here. T3 Connect keeps the ones it knows current. */
+export function canEditRouteAddress(entry: ConnectionCatalogEntry, routeId: string): boolean {
+  const typed = typedAddressRoute(entry);
+  return (
+    typed !== undefined && !hasRelayRoute(entry) && connectionRouteId(typed.target) === routeId
+  );
 }
 
 export function isRelayLearnedRoute(route: ConnectionRoute): boolean {
@@ -635,8 +685,7 @@ export function isPairedOverConnect(route: ConnectionRoute): boolean {
 
 /**
  * What a T3 Connect sign-out leaves: no Connect route for the server that signed out, nothing
- * learned through it, and (when signing out of all servers or the hosted server) no address paired
- * with a code minted over it, so the next account inherits none of them.
+ * learned through it, and no address paired with a code minted over that sign-in.
  */
 export function routesAfterSignOut(
   routes: ReadonlyArray<ConnectionRoute>,
@@ -648,7 +697,12 @@ export function routesAfterSignOut(
         if (relayUrl === undefined) return true;
         return (route.target.relayUrl ?? null) === relayUrl;
       }
-      return relayUrl === undefined || relayUrl === null ? isPairedOverConnect(route) : false;
+      const profile = Option.getOrNull(route.profile);
+      return (
+        profile?._tag === "BearerConnectionProfile" &&
+        profile.pairedOver === "t3-connect" &&
+        (relayUrl === undefined || (profile.pairedRelayUrl ?? null) === relayUrl)
+      );
     })
     .reduce(
       (remaining, route) => routesAfterRemoving(remaining, connectionRouteId(route.target)),
@@ -672,7 +726,11 @@ export function routesAfterRemoving(
     if (route === removed) return false;
     if (!isLearned(route)) return true;
     if (isRelayLearnedRoute(route)) {
-      return removed.target._tag !== "RelayConnectionTarget";
+      return (
+        removed.target._tag !== "RelayConnectionTarget" ||
+        (removed.target.relayUrl !== relayForTarget(route.target).relayUrl &&
+          hasLearningRelay(routes, route))
+      );
     }
     return credentialConnectionId(connectionRouteId(route.target)) !== removedId;
   });

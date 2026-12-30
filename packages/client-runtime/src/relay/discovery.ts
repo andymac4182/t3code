@@ -40,13 +40,20 @@ export interface RelayDiscoveredEnvironment {
   readonly error: Option.Option<ConnectionAttemptError>;
 }
 
+export interface CloudMachineTarget {
+  readonly accountId: string;
+  readonly machineId: string;
+}
+
 export interface RelayEnvironmentDiscoveryState {
   /** Without the cloud machines that this client has not opened. */
   readonly environments: ReadonlyMap<string, RelayDiscoveredEnvironment>;
   /** The cloud machine of each environment that runs on one, opened here or not. */
-  readonly cloudMachines: ReadonlyMap<string, string>;
+  readonly cloudMachines: ReadonlyMap<string, CloudMachineTarget>;
   // Only a loaded account list distinguishes a missing registration from an unknown one.
   readonly listed: boolean;
+  /** A missing or failed account cannot withdraw another server's routes. */
+  readonly listings?: ReadonlyMap<string | null, ReadonlySet<string>>;
   readonly refreshing: boolean;
   readonly offline: boolean;
   readonly error: Option.Option<ConnectionAttemptError>;
@@ -80,7 +87,7 @@ export function relayEnvironmentRegistration(
   if (state.environments.has(environmentId) || state.cloudMachines.has(environmentId)) {
     return "registered";
   }
-  return state.listed ? "unregistered" : "unknown";
+  return state.listed && Option.isNone(state.error) ? "unregistered" : "unknown";
 }
 
 /** The relay keeps the name a machine had when it was linked; a renamed machine reports its new one. */
@@ -144,6 +151,8 @@ const FOCUS_CHECK_COOLDOWN_MS = 30_000;
 
 export interface RelayEnvironmentDiscoveryOptions {
   readonly readRelayGeneration?: Effect.Effect<number>;
+  /** Keep an existing server association when two servers list the same environment. */
+  readonly savedRelays?: Effect.Effect<ReadonlyMap<string, string | null>>;
   /** An account can have hundreds of cloud machines, so only those opened here are looked at. */
   readonly isSaved?: (
     environmentId: RelayClientEnvironmentRecord["environmentId"],
@@ -167,9 +176,39 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
   const focusCheckScheduled = yield* Ref.make(false);
   const hasRefreshed = yield* Ref.make(false);
   const accountGeneration = yield* Ref.make(0);
-  const activeAccountId = yield* Ref.make<Option.Option<string>>(Option.none());
+  const activeSessions = yield* Ref.make<ReadonlyArray<ClientCapabilities.CloudSessionIdentity>>(
+    [],
+  );
   const refreshGeneration = yield* Ref.make(0);
   const offlineReportFingerprints = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+
+  const handlesForDiscovery =
+    session.sessions ??
+    Effect.map(session.identity, (identity) =>
+      Option.isSome(identity) ? [{ identity: identity.value, clerkToken: session.clerkToken }] : [],
+    );
+  const readToken = Effect.fn("RelayEnvironmentDiscovery.readToken")(function* (
+    handle: ClientCapabilities.CloudSessionHandle,
+  ) {
+    const token = yield* handle.clerkToken;
+    const { accountId, relayUrl } = handle.identity;
+    // Custom providers can issue opaque access tokens. The session owns the authenticated
+    // identity from the ID token. Hosted listings must match the Clerk token's subject.
+    const current = session.forRelay
+      ? Option.map(yield* session.forRelay(relayUrl), (value) => value.identity)
+      : yield* session.identity;
+    if (
+      Option.isNone(current) ||
+      current.value !== handle.identity ||
+      (relayUrl === undefined && !Option.contains(yield* relayAccountId(token), accountId))
+    ) {
+      return yield* new ConnectionBlockedError({
+        reason: "authentication",
+        ...translatableDetail(msg("The T3 Connect session is unavailable.")),
+      });
+    }
+    return token;
+  });
 
   const isLookedAt = (environment: RelayClientEnvironmentRecord) =>
     environment.cloudMachineId === undefined
@@ -291,6 +330,65 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
     );
   });
 
+  const listSession = Effect.fn("RelayEnvironmentDiscovery.listSession")(function* (
+    handle: ClientCapabilities.CloudSessionHandle,
+  ) {
+    const { relayUrl, accountId } = handle.identity;
+    const clerkToken = yield* readToken(handle);
+    const client = yield* ManagedRelay.resolveManagedRelayClient(relay, relayUrl);
+    const environments = yield* client
+      .listEnvironments({ clerkToken })
+      .pipe(Effect.mapError(mapManagedRelayError));
+    return { relayUrl, accountId, clerkToken, environments };
+  });
+
+  const listAccounts = Effect.fn("RelayEnvironmentDiscovery.listAccounts")(function* (
+    handles: ReadonlyArray<ClientCapabilities.CloudSessionHandle>,
+  ) {
+    yield* beginList;
+    // Keep the order of the sessions, independent of the order in which their replies arrive.
+    const replies = yield* Effect.forEach(handles, (handle) => Effect.result(listSession(handle)), {
+      concurrency: 4,
+    });
+    const owners = options?.savedRelays ? yield* options.savedRelays : undefined;
+    const listings = new Map<string | null, ReadonlySet<string>>();
+    const selected = new Map<
+      string,
+      {
+        readonly environment: RelayClientEnvironmentRecord;
+        readonly relayUrl: string | undefined;
+        readonly accountId: string;
+        readonly clerkToken: string;
+      }
+    >();
+    let error: ConnectionAttemptError | null = null;
+    for (const reply of replies) {
+      if (reply._tag === "Failure") {
+        error ??= reply.failure;
+        continue;
+      }
+      const { relayUrl, accountId, clerkToken, environments } = reply.success;
+      listings.set(relayUrl ?? null, new Set(environments.map((item) => item.environmentId)));
+      for (const environment of environments) {
+        const id = environment.environmentId;
+        if (selected.has(id) && owners?.get(id) !== (relayUrl ?? null)) continue;
+        selected.set(id, { environment, relayUrl, accountId, clerkToken });
+      }
+    }
+    const cloudMachines = new Map<string, CloudMachineTarget>();
+    for (const { environment, accountId } of selected.values()) {
+      if (environment.cloudMachineId !== undefined)
+        cloudMachines.set(environment.environmentId, {
+          accountId,
+          machineId: environment.cloudMachineId,
+        });
+    }
+    const listedEntries = yield* Effect.filter([...selected.values()], (item) =>
+      isLookedAt(item.environment),
+    );
+    return { listedEntries, listings, cloudMachines, error };
+  });
+
   const refresh = refreshLock.withPermits(1)(
     Effect.gen(function* () {
       yield* Ref.set(hasRefreshed, true);
@@ -319,20 +417,12 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
           : { relayGeneration: listingRelayGeneration }),
       });
 
-      // Resolve all active sessions (hosted + custom servers), falling back to single session.
-      const handles: ReadonlyArray<{
-        readonly identity?: ClientCapabilities.CloudSessionIdentity;
-        readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
-      }> =
-        session.sessions !== undefined
-          ? yield* session.sessions
-          : [{ clerkToken: session.clerkToken }];
-
+      const handles = yield* handlesForDiscovery;
       if (handles.length === 0) {
         if ((yield* Ref.get(accountGeneration)) !== generation) {
           return;
         }
-        yield* Ref.set(activeAccountId, Option.none());
+        yield* Ref.set(activeSessions, []);
         yield* SubscriptionRef.update(state, (current) => ({
           ...current,
           refreshing: false,
@@ -340,110 +430,27 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
         return;
       }
 
-      const resolvedSessions: Array<{
-        readonly relayUrl: string | undefined;
-        readonly accountId: string | undefined;
-        readonly clerkToken: string;
-      }> = [];
-      let firstNonAuthFailure: ConnectionAttemptError | null = null;
-      for (const handle of handles) {
-        const tokenResult = yield* Effect.result(handle.clerkToken);
-        if (tokenResult._tag === "Failure") {
-          const failure = tokenResult.failure;
-          if (failure._tag === "ConnectionBlockedError" && failure.reason === "authentication") {
-            continue;
-          }
-          firstNonAuthFailure ??= failure;
-          continue;
-        }
-        resolvedSessions.push({
-          relayUrl: handle.identity?.relayUrl,
-          accountId: handle.identity?.accountId,
-          clerkToken: tokenResult.success,
-        });
-      }
-      if (resolvedSessions.length === 0) {
-        if (firstNonAuthFailure !== null) return yield* firstNonAuthFailure;
-        if ((yield* Ref.get(accountGeneration)) !== generation) {
-          return;
-        }
-        yield* SubscriptionRef.update(state, (current) => ({
-          ...current,
-          refreshing: false,
-        }));
-        return;
-      }
-      if ((yield* Ref.get(accountGeneration)) !== generation) {
-        return;
-      }
-      const primaryTokenAccount = yield* relayAccountId(resolvedSessions[0]!.clerkToken);
-      const compositeAccount =
-        resolvedSessions.length === 1 && resolvedSessions[0]!.accountId === undefined
-          ? primaryTokenAccount
-          : Option.some(
-              resolvedSessions
-                .map(
-                  (entry, index) =>
-                    entry.accountId ??
-                    (index === 0 ? Option.getOrElse(primaryTokenAccount, () => "") : ""),
-                )
-                .join("\0"),
-            );
-      const previousAccountId = yield* Ref.get(activeAccountId);
+      if ((yield* Ref.get(accountGeneration)) !== generation) return;
+      const identities = handles.map(({ identity }) => identity);
+      const previous = yield* Ref.getAndSet(activeSessions, identities);
       if (
-        Option.isSome(previousAccountId) &&
-        (!Option.isSome(compositeAccount) || previousAccountId.value !== compositeAccount.value)
+        previous.length > 0 &&
+        (previous.length !== identities.length ||
+          previous.some((identity, index) => identity !== identities[index]))
       ) {
         generation = yield* Ref.updateAndGet(accountGeneration, (current) => current + 1);
         yield* Ref.set(refreshGeneration, generation);
       }
-      yield* Ref.set(activeAccountId, compositeAccount);
 
-      yield* beginList;
-      const listedEntries: Array<{
-        readonly environment: RelayClientEnvironmentRecord;
-        readonly relayUrl: string | undefined;
-        readonly accountId: string | undefined;
-        readonly clerkToken: string;
-      }> = [];
-      let listFailure: ConnectionAttemptError | null = null;
-      const allCloudMachines = new Map<string, string>();
-      for (const entry of resolvedSessions) {
-        const relayClient = yield* ManagedRelay.resolveManagedRelayClient(relay, entry.relayUrl);
-        const listedResult = yield* relayClient
-          .listEnvironments({ clerkToken: entry.clerkToken })
-          .pipe(Effect.mapError(mapManagedRelayError), Effect.result);
-        if (listedResult._tag === "Failure") {
-          listFailure ??= listedResult.failure;
-          continue;
-        }
-        for (const env of listedResult.success) {
-          if (env.cloudMachineId !== undefined) {
-            allCloudMachines.set(env.environmentId, env.cloudMachineId);
-          }
-        }
-        const filtered = yield* Effect.filter(listedResult.success, isLookedAt);
-        for (const environment of filtered) {
-          listedEntries.push({
-            environment,
-            relayUrl: entry.relayUrl,
-            accountId: entry.accountId,
-            clerkToken: entry.clerkToken,
-          });
-        }
-      }
-      if (listedEntries.length === 0 && allCloudMachines.size === 0 && listFailure !== null) {
-        return yield* listFailure;
-      }
-      if ((yield* Ref.get(accountGeneration)) !== generation) {
-        return;
-      }
+      const { listedEntries, listings, cloudMachines, error } = yield* listAccounts(handles);
+      if (listings.size === 0 && error !== null) return yield* error;
+      if ((yield* Ref.get(accountGeneration)) !== generation) return;
       const next = new Map<string, RelayDiscoveredEnvironment>();
       for (const item of listedEntries) {
         next.set(item.environment.environmentId, {
           environment: item.environment,
           ...(item.relayUrl !== undefined ? { relayUrl: item.relayUrl } : {}),
-          ...(item.accountId !== undefined ? { accountId: item.accountId } : {}),
+          accountId: item.accountId,
           availability: "checking",
           status: Option.none(),
           error: Option.none(),
@@ -452,9 +459,10 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       yield* SubscriptionRef.update(state, (current) => ({
         ...current,
         environments: next,
-        cloudMachines: allCloudMachines,
+        cloudMachines,
         listed: true,
-        ...(listFailure !== null ? { error: Option.some(listFailure) } : {}),
+        listings,
+        error: Option.fromNullishOr(error),
       }));
 
       yield* Effect.forEach(
@@ -506,41 +514,36 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
         return yield* refresh;
       }
       const generation = yield* Ref.get(accountGeneration);
-      const handles: ReadonlyArray<{
-        readonly identity?: ClientCapabilities.CloudSessionIdentity;
-        readonly clerkToken: Effect.Effect<string, ConnectionAttemptError>;
-      }> =
-        session.sessions !== undefined
-          ? yield* session.sessions
-          : [{ clerkToken: session.clerkToken }];
+      const handles = yield* handlesForDiscovery;
       if (handles.length === 0) return;
-      yield* beginList;
-      const allListed: Array<{
-        readonly environment: RelayClientEnvironmentRecord;
-        readonly relayUrl: string | undefined;
-        readonly clerkToken: string;
-      }> = [];
-      for (const handle of handles) {
-        const clerkToken = yield* handle.clerkToken;
-        const relayClient = yield* ManagedRelay.resolveManagedRelayClient(
-          relay,
-          handle.identity?.relayUrl,
-        );
-        const listed = yield* relayClient.listEnvironments({ clerkToken });
-        for (const environment of listed) {
-          allListed.push({ environment, relayUrl: handle.identity?.relayUrl, clerkToken });
-        }
-      }
-      if ((yield* Ref.get(accountGeneration)) !== generation) {
-        return;
-      }
-      const { environments: known, cloudMachines } = yield* SubscriptionRef.get(state);
-      const lookedAt = yield* Effect.filter(allListed, (item) => isLookedAt(item.environment));
+      const result = yield* listAccounts(handles);
+      if ((yield* Ref.get(accountGeneration)) !== generation) return;
+      if (result.error !== null) return yield* result.error;
+      const { environments: known, cloudMachines, listings } = yield* SubscriptionRef.get(state);
+      const { listedEntries: lookedAt } = result;
       if (
         lookedAt.length === known.size &&
-        lookedAt.every((item) => known.has(item.environment.environmentId)) &&
-        allListed.length - lookedAt.length ===
-          [...cloudMachines.keys()].filter((environmentId) => !known.has(environmentId)).length
+        lookedAt.every(({ environment, relayUrl, accountId }) => {
+          const existing = known.get(environment.environmentId);
+          return (
+            existing &&
+            existing.relayUrl === relayUrl &&
+            existing.accountId === accountId &&
+            existing.environment.linkedAt === environment.linkedAt
+          );
+        }) &&
+        result.cloudMachines.size === cloudMachines.size &&
+        [...result.cloudMachines].every(([id, machine]) => {
+          const previous = cloudMachines.get(id);
+          return (
+            previous?.accountId === machine.accountId && previous.machineId === machine.machineId
+          );
+        }) &&
+        result.listings.size === listings?.size &&
+        [...result.listings].every(([relay, ids]) => {
+          const previous = listings.get(relay);
+          return previous?.size === ids.size && [...ids].every((id) => previous.has(id));
+        })
       ) {
         // A refresh already holding the lock checks every status itself; one queued behind
         // this recheck publishes after it, so a late reply never overwrites newer state.
@@ -614,7 +617,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       reason === "credentials-changed"
         ? Effect.gen(function* () {
             yield* Ref.update(accountGeneration, (current) => current + 1);
-            yield* Ref.set(activeAccountId, Option.none());
+            yield* Ref.set(activeSessions, []);
             yield* Ref.set(offlineReportFingerprints, new Map());
             yield* SubscriptionRef.set(state, EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE);
             yield* refresh.pipe(Effect.forkScoped);

@@ -2,7 +2,6 @@ import { markedTextEnglish, type MarkedText } from "@t3tools/client-runtime/erro
 import {
   completeConnectServerSignIn,
   type ConnectServer,
-  type ConnectServerSession,
   createConnectServerRegistry,
   discoverConnectServer,
   makeConnectServerSignInRequest,
@@ -24,10 +23,6 @@ export const connectServerRegistry = createConnectServerRegistry({
   save: saveConnectServerRecords,
   runPromise: runtime.runPromise,
 });
-
-/** First saved custom server session, kept for compatibility with single-server helpers. */
-export const connectServerSession: ConnectServerSession | null =
-  connectServerRegistry.getSessions()[0] ?? null;
 
 class SignInBrowserError extends Schema.TaggedError<SignInBrowserError>()("SignInBrowserError", {
   cause: Schema.Defect(),
@@ -72,11 +67,4 @@ export const signInToConnectServer = (server: ConnectServer) =>
 /** Removes one custom server (signing out first if needed) without reloading the app. */
 export async function removeConnectServer(serverUrl: string): Promise<void> {
   await connectServerRegistry.remove(serverUrl);
-}
-
-/** Legacy helper: removes all saved custom servers. */
-export async function leaveConnectServer(): Promise<void> {
-  for (const session of connectServerRegistry.getSessions()) {
-    await connectServerRegistry.remove(session.server.url);
-  }
 }

@@ -1,6 +1,5 @@
-// What this app shows a T3 Connect server that has no place left at a machine: that the machine it
-// asks for let some app in before. It says nothing about which, and opens nothing. The protocol is
-// agentuplink's (docs/sealed-crowds.md there).
+// A busy relay can use a ticket to prioritize a returning client. The host still authenticates
+// the device on every connection. A ticket alone never grants access.
 import type { MachineLists } from "./machineLists.ts";
 
 /** A machine gives eight with each connection. */

@@ -392,6 +392,46 @@ describe("createConnectServerSession", () => {
     }),
   );
 
+  it("merges changes from different tabs and never publishes a failed sign-in", async () => {
+    let saved: ReadonlyArray<ConnectServerRecord> = [];
+    let saving = true;
+    const openTab = () =>
+      createConnectServerRegistry({
+        initialRecords: saved,
+        clientId: "t3-web",
+        exclusively: (update) => update(saved),
+        save: async (records) => {
+          if (!saving) throw new Error("Store unavailable");
+          saved = records;
+        },
+        runPromise: () => Promise.reject(new Error("unexpected network call")),
+      });
+    const a = openTab();
+    const b = openTab();
+    const work = { ...SERVER, url: "https://work.example.test" };
+    const user = account(Number.MAX_SAFE_INTEGER);
+    await a.signIn(SERVER, user);
+    await b.signIn(work, user);
+    expect(saved.map((entry) => entry.server.url)).toEqual([SERVER.url, work.url]);
+    await a.signOut(SERVER.url);
+    expect(saved.map((entry) => entry.account)).toEqual([null, user]);
+    await a.remove(SERVER.url);
+    expect(saved.map((entry) => entry.server.url)).toEqual([work.url]);
+    saving = false;
+    await expect(b.signIn(SERVER, user)).rejects.toThrow("Store unavailable");
+    expect(b.getSession(SERVER.url)).toBeNull();
+    await expect(b.signIn(work, { ...user, subject: "user_2" })).rejects.toThrow();
+    expect(b.getSession(work.url)?.getAccount()?.subject).toBe(user.subject);
+  });
+
+  it("coalesces legacy aliases of one origin and preserves the selected account", () => {
+    const raw = encodeConnectServerRecords([
+      { server: { ...SERVER, url: SERVER.url.toUpperCase() + ":443/" }, account: account(0) },
+      { server: SERVER, account: null },
+    ]);
+    expect(decodeConnectServerRecords(raw!)).toEqual([{ server: SERVER, account: account(0) }]);
+  });
+
   it("decodes legacy v1 and v2 multi-server records and manages multiple servers independently", async () => {
     const workServer = {
       ...SERVER,

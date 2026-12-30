@@ -1,4 +1,4 @@
-import { useNavigation } from "@react-navigation/native";
+import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   cloudMachineRepositories,
@@ -12,7 +12,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { useGT, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Button } from "../../components/ui/Button";
@@ -31,14 +31,25 @@ import { SettingsScreen } from "./components/SettingsScreen";
 /** No name that an admin gives a size can be this. */
 const OWN_SIZE = "";
 
-export function SettingsCloudMachineNewRouteScreen() {
+export function SettingsCloudMachineNewRouteScreen({
+  route,
+}: StaticScreenProps<{ readonly accountId: string }>) {
   const gt = useGT();
-  const available = useCloudMachines();
+  const accountId = route.params?.accountId;
   return (
     <SettingsScreen title={gt`New cloud machine`}>
-      {available === null ? null : <NewMachineForm {...available} />}
+      {accountId ? (
+        <AccountMachine key={accountId} accountId={accountId} />
+      ) : (
+        <ErrorBanner message={gt`Could not start the machine.`} />
+      )}
     </SettingsScreen>
   );
+}
+
+function AccountMachine({ accountId }: { readonly accountId: string }) {
+  const available = useCloudMachines(accountId);
+  return available === null ? null : <NewMachineForm {...available} />;
 }
 
 function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof useCloudMachines>>) {
@@ -64,6 +75,14 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
       sizeError === null &&
       cloudMachineTooDear(sizing, locale, m) === null);
   const [starting, setStarting] = useState(false);
+  const pending = useRef(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- A late server reply must not navigate away from another account's form.
+  useEffect(
+    () => () => {
+      pending.current = false;
+    },
+    [],
+  );
   const [problem, setProblem] = useState<string>();
   const parsed = parseCloudMachineRepository(repository);
 
@@ -74,7 +93,8 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
   };
 
   const submit = async () => {
-    if (parsed === null || starting || !hasSize) return;
+    if (parsed === null || pending.current || !hasSize) return;
+    pending.current = true;
     setStarting(true);
     setProblem(undefined);
     const trimmed = branch.trim();
@@ -85,8 +105,13 @@ function NewMachineForm({ accountId, options }: NonNullable<ReturnType<typeof us
       repository: parsed,
       ...(trimmed === "" ? {} : { branch: trimmed }),
     });
+    if (!pending.current) return;
+    pending.current = false;
     setStarting(false);
-    if (result._tag === "Success") return navigation.goBack();
+    if (result._tag === "Success") {
+      if (navigation.isFocused()) navigation.goBack();
+      return;
+    }
     if (isAtomCommandInterrupted(result)) return;
     setProblem(
       thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt`Could not start the machine.`,

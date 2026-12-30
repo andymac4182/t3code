@@ -7,9 +7,8 @@ import * as NodeHttp2 from "node:http2";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
 
-import * as Asn1js from "asn1js";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import * as PkiJS from "pkijs";
+import { makeSealedCertificate } from "@t3tools/shared/sealedCertificate";
 import type { SealedMachine } from "@t3tools/contracts/ipc";
 
 import {
@@ -30,7 +29,6 @@ const PASS_LABEL = "agentuplink-sealed-pass-1\0";
 const PASS_KEY_LABEL = "agentuplink-sealed-pass-key-1\0";
 const ALPN = "agentuplink-sealed-mtls/0";
 const EXPORTER = "EXPORTER-agentuplink-sealed-app-0";
-const CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
 // TCP, WebSocket, TLS, welcome and admission take several round trips before the app
 // can send. Leave room for retransmissions on links with seconds of propagation delay.
 export const OPEN_TIMEOUT_MS = SEALED_GATEWAY_OPEN_TIMEOUT_MS;
@@ -38,6 +36,7 @@ const PING_INTERVAL_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
 const ACTIVE_PING_INTERVAL_MS = 4_000;
 const ACTIVE_PING_MIN_TIMEOUT_MS = 1_500;
+const BULK_TRANSFER_BYTES = 64 * 1024;
 const MAX_PING_TIMEOUT_MS = 60_000;
 const UNMEASURED_PING_TIMEOUT_MS = 45_000;
 const MAX_ANSWER_BYTES = 4_096;
@@ -105,73 +104,6 @@ const readAppKey = (appKey: string) =>
     type: "pkcs8",
     format: "der",
   });
-
-function pem(label: string, bytes: ArrayBuffer): string {
-  const encoded = Buffer.from(bytes).toString("base64");
-  const lines = encoded.match(/.{1,64}/g)?.join("\n") ?? "";
-  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----\n`;
-}
-
-/** A short-lived, self-signed client certificate carrying the same key used by Hello. */
-// oxlint-disable effecttsgo/global-date -- X.509 validity is a wall-clock Date field consumed by Node TLS.
-async function clientCertificate(privateKey: NodeCrypto.KeyObject): Promise<string> {
-  const privateKeyDer = privateKey.export({ type: "pkcs8", format: "der" });
-  const publicKeyDer = NodeCrypto.createPublicKey(privateKey).export({
-    type: "spki",
-    format: "der",
-  });
-  const webCrypto = globalThis.crypto;
-  // PKIjs and Node ship different WebCrypto type definitions for the same runtime API.
-  const engine = new PkiJS.CryptoEngine({
-    name: "node",
-    crypto: webCrypto,
-  }) as unknown as NonNullable<ReturnType<typeof PkiJS.getCrypto>>;
-  const signingKey = await webCrypto.subtle.importKey(
-    "pkcs8",
-    Uint8Array.from(privateKeyDer).buffer,
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["sign"],
-  );
-  const publicKey = await webCrypto.subtle.importKey(
-    "spki",
-    Uint8Array.from(publicKeyDer).buffer,
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["verify"],
-  );
-
-  const name = new PkiJS.RelativeDistinguishedNames({
-    typesAndValues: [
-      new PkiJS.AttributeTypeAndValue({
-        type: "2.5.4.3",
-        value: new Asn1js.Utf8String({ value: "T3 Code sealed client" }),
-      }),
-    ],
-  });
-  const certificate = new PkiJS.Certificate();
-  certificate.version = 2;
-  certificate.serialNumber = new Asn1js.Integer({ value: NodeCrypto.randomInt(1, 2 ** 31) });
-  certificate.issuer = name;
-  certificate.subject = name;
-  const now = new Date();
-  certificate.notBefore.value = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-  certificate.notAfter.value = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-  certificate.extensions = [
-    new PkiJS.Extension({
-      extnID: "2.5.29.19",
-      critical: true,
-      extnValue: new PkiJS.BasicConstraints({ cA: false }).toSchema().toBER(false),
-    }),
-    new PkiJS.Extension({
-      extnID: "2.5.29.37",
-      extnValue: new PkiJS.ExtKeyUsage({ keyPurposes: [CLIENT_AUTH] }).toSchema().toBER(false),
-    }),
-  ];
-  await certificate.subjectPublicKeyInfo.importKey(publicKey, engine);
-  await certificate.sign(signingKey, "SHA-256", engine);
-  return pem("CERTIFICATE", certificate.toSchema(true).toBER(false));
-}
 
 /** The app's public key as an uncompressed point. */
 function publicPoint(privateKey: NodeCrypto.KeyObject): Buffer {
@@ -252,6 +184,7 @@ class AfterWelcome extends NodeStream.Duplex {
   readonly #socket: NodeTls.TLSSocket;
   readonly #welcomed: (said: MachineAbilities | SealedConnectionError) => void;
   #answer: Buffer | null = Buffer.alloc(0);
+  transferredBytes = 0;
 
   constructor(
     socket: NodeTls.TLSSocket,
@@ -261,9 +194,12 @@ class AfterWelcome extends NodeStream.Duplex {
     this.#socket = socket;
     this.#welcomed = welcomed;
     socket.on("data", (chunk: Buffer) => this.#take(chunk));
-    socket.on("end", () => this.push(null));
+    // Cancel queued HTTP/2 writes on carrier loss. Passing EOF through as a
+    // half-close can start shutdown while Node still has upload frames to send.
+    const lost = () => this.destroy();
+    socket.once("end", lost);
     socket.on("error", (error) => this.destroy(error));
-    socket.on("close", () => this.destroy());
+    socket.once("close", lost);
     // Broken before anyone listened here.
     if (socket.destroyed) this.destroy();
   }
@@ -285,6 +221,7 @@ class AfterWelcome extends NodeStream.Duplex {
       rest = read.subarray(end);
       if (rest.length === 0) return;
     }
+    this.transferredBytes += rest.length;
     if (!this.push(rest)) this.#socket.pause();
   }
 
@@ -299,6 +236,7 @@ class AfterWelcome extends NodeStream.Duplex {
   }
 
   override _write(chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
+    this.transferredBytes += chunk.length;
     this.#socket.write(chunk, done);
   }
 
@@ -325,7 +263,7 @@ export async function openTls(
   appKey: string,
 ): Promise<NodeTls.TLSSocket> {
   const privateKey = readAppKey(appKey);
-  const certificate = await clientCertificate(privateKey);
+  const certificate = await makeSealedCertificate(privateKey, "client");
   if (carrier.destroyed) throw new SealedConnectionError("unreachable");
   return new Promise<NodeTls.TLSSocket>((resolve, reject) => {
     // TLS sends the client certificate before this endpoint can be pinned. A wrong-pin peer
@@ -604,14 +542,18 @@ function admitted(http: NodeHttp2.ClientHttp2Session, needsWebSockets = false) {
 const liveness = new WeakMap<
   NodeHttp2.ClientHttp2Session,
   {
-    readonly setActive: (active: boolean) => void;
+    readonly activity: (opened: NodeHttp2.ClientHttp2Stream | null) => void;
     readonly sample: (ms: number) => void;
     readonly networkChanged: () => void;
   }
 >();
 
-export function setSealedHttpActive(session: NodeHttp2.ClientHttp2Session, active: boolean): void {
-  liveness.get(session)?.setActive(active);
+/** Report each new stream and when the last one closes. */
+export function setSealedHttpActivity(
+  session: NodeHttp2.ClientHttp2Session,
+  opened: NodeHttp2.ClientHttp2Stream | null,
+): void {
+  liveness.get(session)?.activity(opened);
 }
 
 export function probeSealedHttp(session: NodeHttp2.ClientHttp2Session): void {
@@ -650,6 +592,9 @@ export function openHttp(
   let waiting: ReturnType<typeof setTimeout> | undefined;
   let pingStarted = 0;
   let expiresAt = Infinity;
+  const transferred = () => (stream instanceof AfterWelcome ? stream.transferredBytes : 0);
+  let lastProgress = 0;
+  let graceUntil = 0;
   const pingTimeout = () => {
     if (elapsed === undefined) return UNMEASURED_PING_TIMEOUT_MS;
     const floor = active ? ACTIVE_PING_MIN_TIMEOUT_MS : PING_TIMEOUT_MS;
@@ -666,7 +611,7 @@ export function openHttp(
     nextPing.unref();
   };
   const armPingTimeout = (timeout: number) => {
-    const at = pingStarted + timeout;
+    const at = Math.max(pingStarted + timeout, graceUntil);
     if (at === expiresAt) return;
     clearTimeout(waiting);
     expiresAt = at;
@@ -674,6 +619,20 @@ export function openHttp(
       () => {
         waiting = undefined;
         if (session.closed || session.destroyed) return;
+        // PING and its reply queue behind data on this same ordered stream. Give bulk
+        // traffic one extra interval per burst, but never wait beyond the probe limit.
+        const progress = transferred();
+        const age = Date.now() - pingStarted;
+        if (
+          progress - lastProgress >= BULK_TRANSFER_BYTES &&
+          age < MAX_PING_TIMEOUT_MS &&
+          timeout < MAX_PING_TIMEOUT_MS
+        ) {
+          lastProgress = progress;
+          graceUntil = pingStarted + Math.min(MAX_PING_TIMEOUT_MS, age + PING_TIMEOUT_MS);
+          armPingTimeout(graceUntil - pingStarted);
+          return;
+        }
         // Set the route preference before closing the session and waking callers.
         onSilence?.();
         session.destroy();
@@ -687,21 +646,38 @@ export function openHttp(
     if (session.closed || session.destroyed) return;
     pingStarted = Date.now();
     expiresAt = Infinity;
+    graceUntil = 0;
     armPingTimeout(pingTimeout());
+    const sentAt = transferred();
     session.ping((error, duration) => {
       clearTimeout(waiting);
       waiting = undefined;
-      if (!error) sample(duration);
+      if (!error) {
+        lastProgress = Math.max(lastProgress, sentAt);
+        sample(duration);
+      }
       schedule();
     });
   };
   liveness.set(session, {
     sample,
-    setActive(next) {
-      if (active === next) return;
-      active = next;
-      if (active && waiting) armPingTimeout(pingTimeout());
-      else if (active) schedule();
+    activity(opened) {
+      if (opened === null) {
+        active = false;
+        lastProgress = transferred();
+        graceUntil = 0;
+        return;
+      }
+      // Even with other streams still open, a response proves the peer read the bytes
+      // that preceded this request. Only newer traffic can still be delaying a PING.
+      const beforeRequest = transferred();
+      opened.once("response", () => {
+        lastProgress = Math.max(lastProgress, beforeRequest);
+      });
+      if (active) return;
+      active = true;
+      if (waiting) armPingTimeout(pingTimeout());
+      else schedule();
     },
     networkChanged() {
       elapsed = undefined;

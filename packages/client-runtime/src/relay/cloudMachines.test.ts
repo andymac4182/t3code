@@ -8,10 +8,14 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type M, mSource } from "gt-i18n";
 
+import { runAtomCommand, squashAtomCommandFailure } from "../state/runtime.ts";
 import {
+  cloudMachineAccountsAtom,
+  createCloudMachinesManager,
   createCloudMachineKeeper,
   followCloudMachines,
   mergeCloudMachines,
@@ -22,9 +26,13 @@ import {
   cloudMachineStatusText,
   parseCloudMachineRepository,
 } from "./cloudMachinesPresentation.ts";
-import { type CloudMachineQuestion, deleteCloudMachine } from "./cloudMachinesQuestions.ts";
+import {
+  type CloudMachineQuestion,
+  deleteCloudMachine,
+  pauseCloudMachine,
+} from "./cloudMachinesQuestions.ts";
 import * as ManagedRelay from "./managedRelay.ts";
-import { setManagedRelaySession } from "./managedRelayState.ts";
+import { removeManagedRelaySession, setManagedRelaySession } from "./managedRelayState.ts";
 
 const decodeTeam = Schema.decodeSync(CloudMachineTeam);
 
@@ -51,11 +59,12 @@ const signer = Layer.succeed(
 );
 
 /** A server that answers each machine call with the next of `answers`. */
-function serverOf(answers: ReadonlyArray<readonly [number, unknown]>) {
+function serverOf(answers: ReadonlyArray<readonly [number, unknown]>, relayUrl?: string) {
   const asked: string[] = [];
   const left = [...answers];
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
+    expect(url.origin).toBe(relayUrl ?? "https://relay.test");
     if (url.pathname === "/v1/client/dpop-token") {
       return Response.json({
         access_token: "access",
@@ -70,7 +79,11 @@ function serverOf(answers: ReadonlyArray<readonly [number, unknown]>) {
     return Response.json(body, { status });
   };
   const registry = AtomRegistry.make();
-  setManagedRelaySession(registry, { accountId: "a", readClerkToken: async () => "session" });
+  setManagedRelaySession(registry, {
+    accountId: "a",
+    readClerkToken: async () => "session",
+    ...(relayUrl === undefined ? {} : { relayUrl }),
+  });
   const relay = ManagedRelay.layer({ relayUrl: "https://relay.test", clientId: "t3-web" }).pipe(
     Layer.provide(signer),
     Layer.provide(FetchHttpClient.layer),
@@ -80,6 +93,29 @@ function serverOf(answers: ReadonlyArray<readonly [number, unknown]>) {
 }
 
 describe("cloud machines", () => {
+  it("lists custom machine providers alongside hosted sign-in and drops only the signed-out one", () => {
+    const { registry } = serverOf([]);
+    const first = "https://first.example.test";
+    const second = "https://second.example.test:8443";
+    try {
+      expect(registry.get(cloudMachineAccountsAtom)).toEqual([]);
+      for (const relayUrl of [first, second]) {
+        setManagedRelaySession(registry, {
+          accountId: relayUrl + "#sam",
+          relayUrl,
+          readClerkToken: async () => "opaque",
+        });
+      }
+      const work = { accountId: first + "#sam", server: "first.example.test" };
+      const home = { accountId: second + "#sam", server: "second.example.test:8443" };
+      expect(registry.get(cloudMachineAccountsAtom)).toEqual([work, home]);
+      removeManagedRelaySession(registry, first);
+      expect(registry.get(cloudMachineAccountsAtom)).toEqual([home]);
+    } finally {
+      registry.dispose();
+    }
+  });
+
   it.effect("follows the account's list, and catches up after the server was away", () => {
     const { asked, registry, relay } = serverOf([
       [200, { machines: [machine("1"), machine("2")], cursor: 5 }],
@@ -115,6 +151,83 @@ describe("cloud machines", () => {
     }).pipe(Effect.provide(relay));
   });
 
+  it.effect("paces a server that immediately returns an empty change list", () => {
+    const { asked, registry, relay } = serverOf([
+      [200, { machines: [machine("1")], cursor: 1 }],
+      [200, { machines: [], cursor: 1, reset: false }],
+      [200, { machines: [machine("2")], cursor: 2, reset: false }],
+    ]);
+    return Effect.gen(function* () {
+      const states = yield* followCloudMachines(registry, "a").pipe(
+        Stream.take(3),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("900 millis");
+      expect(asked).toEqual(["GET /v1/machines", "GET /v1/machines/changes?after=1"]);
+      yield* TestClock.adjust("100 millis");
+      const seen = yield* Fiber.join(states);
+      expect(seen.at(-1)?.machines?.map(({ id }) => id)).toEqual(["2", "1"]);
+    }).pipe(Effect.provide(relay));
+  });
+
+  it.each(["confirm", "cancel", "sign out"])(
+    "only confirms a busy pause on the account that issued the warning (%s)",
+    async (decision) => {
+      const issuer = "https://work.example.test";
+      const { asked, registry, relay } = serverOf(
+        [
+          [409, { error: "busy", message: "An agent is working" }],
+          [200, machine("1", "paused")],
+        ],
+        issuer,
+      );
+      const manager = createCloudMachinesManager(Atom.runtime(relay));
+      const questions: CloudMachineQuestion[] = [];
+      let otherReads = 0;
+      setManagedRelaySession(registry, {
+        accountId: "b",
+        relayUrl: "https://home.example.test",
+        readClerkToken: async () => {
+          otherReads++;
+          return "home";
+        },
+      });
+      try {
+        const result = await pauseCloudMachine({
+          attempt: async (change) => {
+            const answer = await runAtomCommand(
+              registry,
+              manager.pause,
+              { accountId: "a", machineId: "1", ...change },
+              { reportFailure: false },
+            );
+            return answer._tag === "Success"
+              ? { done: true }
+              : { done: false, error: squashAtomCommandFailure(answer) };
+          },
+          ask: async (question) => {
+            questions.push(question);
+            if (decision === "sign out") removeManagedRelaySession(registry, issuer);
+            return decision !== "cancel";
+          },
+        });
+        expect(questions).toEqual([{ kind: "pause-busy" }]);
+        const path = "POST /v1/machines/1/pause";
+        if (decision === "confirm") {
+          expect(result.outcome).toBe("done");
+          expect(asked).toEqual([path, path + "?confirm=busy"]);
+        } else {
+          expect(result.outcome).toBe(decision === "cancel" ? "kept" : "failed");
+          expect(asked).toEqual([path]);
+        }
+        expect(otherReads).toBe(0);
+      } finally {
+        registry.dispose();
+      }
+    },
+  );
+
   it.effect("says what would be lost", () => {
     const { registry, relay } = serverOf([
       [409, { error: "unsaved_work", message: "No", unsaved: 1, work: ["app: 1 file"] }],
@@ -128,33 +241,39 @@ describe("cloud machines", () => {
     }).pipe(Effect.provide(relay));
   });
 
-  it.effect("waits for the link of a machine that has only just joined", () => {
-    const environment = {
-      environmentId: "environment-1",
-      label: "Machine",
-      endpoint: {
-        httpBaseUrl: "https://machine.relay.test/",
-        wsBaseUrl: "wss://machine.relay.test/ws",
-        providerKind: "t3_relay",
-      },
-      linkedAt: "2026-12-26T00:00:00.000Z",
-    };
-    const { asked, registry, relay } = serverOf([
-      [200, { environments: [] }],
-      [200, { environments: [] }],
-      [200, { environments: [environment] }],
-    ]);
-    return Effect.gen(function* () {
-      const waiting = yield* waitForCloudMachineLink(
-        registry,
-        "a",
-        EnvironmentId.make("environment-1"),
-      ).pipe(Effect.forkChild);
-      yield* TestClock.adjust("2 seconds");
-      yield* Fiber.join(waiting);
-      expect(asked).toHaveLength(3);
-    }).pipe(Effect.provide(relay));
-  });
+  it.effect.each([undefined, "https://custom.example.test"])(
+    "waits for a machine to join and returns the same relay (%s)",
+    (relayUrl) => {
+      const environment = {
+        environmentId: "environment-1",
+        label: "Machine",
+        endpoint: {
+          httpBaseUrl: "https://machine.relay.test/",
+          wsBaseUrl: "wss://machine.relay.test/ws",
+          providerKind: "t3_relay",
+        },
+        linkedAt: "2026-12-26T00:00:00.000Z",
+      };
+      const { asked, registry, relay } = serverOf(
+        [
+          [200, { environments: [] }],
+          [200, { environments: [] }],
+          [200, { environments: [environment] }],
+        ],
+        relayUrl,
+      );
+      return Effect.gen(function* () {
+        const waiting = yield* waitForCloudMachineLink(
+          registry,
+          "a",
+          EnvironmentId.make("environment-1"),
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("2 seconds");
+        expect(yield* Fiber.join(waiting)).toEqual({ relayUrl });
+        expect(asked).toHaveLength(3);
+      }).pipe(Effect.provide(relay));
+    },
+  );
 
   it.effect("gives up on a machine that is never linked", () => {
     const { registry, relay } = serverOf(
@@ -293,21 +412,23 @@ describe("cloud machines", () => {
     expect(parseCloudMachineRepository(typed)).toBe(name);
   });
 
-  it("tells the server of someone's use of a machine once in ten minutes", () => {
+  it("keeps each account's machine awake independently, even for the same machine id", () => {
     let now = 0;
-    const told: Array<string> = [];
+    const told: Array<{ accountId: string; machineId: string }> = [];
     const used = createCloudMachineKeeper({
       now: () => now,
-      extend: async (machineId) => told.push(machineId),
+      extend: async (target) => told.push(target),
     });
-    used("one");
-    used("one");
-    used("two");
+    const work = { accountId: "work", machineId: "one" };
+    const home = { accountId: "home", machineId: "one" };
+    used(work);
+    used({ ...work });
+    used(home);
     now = 10 * 60_000 - 1;
-    used("one");
-    expect(told).toEqual(["one", "two"]);
+    used(work);
+    expect(told).toEqual([work, home]);
     now += 1;
-    used("one");
-    expect(told).toEqual(["one", "two", "one"]);
+    used(work);
+    expect(told).toEqual([work, home, work]);
   });
 });

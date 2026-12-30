@@ -4,8 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import * as Asn1js from "asn1js";
-import * as PkiJS from "pkijs";
+import { makeSealedCertificate } from "@t3tools/shared/sealedCertificate";
 import { lock } from "proper-lockfile";
 
 const INVITE_TTL_MS = 10 * 60_000;
@@ -15,7 +14,6 @@ const MAX_FIRST_BYTES = 256 * 1024;
 const MAX_STATE_BYTES = 256 * 1024;
 const PASS_LABEL = Buffer.from("agentuplink-sealed-pass-1\0");
 const PASS_KEY_LABEL = Buffer.from("agentuplink-sealed-pass-key-1\0");
-const SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const STORE_VERSION = 1;
@@ -103,71 +101,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const privatePem = (key: NodeCrypto.KeyObject): string =>
   key.export({ format: "pem", type: "pkcs8" }).toString();
 
-const pem = (label: string, bytes: ArrayBuffer): string => {
-  const encoded = Buffer.from(bytes).toString("base64");
-  const lines = encoded.match(/.{1,64}/g)?.join("\n") ?? "";
-  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----\n`;
-};
-
 const publicKeyDer = (key: NodeCrypto.KeyObject): Buffer =>
   NodeCrypto.createPublicKey(key).export({ type: "spki", format: "der" });
-
-async function selfSignedHostCertificate(key: NodeCrypto.KeyObject): Promise<string> {
-  const privateKeyDer = key.export({ type: "pkcs8", format: "der" });
-  const publicDer = publicKeyDer(key);
-  const webCrypto = globalThis.crypto;
-  const engine = new PkiJS.CryptoEngine({
-    name: "node",
-    crypto: webCrypto,
-  }) as unknown as NonNullable<ReturnType<typeof PkiJS.getCrypto>>;
-  const signingKey = await webCrypto.subtle.importKey(
-    "pkcs8",
-    Uint8Array.from(privateKeyDer).buffer,
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["sign"],
-  );
-  const publicKey = await webCrypto.subtle.importKey(
-    "spki",
-    Uint8Array.from(publicDer).buffer,
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["verify"],
-  );
-
-  const name = new PkiJS.RelativeDistinguishedNames({
-    typesAndValues: [
-      new PkiJS.AttributeTypeAndValue({
-        type: "2.5.4.3",
-        value: new Asn1js.Utf8String({ value: "T3 Code sealed host" }),
-      }),
-    ],
-  });
-  const certificate = new PkiJS.Certificate();
-  certificate.version = 2;
-  certificate.serialNumber = new Asn1js.Integer({ value: NodeCrypto.randomInt(1, 2 ** 31) });
-  certificate.issuer = name;
-  certificate.subject = name;
-  const now = new Date();
-  certificate.notBefore.value = new Date(now.getTime() - 5 * 60_000);
-  const expires = new Date(now);
-  expires.setUTCFullYear(expires.getUTCFullYear() + 10);
-  certificate.notAfter.value = expires;
-  certificate.extensions = [
-    new PkiJS.Extension({
-      extnID: "2.5.29.19",
-      critical: true,
-      extnValue: new PkiJS.BasicConstraints({ cA: false }).toSchema().toBER(false),
-    }),
-    new PkiJS.Extension({
-      extnID: "2.5.29.37",
-      extnValue: new PkiJS.ExtKeyUsage({ keyPurposes: [SERVER_AUTH] }).toSchema().toBER(false),
-    }),
-  ];
-  await certificate.subjectPublicKeyInfo.importKey(publicKey, engine);
-  await certificate.sign(signingKey, "SHA-256", engine);
-  return pem("CERTIFICATE", certificate.toSchema(true).toBER(false));
-}
 
 const isPrivateMode = (mode: number): boolean => (mode & 0o077) === 0;
 
@@ -201,7 +136,7 @@ export class SealedHostStore {
         const { privateKey } = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
         state.hostIdentity = {
           privateKey: privatePem(privateKey),
-          certificate: await selfSignedHostCertificate(privateKey),
+          certificate: await makeSealedCertificate(privateKey, "host"),
         };
         await this.#writeState(state);
       } else {

@@ -19,12 +19,18 @@ import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { type AtomCommandScheduler, createRuntimeCommand } from "../state/runtime.ts";
+import type { CloudMachineTarget } from "./discovery.ts";
 import { CloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import * as ManagedRelay from "./managedRelay.ts";
-import { type ManagedRelaySessionError, requireSessionForAccount } from "./managedRelayState.ts";
+import {
+  type ManagedRelaySessionError,
+  managedRelaySessionsAtom,
+  requireSessionForAccount,
+} from "./managedRelayState.ts";
 
 /** The server answers a wait for changes within 25 seconds. */
 const CHANGES_TIMEOUT_MS = 40_000;
+const MIN_EMPTY_POLL_MS = 1_000;
 /** Before a machine is deleted or paused, the server has it look for unsaved work. */
 const CHANGE_TIMEOUT_MS = 35_000;
 const OPTIONS_STALE_MS = 60_000;
@@ -112,12 +118,18 @@ export const followCloudMachines = (registry: AtomRegistry.AtomRegistry, account
       yield* Effect.sleep(Duration.seconds(Math.min(2 ** (failures - 1), LONGEST_RETRY_SECONDS)));
     }
     if (cursor === null) return yield* list;
-    const changes = yield* call(registry, accountId, {
+    const [elapsed, changes] = yield* call(registry, accountId, {
       method: "GET",
       path: `/v1/machines/changes?after=${cursor}`,
       schema: CloudMachineChanges,
       timeoutMs: CHANGES_TIMEOUT_MS,
-    });
+    }).pipe(Effect.timed);
+    // Some servers answer immediately even with nothing to report. Count time
+    // already spent waiting so a regular long poll never pays an extra delay.
+    if (changes.machines.length === 0 && (!changes.reset || changes.cursor === cursor)) {
+      const remaining = MIN_EMPTY_POLL_MS - Duration.toMillis(elapsed);
+      if (remaining > 0) yield* Effect.sleep(remaining);
+    }
     if (changes.reset) return yield* list;
     return {
       machines: mergeCloudMachines(state.machines ?? [], changes.machines),
@@ -161,16 +173,25 @@ export const waitForCloudMachineLink = Effect.fn("clientRuntime.cloudMachines.wa
     for (let check = 0; check < LINK_CHECKS; check++) {
       if (check > 0) yield* Effect.sleep(Duration.seconds(1));
       const linked = yield* relay.listEnvironments({ clerkToken });
-      if (linked.some((environment) => environment.environmentId === environmentId)) return;
+      if (linked.some((environment) => environment.environmentId === environmentId)) {
+        const current = yield* requireSessionForAccount(registry, accountId, "use-cloud-machines");
+        if (current.session !== session) break;
+        return { relayUrl: session.relayUrl };
+      }
     }
     return yield* new CloudMachinesRefusedError({ code: "not_linked_yet", work: [] });
   },
 );
 
-export interface CloudMachineTarget {
-  readonly accountId: string;
-  readonly machineId: string;
-}
+/** Hosted Connect does not serve the optional cloud machines API. */
+export const cloudMachineAccountsAtom = Atom.make((get) =>
+  get(managedRelaySessionsAtom).flatMap(({ accountId, relayUrl }) =>
+    relayUrl === undefined ? [] : [{ accountId, server: new URL(relayUrl).host }],
+  ),
+);
+
+const machineKey = ({ accountId, machineId }: CloudMachineTarget) =>
+  JSON.stringify([accountId, machineId]);
 
 export interface CloudMachineChange extends CloudMachineTarget {
   /** What the person was told, and wants all the same. */
@@ -246,7 +267,7 @@ export function createCloudMachinesManager<R, E>(
     createRuntimeCommand(runtime, {
       label: `cloud-machines:${action}`,
       ...(scheduler === undefined ? {} : { scheduler }),
-      concurrency: { mode: "serial", key: (input: CloudMachineChange) => input.machineId },
+      concurrency: { mode: "serial", key: machineKey },
       execute: change(action),
     });
   const optionsAtom = Atom.family((accountId: string) =>
@@ -358,7 +379,7 @@ export function createCloudMachinesManager<R, E>(
     answerSetup: createRuntimeCommand(runtime, {
       label: "cloud-machines:setup",
       ...(scheduler === undefined ? {} : { scheduler }),
-      concurrency: { mode: "serial", key: (input: CloudMachineSetupAnswer) => input.machineId },
+      concurrency: { mode: "serial", key: machineKey },
       execute: ({ accountId, machineId, ...payload }: CloudMachineSetupAnswer, registry) =>
         call(registry, accountId, {
           method: "POST",
@@ -380,14 +401,15 @@ export function createCloudMachinesManager<R, E>(
  * there. Tell this of every use, and it tells the server once in a while.
  */
 export function createCloudMachineKeeper(options: {
-  readonly extend: (machineId: string) => Promise<unknown>;
+  readonly extend: (target: CloudMachineTarget) => Promise<unknown>;
   readonly now: () => number;
-}): (machineId: string) => void {
+}): (target: CloudMachineTarget) => void {
   const told = new Map<string, number>();
-  return (machineId) => {
+  return (target) => {
+    const key = machineKey(target);
     const now = options.now();
-    if (now - (told.get(machineId) ?? Number.NEGATIVE_INFINITY) < CLOUD_MACHINE_EXTEND_MS) return;
-    told.set(machineId, now);
-    void options.extend(machineId);
+    if (now - (told.get(key) ?? Number.NEGATIVE_INFINITY) < CLOUD_MACHINE_EXTEND_MS) return;
+    told.set(key, now);
+    void options.extend(target);
   };
 }

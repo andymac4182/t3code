@@ -43,7 +43,7 @@ it("shows a ticket once, also after a restart, and the newest first", () => {
 it("takes only tickets from what a machine says", () => {
   expect(readTickets([ticket(1), 7, "short", `${ticket(2)}\r\n`, null])).toEqual([ticket(1)]);
   for (const nothing of [undefined, null, "x", {}]) expect(readTickets(nothing)).toEqual([]);
-  // The first 16 bytes, as agentuplink's `Invite::ticket` has them.
+  // An invitation ticket is the first 16 bytes of the decoded secret.
   const secret = Buffer.from(Array.from({ length: 32 }, (_, n) => n)).toString("base64url");
   expect(ticketOfLink(secret)).toBe("AAECAwQFBgcICQoLDA0ODw");
 });

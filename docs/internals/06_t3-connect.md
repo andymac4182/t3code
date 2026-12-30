@@ -84,9 +84,24 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
   An environment stays exposed to a broken Ed25519 key until a manifest retires that key, not
   from when the ML-DSA one is published. Never serve a manifest with only an ML-DSA key to builds
   that cannot verify it: they follow it and can then verify nothing.
-- **Connect sessions never renew on the host.** They last an hour and every new one is minted
-  through the relay, so unlinking or account changes cut a device off without the host learning
-  about them. A device that wants a route independent of the relay pairs directly instead: over its
+- **Connect sessions never renew on the host while the relay answers.** They last at most an hour and
+  every new one is minted through the relay, so unlinking or account changes cut a device off without
+  the host learning about them.
+- **During an outage the host checks what the relay would.**
+  [`ConnectRenewal`](../../apps/server/src/cloud/ConnectRenewal.ts) then issues the next session to a
+  device it knows, for up to a day after the relay last approved it. It needs all of these, and none
+  of them may be dropped:
+  - The relay doesn't answer this host either. A client's word for it is not enough.
+  - The host's tunnel is connected. Removing a machine from the account deletes its tunnel at once,
+    so this proves the link without the relay.
+  - The device's last session, with its DPoP key, not revoked.
+  - A live Clerk session token from the same sign-in that session came from, so a device that was
+    signed out can't use another device's.
+- **Hosts only ever see Clerk's plain session token, and only through the tunnel.** The token clients
+  send to the relay comes from a JWT template and acts for the account. The plain one has no
+  audience, so the relay refuses it. A direct route can be plain HTTP, so even for one of those the
+  client renews through the tunnel, which is always HTTPS and doesn't need the relay.
+- **Pairing directly needs no T3 Connect.** A device that wants a route independent of the relay pairs directly instead: over its
   Connect session it asks for a pairing code bound to that session's DPoP key (`bindToSessionKey`),
   so a code read off a plain-HTTP LAN is useless to anyone else, and redeems it on the found
   address. The result is an ordinary renewable pairing the host lists and revokes, and the client
@@ -127,6 +142,11 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
 
 ## Link, allocation, and tunnel lifetimes
 
+- A machine linked from the CLI links itself again on every start, so a removal has to outlast that.
+  The link request a restart sends says `renewOnly`, and the relay refuses it once the link is gone.
+  Only an explicit link command makes a new link.
+- `linkedAt` names one link: renewing keeps it, linking again after a removal changes it. A removal
+  carries the one the user saw, so a confirmation left open cannot take a newer link.
 - CLI authorization, desired exposure, and a running connector have separate lifetimes: linking can
   record intent while stopped, and logout revokes cloud credentials without uninstalling the
   background service.
@@ -151,8 +171,16 @@ The displayed code helps the user identify the machine. It grants no access. The
 the approval once, before the normal link operation. If that attempt fails, the user must approve
 a new request. This keeps a past approval from restoring a link after the user removes it.
 
-Postgres caches verified address digests across Worker isolates for listing requests. A removed
-address can briefly show a request, so approve and reject always check Clerk again.
+Once approved, a request belongs to the approving account, even if its address moves to another one:
+only that account can see it or take the approval back.
+
+Every open desktop window polls for requests, so an empty poll avoids Postgres. Cloudflare's cache
+holds verified address digests in front of Postgres and Clerk, and each Worker isolate briefly
+remembers which addresses and approvers have live requests. Until that memory expires, every poll on
+the isolate can miss a request made or approved through another one. Cloudflare's copy only decides
+whether to look further: before a list shows a pending request, the digests are read from Postgres,
+which account deletion clears. A removed address can still briefly show a pending request, so
+approve and reject always check Clerk again before deciding one.
 
 A rejection, cancellation or early expiry must not refund the network’s daily budget. The relay
 uses a recipient-specific HMAC of the IPv4 address or IPv6 /64 so it can count repeat requests
@@ -170,32 +198,30 @@ slots.
 
 ## Servers other than T3's
 
-A client can use a T3 Connect server the user names. That server signs people in itself, over OpenID
-Connect ([`connectServer.ts`](../../packages/client-runtime/src/relay/connectServer.ts)), and Clerk is
-not involved.
+The web, desktop and mobile apps can keep the hosted account and one sign-in per custom
+HTTPS origin. [The provider guide](../operations/02_connect-setup.md#implementing-a-custom-t3-connect-server)
+lists the OpenID Connect discovery fields, OAuth clients and callback URLs.
 
-- **One origin is everything.** The typed address is the relay URL, the OAuth issuer and the token
-  audience. Every endpoint must stay on it and no redirect is followed, so the host the user reads
-  before signing in is the only one that ever sees their tokens. The server's own name is not proof
-  of anything: show it beside the host, never in its place.
-- **The choice is settled at launch.** The relay client, Clerk and push registration all take their
-  server when they start, so changing server saves one record and reloads the app. The server and
-  its tokens are that one record, which is why a token can never be read for another server.
-- **An account ID includes its server.** Two servers can both know a `user_1`; without the origin in
-  the ID, moving between them would look like the same account and keep the other one's environments.
-- **Pushes need the app publisher's Apple and Firebase credentials**, so another server usually has
-  none and says so with `t3_connect.push_notifications` in its discovery document. The app then starts
-  no Live Activity, because only a push can update one. The widget still works: the app reads it a
-  snapshot whenever it opens.
-- **Only the user's typing changes the server.** No link, pairing code or environment can, because a
-  changed server is asked for every credential from then on.
-- **Windows and tabs share one sign-in.** A refresh token works once, so the web and desktop apps
-  refresh under a browser lock and first read what another window saved. A server change in one
-  window reloads the others.
-- **Each app gets its answer differently.** The phone has its own scheme, the web app a page at
-  `/connect/callback` (a T3 Code server answers `/oauth` itself), and the desktop app a loopback
-  listener, because the user's own browser signs in there. Only the desktop app and the phone keep
-  the tokens encrypted; a browser tab has `localStorage`, as with any site.
+- **Choose the origin before signing in.** The user types the server address or a managed mobile
+  policy supplies it. Show the host alongside the name supplied by discovery. The authorization,
+  token and revocation endpoints must use the issuer's origin.
+- **Keep accounts separate.** A custom account ID combines the origin and subject. Two servers can
+  both return the same subject. Each session supplies its own token reader. Renewal during a hosted
+  Connect outage needs a separate proof of that session and a previously approved host.
+- **Reconcile one listing per server.** An unavailable server leaves its environments in an unknown
+  state. Only a successful listing from their owner can withdraw them. A saved environment has one
+  owner even if a second server advertises the same ID. Sign-out removes the selected server's
+  routes and tokens while preserving other servers' routes.
+- **Refresh one record at a time.** Web and desktop windows use a Web Lock, reread the saved list
+  before writing, and notify other windows through a broadcast channel. Each window updates its
+  live sessions from the saved list. The browser stores the list in local storage and uses
+  tab-local session storage for pending sign-ins. Desktop and mobile use their native secure stores.
+- **Keep the callback on the initiating device.** The phone uses its own scheme, the web app
+  receives the answer at `/connect/callback`, and the desktop listens on a temporary loopback port.
+  A pairing link does not switch the account's issuer.
+- **Treat notifications as a separate capability.** Signing in does not grant access to the
+  publisher's Apple or Firebase credentials. See [sealed alerts](#sealed-alerts) for the optional
+  delivery protocol. Cloud machines are also optional and listed under the server that owns them.
 
 ## Sealed alerts
 
@@ -218,9 +244,13 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
   gets the address and tells each machine.
 - **The user's server names the relay** as `t3_connect.sealed_push_gateway` in its discovery document.
   The phone uses it only when it is the relay the app was built with, since no other can push to it.
-- **An address stands in for the push token.** The phone gets one from the relay for each server it
-  signs in to, and can cancel it. Holding it allows sealed alerts to that phone and nothing else.
-  The relay keeps only its hash, with the push token and no account.
+- **One account owns the phone's notification registration and Live Activity.** The mobile app uses
+  the hosted account when signed in, then the first active custom account. The user can still
+  connect to machines on every signed-in server. Only machines listed by the selected account
+  receive the phone's sealed alert address.
+- **An address stands in for the push token.** The phone obtains it from the app's relay and can
+  cancel it. A custom server without native push receives device metadata for the widget and no
+  platform push token. The relay keeps only the address hash, with the push token and no account.
 - **The machine decides what is worth an alert.** A phone sends `server.setSealedAlerts` its key,
   address and choices, and [`SealedAlerts.ts`](../../apps/server/src/relay/SealedAlerts.ts) follows
   the same thread states that activity publishing does, whether or not that is on. Several alerts due
@@ -238,12 +268,30 @@ machine -- sealed --> its T3 Connect server -- sealed --> T3's relay -- sealed -
 
 ## Sealed connections
 
-The desktop uses one pinned mutual TLS 1.3 protocol with the T3 Code host. A private-network listener takes the WebSocket directly. Hosted T3 Connect and custom relays forward the WebSocket to the host's HTTP listener, where the host handles the inner TLS. A custom relay must forward the upgrade and its `x-sealed-hello` request and response headers, then carry binary frames in both directions. The host owns the pairing keys and access policy. A relay connector does not need a sealed listener or access to the host keys. The desktop is the client that opens these sealed environments.
+The desktop and the T3 Code service establish mutual TLS 1.3 inside a binary WebSocket. The
+desktop checks the host key in the pairing link. The service registers the desktop key when it
+redeems the one-use invitation and checks the registration on subsequent connections.
 
-- **The pairing link pins the host.** Issue the link locally or through an already sealed session. A link can advertise both a private address and a relay hostname. Devices paired to the old connector-managed identity must pair again to pin the T3 Code host.
-- **The desktop can change carriers after pairing.** Every carrier authenticates the same device and pins the same host key. The saved environment accepts only the sealed gateway, including during reconnect.
-- **The host enforces `only` on both relay routes.** With `on`, ordinary HTTP and WebSocket connections remain available and new Connect devices need approval. With `only`, the host refuses ordinary connections and takes sealed ones through either carrier.
-- **Device removal applies to every carrier.** The host revokes the device key and closes its active sealed sessions. Revoke the separate T3 session under authorized clients if it also has ordinary access.
+| Route             | What carries the WebSocket                                                                                                                     |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Private network   | The desktop connects to the service's private listener. No connector or Connect account is required.                                           |
+| Hosted T3 Connect | Cloudflare terminates the outer HTTPS session and cloudflared forwards the upgrade to the service.                                             |
+| Custom T3 Connect | The provider forwards the upgrade, including the `x-sealed-hello` request and response headers, then carries binary frames in both directions. |
+
+The host owns the keys and access policy on every route. Pair again if an older pairing pinned
+a connector's key. The carriers see connection metadata, including addresses, timing and byte
+counts. HTTP requests, RPC messages and files travel inside the inner TLS session. There is no
+extra sealed body compression or compression negotiation.
+
+- Issue a pairing link locally or through an already sealed session. Include both a reachable
+  private address and a tunnel hostname for failover. The gateway checks the same pinned host and
+  device on each path. Losing a route can interrupt an active request. A reconnect does not establish
+  whether a previous write completed.
+- In `on` mode ordinary access remains available and new Connect devices need approval. In `only`
+  mode the service refuses ordinary HTTP and WebSocket requests. This disconnects clients without
+  sealed transport support. The gateway never changes a sealed pairing into a plain connection.
+- Removing a device revokes its key and closes its sealed sessions. Revoke any separate ordinary
+  T3 session under authorized clients as well.
 
 ## OAuth traps
 

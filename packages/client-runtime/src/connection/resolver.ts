@@ -48,7 +48,7 @@ import {
   appendOrchestrationProtocol,
   orchestrationProtocolCompatibilityError,
 } from "./compatibility.ts";
-import { credentialConnectionId, isSealedTarget } from "./routes.ts";
+import { credentialConnectionId, isSealedTarget, relayForTarget } from "./routes.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 export class ConnectionResolver extends Context.Service<
@@ -139,11 +139,9 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       });
     }
     if (profile.authorization === "t3-connect") {
-      const credId = credentialConnectionId(target.connectionId);
-      const relayUrl = credId.startsWith("relay:") ? credId.slice("relay:".length) : undefined;
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
-        ...(relayUrl !== undefined ? { relayUrl } : {}),
+        ...relayForTarget(target),
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
       });
       return { ...authorized, target } satisfies PreparedConnection;
