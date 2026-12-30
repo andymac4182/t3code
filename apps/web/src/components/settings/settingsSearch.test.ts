@@ -167,6 +167,8 @@ describe("searchSettings", () => {
       "review-guide-instructions",
       "source-control-writing-style",
       "t3-connect",
+      "cloud-machines",
+      "cloud-machines-team",
       "hold-webhooks-while-offline",
       "tailscale-https",
       "wsl-backend",
@@ -178,6 +180,25 @@ describe("searchSettings", () => {
       "fold-background-updates",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
+  });
+
+  it("offers machine settings for the connected servers, including an admin before team setup", () => {
+    const targets = (hasCloudMachines: boolean, canManageCloudMachines: boolean) =>
+      filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: false,
+        hasProviderSettingsEnvironment: false,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        hasCloudMachines,
+        canManageCloudMachines,
+      })
+        .map((item) => item.id)
+        .filter((id) => id.startsWith("cloud-machines"));
+    expect(targets(true, false)).toEqual(["cloud-machines"]);
+    expect(targets(false, true)).toEqual(["cloud-machines-team"]);
+    expect(targets(true, true)).toEqual(["cloud-machines", "cloud-machines-team"]);
   });
 
   it("finds keybinding commands by label, command id, and default key", () => {

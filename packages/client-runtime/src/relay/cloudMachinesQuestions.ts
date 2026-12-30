@@ -1,4 +1,5 @@
 import type { CloudMachine } from "@t3tools/contracts/cloudMachines";
+import { type M, msg } from "gt-i18n";
 
 import { isCloudMachinesRefusedError } from "./cloudMachinesError.ts";
 import type { CloudMachineChange } from "./cloudMachines.ts";
@@ -9,6 +10,60 @@ export type CloudMachineQuestion =
       readonly kind: "pause-busy" | "delete" | "delete-paused" | "delete-busy" | "delete-unchecked";
     }
   | { readonly kind: "delete-work"; readonly work: ReadonlyArray<string> };
+
+/** `lost` is for a list under the detail, in the machine's own words. */
+export function cloudMachineQuestionText(
+  question: CloudMachineQuestion,
+  name: string,
+  m: M,
+): { readonly title: string; readonly detail: string; readonly lost: ReadonlyArray<string> } {
+  switch (question.kind) {
+    case "pause-busy":
+      return {
+        title: m(msg`Pause ${{ name }} while an agent is working?`),
+        detail: m(msg("The agent stops where it is.")),
+        lost: [],
+      };
+    case "delete":
+      return {
+        title: m(msg`Delete ${{ name }}?`),
+        detail: m(
+          msg(
+            "Its T3 Code conversations are deleted with it. It is checked for unsaved work first.",
+          ),
+        ),
+        lost: [],
+      };
+    case "delete-paused":
+      return {
+        title: m(msg`Delete ${{ name }}?`),
+        detail: m(
+          msg(
+            "Nothing on it was unsaved when it was paused. If its branch has been deleted from the repository since, this machine has the only copy. Its T3 Code conversations are deleted with it.",
+          ),
+        ),
+        lost: [],
+      };
+    case "delete-busy":
+      return {
+        title: m(msg`Delete ${{ name }} while an agent is working?`),
+        detail: m(msg("The agent stops, and the machine is checked for unsaved work first.")),
+        lost: [],
+      };
+    case "delete-unchecked":
+      return {
+        title: m(msg`Delete ${{ name }} and whatever is on it?`),
+        detail: m(msg("It could not be checked for unsaved work, and nobody can bring that back.")),
+        lost: [],
+      };
+    case "delete-work":
+      return {
+        title: m(msg`Delete ${{ name }} and the work on it?`),
+        detail: m(msg("This work is saved nowhere else, and nobody can bring it back:")),
+        lost: question.work,
+      };
+  }
+}
 
 type Attempt = (
   change: Pick<CloudMachineChange, "confirmed" | "version">,

@@ -21,6 +21,9 @@ export const cloudMachineSizeValues = (
   inputs: ReadonlyArray<CloudMachineSizeInput>,
 ): CloudMachineSizeValues => Object.fromEntries(inputs.map(({ id, value }) => [id, value]));
 
+/** For a form that nobody looks at yet. */
+export const noCloudMachineSizeForm = () => () => {};
+
 /**
  * The inputs with which a provider lets one say how large a machine is. Only the server knows
  * what fits together, so it is asked after each change, and its newest answer counts.

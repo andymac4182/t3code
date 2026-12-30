@@ -7,6 +7,17 @@ import type {
 
 import { parseCloudMachineRepository } from "./cloudMachinesPresentation.ts";
 
+/** Names of companies and products, which no language changes. */
+const CLOUD_PROVIDERS: Readonly<Record<string, string>> = {
+  docker: "Docker",
+  vercel: "Vercel Sandbox",
+  e2b: "E2B",
+  daytona: "Daytona",
+  fly: "Fly",
+};
+
+export const cloudProviderName = (driver: string): string => CLOUD_PROVIDERS[driver] ?? driver;
+
 /** What an admin edits, as typed. An empty limit is none. */
 export interface CloudMachineSettingsDraft {
   readonly image: string;

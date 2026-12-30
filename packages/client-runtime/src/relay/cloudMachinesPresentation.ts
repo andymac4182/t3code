@@ -1,10 +1,32 @@
 import type {
+  AvailableCloudMachineOptions,
   CloudMachine,
+  CloudMachineSetup,
+  CloudMachineSize,
   CloudMachineSizeInput,
   CloudMachineSizing,
 } from "@t3tools/contracts/cloudMachines";
 import { formatUsd } from "@t3tools/shared/usageFormat";
 import { type M, msg } from "gt-i18n";
+
+/** `owner/name`, which is what people call a repository. */
+export const cloudMachineName = ({ repository }: Pick<CloudMachine, "repository">): string =>
+  repository.replace(/^[^/]+\//u, "");
+
+export type CloudMachineTone = "running" | "changing" | "paused" | "failed";
+
+export function cloudMachineTone({ state }: Pick<CloudMachine, "state">): CloudMachineTone {
+  switch (state) {
+    case "running":
+      return "running";
+    case "paused":
+      return "paused";
+    case "failed":
+      return "failed";
+    default:
+      return "changing";
+  }
+}
 
 const PAUSED_BECAUSE: Readonly<Record<string, string>> = {
   idle: msg("Paused, because nobody used it"),
@@ -66,6 +88,69 @@ export function cloudMachineStatusText(
   }
 }
 
+/** What became of the repository's setup, when a person may want to do something about it. */
+export function cloudMachineSetupProblem(
+  setup: CloudMachineSetup | undefined,
+  m: M,
+): string | null {
+  switch (setup?.state) {
+    case "failed": {
+      const { exitCode } = setup;
+      return m(
+        exitCode === undefined || exitCode === null
+          ? msg("The repository's setup was cut off")
+          : msg`The repository's setup ended with code ${{ code: exitCode }}`,
+      );
+    }
+    case "unsupported":
+      return m(msg("The repository's setup cannot run on this machine"));
+    default:
+      return null;
+  }
+}
+
+/** Branch, size and cost so far, apart from the status. A machine that costs nothing says nothing. */
+export function cloudMachineDetailText(
+  machine: Pick<CloudMachine, "branch" | "size" | "estimatedCostUsd">,
+  locale: string | undefined,
+  m: M,
+): string {
+  const cost = formatUsd(machine.estimatedCostUsd, locale);
+  return [
+    ...(machine.branch === undefined ? [] : [machine.branch]),
+    machine.size.name ?? cloudMachineHardwareText(machine.size, m),
+    ...(machine.estimatedCostUsd === 0 ? [] : [m(msg`about ${{ cost }} so far`)]),
+  ].join(" · ");
+}
+
+type Hardware = CloudMachineSizing["size"];
+
+/** What a size has. A disk that is as large as the provider makes it says nothing. */
+export function cloudMachineHardwareText({ cpus, memoryGb, diskGb }: Hardware, m: M): string {
+  return m(
+    diskGb === null
+      ? msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory`
+      : msg`${{ cpus }} CPU, ${{ memory: memoryGb }} GB memory, ${{ disk: diskGb }} GB disk`,
+  );
+}
+
+/** The same, and what it costs when it costs something. */
+export function cloudMachineSizeText(
+  {
+    estimatedUsdPerHour,
+    ...hardware
+  }: Omit<CloudMachineSize, "name" | "estimatedUsdPerHour"> & {
+    readonly estimatedUsdPerHour: number | null;
+  },
+  locale: string | undefined,
+  m: M,
+): string {
+  const size = cloudMachineHardwareText(hardware, m);
+  if (estimatedUsdPerHour === null || estimatedUsdPerHour === 0) return size;
+  const price = formatUsd(estimatedUsdPerHour, locale);
+  return m(msg`${{ size }}, about ${{ price }} an hour`);
+}
+
 const SIZE_INPUTS = {
   size: msg({ context: "how large a machine is" })`Size`,
   cpus: msg({ context: "how many processors a machine has" })`CPU`,
@@ -108,6 +193,15 @@ export function cloudMachineTooDear(
 }
 
 /** Whether a pattern of the admin's list stands for more than one repository. */
+const isPattern = (repository: string) => repository.endsWith("/*");
+
+/** The repositories to choose from, or null when the admin's list leaves the name to the person. */
+export function cloudMachineRepositories(
+  options: AvailableCloudMachineOptions,
+): ReadonlyArray<string> | null {
+  return options.repositories.some(isPattern) ? null : options.repositories;
+}
+
 /** Takes what people paste: a web address, an SSH address or `owner/name`. */
 export function parseCloudMachineRepository(value: string): string | null {
   const text = value

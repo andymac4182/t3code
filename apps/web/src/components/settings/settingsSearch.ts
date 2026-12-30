@@ -70,6 +70,7 @@ export interface SettingsSearchItem {
   readonly releaseChannelOnly?: boolean;
   readonly secretProvidersOnly?: boolean;
   readonly cloudOnly?: boolean;
+  readonly cloudMachinesOnly?: "available" | "admin";
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
@@ -91,6 +92,8 @@ export interface SettingsSearchItem {
 export interface SettingsSearchAvailability {
   readonly localEnvironmentDisabled?: boolean;
   readonly hasCloudPublicConfig: boolean;
+  readonly hasCloudMachines?: boolean;
+  readonly canManageCloudMachines?: boolean;
   readonly hasEnvironment: boolean;
   readonly hasProviderSettingsEnvironment: boolean;
   readonly canManageLocalBackend: boolean;
@@ -1790,6 +1793,22 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("add pair backend host code ssh config agent tunnel saved t3 connect")],
   },
   {
+    id: "cloud-machines",
+    cloudMachinesOnly: "available",
+    title: msg("Cloud machines"),
+    to: "/settings/connections",
+    searchTerms: [msg("start new remote sandbox vm container pause resume delete provider")],
+  },
+  {
+    id: "cloud-machines-team",
+    cloudMachinesOnly: "admin",
+    title: msg("Cloud machines for your team"),
+    to: "/settings/connections",
+    searchTerms: [
+      msg("admin cloud provider key size limit budget repositories github app anthropic"),
+    ],
+  },
+  {
     id: "load-balancing",
     title: msg("Load balancing"),
     to: "/settings/connections",
@@ -2216,6 +2235,8 @@ export function filterAvailableSettingsSearchItems(
   return items.filter(
     (item) =>
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
+      (item.cloudMachinesOnly !== "available" || availability.hasCloudMachines === true) &&
+      (item.cloudMachinesOnly !== "admin" || availability.canManageCloudMachines === true) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&

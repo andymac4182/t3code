@@ -4,7 +4,7 @@ import { msg } from "gt-i18n";
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
 
 /** The server was updated, and its settings are from before that. */
-const CLOUD_MACHINES_NEED_SAVING = msg(
+export const CLOUD_MACHINES_NEED_SAVING = msg(
   "Nobody can start a new cloud machine right now. An admin has to open Machines and limits in T3 Code's settings on a computer and press Save.",
 );
 
