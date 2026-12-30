@@ -333,7 +333,7 @@ const SIGN_IN_BEFORE = {
   "decide-host-request": msg("Sign in to T3 Connect before adding or rejecting a machine."),
 };
 
-function requireSessionForAccount(
+export function requireSessionForAccount(
   registry: AtomRegistry.AtomRegistry,
   accountId: string,
   action: keyof typeof SIGN_IN_BEFORE,

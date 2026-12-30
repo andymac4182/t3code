@@ -54,3 +54,5 @@ export class CloudMachinesRefusedError extends Schema.TaggedError<CloudMachinesR
     ];
   }
 }
+
+export const isCloudMachinesRefusedError = Schema.is(CloudMachinesRefusedError);
