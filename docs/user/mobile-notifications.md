@@ -17,4 +17,5 @@ Get push alerts, Live Activities, and home-screen widgets on iOS and Android whe
 ## Notes
 
 - Ordinary alerts are muted while the mobile app is in the foreground, though viewing a thread on another device does not silence your phone.
+- **Your own T3 Connect server**: Alerts, Live Activities and Android live updates arrive only if that server sends them. The app says so before you sign in. The iOS widget still refreshes when you open T3.
 - Force-stopping T3 Code in Android system Settings pauses push delivery until you reopen the app.

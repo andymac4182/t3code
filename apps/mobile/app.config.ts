@@ -17,6 +17,9 @@ const runtimeVersionPolicy =
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
 
 const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
+// Another paid team, which can sign everything ours can, push included.
+const ownTeamId = repoEnv.T3CODE_IOS_TEAM_ID?.trim();
+const ownTeamBundleIdentifier = repoEnv.T3CODE_IOS_BUNDLE_ID?.trim();
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
 // Compiled into the native project. Without a relay, Observe's native side could dispatch to
@@ -36,6 +39,22 @@ if (
   throw new Error(
     "T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as com.example.t3code when T3CODE_IOS_PERSONAL_TEAM=1.",
   );
+}
+
+if (ownTeamId || ownTeamBundleIdentifier) {
+  if (isIosPersonalTeamBuild) {
+    throw new Error("Use T3CODE_IOS_TEAM_ID or T3CODE_IOS_PERSONAL_TEAM, not both.");
+  }
+  if (!/^[A-Z0-9]{10}$/.test(ownTeamId ?? "")) {
+    throw new Error(
+      "T3CODE_IOS_TEAM_ID must be the 10-character team ID of a paid Apple Developer account when T3CODE_IOS_BUNDLE_ID is set.",
+    );
+  }
+  if (!IOS_BUNDLE_IDENTIFIER_PATTERN.test(ownTeamBundleIdentifier ?? "")) {
+    throw new Error(
+      "T3CODE_IOS_BUNDLE_ID must be a reverse-DNS identifier such as com.example.t3code when T3CODE_IOS_TEAM_ID is set.",
+    );
+  }
 }
 
 const DEVELOPMENT_ASSETS = {
@@ -116,7 +135,7 @@ const variant = VARIANT_CONFIG[APP_VARIANT];
 const HOSTED_APP_HOST = "app.t3.codes";
 const iosBundleIdentifier = isIosPersonalTeamBuild
   ? personalTeamBundleIdentifier!
-  : variant.iosBundleIdentifier;
+  : ownTeamBundleIdentifier || variant.iosBundleIdentifier;
 
 const dmSansFonts = {
   regular: "@expo-google-fonts/dm-sans/400Regular/DMSans_400Regular.ttf",
@@ -207,6 +226,14 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
   },
 ];
 
+const sealedAlertsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
+  "./plugins/withSealedAlertsExtension.cjs",
+  {
+    bundleIdentifier: `${iosBundleIdentifier}.sealed-alerts`,
+    group: `group.${iosBundleIdentifier}`,
+  },
+];
+
 const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
   "expo-sharing",
   {
@@ -261,7 +288,7 @@ const config: ExpoConfig = {
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
-    appleTeamId: "ARK85ZXQ4Z",
+    appleTeamId: ownTeamId || "ARK85ZXQ4Z",
     associatedDomains: [
       `applinks:${variant.relyingParty}`,
       `webcredentials:${variant.relyingParty}`,
@@ -479,6 +506,8 @@ const config: ExpoConfig = {
     ["expo-sensors", { motionPermission: false }],
     // Mods run in reverse order; expo-widgets must create and wipe the target before assets are added.
     ...(!isIosPersonalTeamBuild ? ["./plugins/withWidgetLogoAsset.cjs", widgetsPlugin] : []),
+    // Personal Teams cannot sign App Groups or extensions, and get no pushes to open.
+    ...(!isIosPersonalTeamBuild ? [sealedAlertsPlugin] : []),
     "./plugins/withAndroidNetworkSecurityConfig.cjs",
     "./plugins/withAndroidBaselineProfile.cjs",
     "./plugins/withAndroidOptionalHardwareFeatures.cjs",

@@ -93,6 +93,11 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
   };
 }
 
+/** The server the build came with, which also holds the credentials that push to this app. */
+export function buildRelayUrl(): string | null {
+  return resolveBuildConfig().relay.url;
+}
+
 /** Whether the build came with a server the user may use, so there is one to go back to. */
 function buildHasConnectServer(): boolean {
   if (managedConnectServerUrl !== undefined) return false;

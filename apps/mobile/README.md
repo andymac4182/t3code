@@ -105,6 +105,21 @@ T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID=com.example.t3code.dev \
 vp run ios:dev
 ```
 
+With a paid Apple Developer account of your own, give its team ID and a bundle identifier you
+control. The build keeps every capability, push notifications included:
+
+```bash
+T3CODE_IOS_TEAM_ID=ABCDE12345 \
+T3CODE_IOS_BUNDLE_ID=com.example.t3code \
+vp run ios:dev --device
+```
+
+Notifications then need a relay that holds an APNs key of the same team, with `APNS_BUNDLE_ID` set to
+that identifier, and `T3CODE_RELAY_URL` pointing at it when you build. A development build uses
+Apple's sandbox, so its relay needs `APNS_ENVIRONMENT=sandbox`. A preview or production build
+registers for Apple's production service, whose tokens only TestFlight, ad hoc and App Store builds
+get.
+
 Build and install a self-contained Release app that does not need Metro:
 
 ```bash
