@@ -11,7 +11,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { MarkedText } from "../errors/translatable.ts";
-import type { ConnectionRegistration } from "../connection/catalog.ts";
+import type {
+  ConnectionCatalogEntry,
+  ConnectionRegistration,
+  ConnectionRoute,
+} from "../connection/catalog.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
 import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import type { ShellCacheOrigin } from "./orchestrationCache.ts";
@@ -70,31 +74,69 @@ export class ConnectionTargetStore extends Context.Service<
   }
 >()("@t3tools/client-runtime/platform/persistence/ConnectionTargetStore") {}
 
+export type ServerRouteUpdate =
+  | { readonly label: string }
+  | {
+      readonly expected: ReadonlyArray<ConnectionRoute>;
+      readonly routes: ReadonlyArray<ConnectionRoute>;
+    };
+
 export class ConnectionRegistrationStore extends Context.Service<
   ConnectionRegistrationStore,
   {
+    /** Shared stores fence delayed listings and reconcile sign-out with other tabs' pairings. */
+    readonly shared?: {
+      readonly relayGeneration: Effect.Effect<number, ConnectionPersistenceError>;
+      readonly entry: (
+        environmentId: EnvironmentId,
+      ) => Effect.Effect<ConnectionCatalogEntry | undefined, ConnectionPersistenceError>;
+      readonly signOut: (
+        generation: number,
+        relayUrl?: string | null,
+      ) => Effect.Effect<
+        { readonly generation: number; readonly affected: ReadonlyArray<EnvironmentId> },
+        ConnectionPersistenceError
+      >;
+    };
     /**
-     * Records of routes missing from `routes` are dropped.
+     * Records of routes missing from `routes` are dropped. A shared store returns false if
+     * the expected routes or the sign-in that authorized this registration have changed.
      */
     readonly register: (
       registration: ConnectionRegistration,
       routes: ReadonlyArray<PersistedConnectionTarget>,
       sshTunnelClaim?: string,
-    ) => Effect.Effect<void, ConnectionPersistenceError>;
+      guard?: {
+        readonly expected: ReadonlyArray<ConnectionRoute>;
+        readonly adopt?: number;
+        readonly pairingGeneration?: number;
+      },
+    ) => Effect.Effect<void | boolean, ConnectionPersistenceError>;
     /**
      * `routes` must not be empty.
      */
     readonly setRoutes: (
       environmentId: EnvironmentId,
       routes: ReadonlyArray<PersistedConnectionTarget>,
+      guard?: { readonly expected: ReadonlyArray<ConnectionRoute>; readonly reorder?: boolean },
     ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** A discovery succeeds when saved here or already saved identically by another tab. */
+    readonly applyServerUpdate?: (
+      environmentId: EnvironmentId,
+      update: ServerRouteUpdate,
+    ) => Effect.Effect<boolean, ConnectionPersistenceError>;
     /**
      * `connectOnly` drops just the T3 Connect routes. It is decided on the stored routes, so one
      * that another tab saved stays. Without any left it is recorded in `listUnlisted` instead.
      */
     readonly remove: (
       environmentId: EnvironmentId,
-      options?: { readonly preservePin?: boolean; readonly connectOnly?: boolean },
+      options?: {
+        readonly preservePin?: boolean;
+        readonly connectOnly?: boolean;
+        readonly routeIds?: ReadonlyArray<string>;
+        readonly expected?: ReadonlyArray<ConnectionRoute>;
+      },
     ) => Effect.Effect<void, ConnectionPersistenceError>;
     readonly setEnabled: (
       environmentId: EnvironmentId,

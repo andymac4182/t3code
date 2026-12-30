@@ -35,6 +35,7 @@ export const CONNECTION_ROUTE_ICONS = {
   vpn: "lock",
   public: "globe",
   ssh: "terminal",
+  sealed: "lock",
 } as const satisfies Record<ConnectionRouteKind, string>;
 
 /** The route the live connection runs over, or null while there is none. */

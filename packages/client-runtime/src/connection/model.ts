@@ -100,6 +100,10 @@ export const ConnectionFailureCause = Schema.Literals([
   "tunnel_not_enabled",
   "approval_pending",
   "sign_in_missing",
+  "sealed_key_changed",
+  "sealed_not_approved",
+  "sealed_link_used",
+  "sealed_unreachable",
 ]);
 export type ConnectionFailureCause = typeof ConnectionFailureCause.Type;
 
@@ -169,14 +173,21 @@ export type PreparedHttpAuthorization =
 export interface DirectDpopConnection {
   /** The credential store key. */
   readonly connectionId: string;
+  /** A new pairing can reuse the same store key and address. */
+  readonly registrationId?: string;
   readonly httpBaseUrl: string;
+  /** A named machine can be linked again with the same connection ID and a different key. */
+  readonly sealedMachineKey?: string;
 }
 
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  /** The transport endpoint, which can be a temporary loopback gateway. */
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
+  /** The sealed machine's address for matching browser URLs, never an endpoint to dial. */
+  readonly sealedAddress?: string;
   readonly socketHeaders?: Readonly<Record<string, string>>;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
   readonly target: ConnectionTarget;

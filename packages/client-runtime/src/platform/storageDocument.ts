@@ -5,11 +5,16 @@ import * as Schema from "effect/Schema";
 
 import {
   type ConnectionRegistration,
+  type ConnectionRoute,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
-import { connectionRouteId, RELAY_ROUTE_ID, routesAfterRemoving } from "../connection/routes.ts";
+import {
+  connectionRouteId,
+  routesAfterRemoving,
+  routesAfterSignOut,
+} from "../connection/routes.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -31,6 +36,10 @@ export const ConnectionCatalogDocument = Schema.Struct({
   profiles: Schema.Array(ConnectionProfile),
   credentials: Schema.Array(StoredConnectionCredential),
   remoteDpopTokens: Schema.Array(TokenStore.RemoteDpopAccessToken),
+  // A token saved and then evicted while a LAN mint is pending leaves an empty slot again.
+  remoteDpopEvictions: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ environmentId: EnvironmentId, generation: Schema.Number })),
+  ),
   // Pull request routing grants. The field name predates the rename and stays, so older and
   // newer clients sharing this document keep reading and revoking the same grants.
   githubRoutingPermissions: Schema.optionalKey(Schema.Array(StoredPullRequestRoutingPermission)),
@@ -42,6 +51,12 @@ export const ConnectionCatalogDocument = Schema.Struct({
   // Environments the T3 Connect account stopped listing. Their data stays for when it lists them
   // again, and goes with a sign-out.
   unlistedEnvironmentIds: Schema.optionalKey(Schema.Array(EnvironmentId)),
+  // Records in either list without a custom server belong to hosted Connect.
+  removedRelayServers: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ environmentId: EnvironmentId, relayUrl: Schema.String })),
+  ),
+  // A sign-out in another tab cancels listings started before it, even for an empty catalog.
+  relayGeneration: Schema.optionalKey(Schema.Number),
   pinnedEnvironmentIds: Schema.Array(EnvironmentId).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed([])),
   ),
@@ -88,7 +103,23 @@ function connectionIdOf(target: ConnectionTarget): string | null {
 }
 
 function routeKey(target: ConnectionTarget): string {
-  return connectionIdOf(target) ?? target._tag;
+  return connectionRouteId(target);
+}
+
+export function remoteDpopGeneration(document: ConnectionCatalogDocument, id: EnvironmentId) {
+  return document.remoteDpopEvictions?.find((item) => item.environmentId === id)?.generation ?? 0;
+}
+
+function evictRemoteDpopToken(document: ConnectionCatalogDocument, id: EnvironmentId) {
+  return {
+    ...document,
+    remoteDpopTokens: document.remoteDpopTokens.filter((token) => token.environmentId !== id),
+    remoteDpopEvictions: replaceCatalogValue(
+      document.remoteDpopEvictions ?? [],
+      (value) => value.environmentId,
+      { environmentId: id, generation: remoteDpopGeneration(document, id) + 1 },
+    ),
+  };
 }
 
 function removeRouteMetadata(
@@ -96,15 +127,11 @@ function removeRouteMetadata(
   removed: ReadonlyArray<ConnectionTarget>,
 ): ConnectionCatalogDocument {
   const connectionIds = new Set(removed.flatMap((target) => connectionIdOf(target) ?? []));
-  const relayRemoved = removed.some((target) => target._tag === "RelayConnectionTarget");
-  const environmentIds = new Set(removed.map((target) => target.environmentId));
+  const relay = removed.find((target) => target._tag === "RelayConnectionTarget");
   return {
-    ...document,
+    ...(relay ? evictRemoteDpopToken(document, relay.environmentId) : document),
     profiles: document.profiles.filter((value) => !connectionIds.has(value.connectionId)),
     credentials: document.credentials.filter((value) => !connectionIds.has(value.connectionId)),
-    remoteDpopTokens: relayRemoved
-      ? document.remoteDpopTokens.filter((value) => !environmentIds.has(value.environmentId))
-      : document.remoteDpopTokens,
   };
 }
 
@@ -113,6 +140,17 @@ export function catalogRoutes(
   environmentId: EnvironmentId,
 ): ReadonlyArray<PersistedConnectionTarget> {
   return document.targets.filter((target) => target.environmentId === environmentId);
+}
+
+function savedRoutes(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ReadonlyArray<ConnectionRoute> {
+  const byId = new Map(document.profiles.map((profile) => [profile.connectionId, profile]));
+  return catalogRoutes(document, environmentId).map((target) => {
+    const id = connectionIdOf(target);
+    return { target, profile: Option.fromUndefinedOr(id === null ? undefined : byId.get(id)) };
+  });
 }
 
 /**
@@ -163,6 +201,12 @@ export function registerConnectionInCatalog(
     if (ids?.includes(environmentId)) next[key] = ids.filter((id) => id !== environmentId);
   }
 
+  if (routed.removedRelayServers !== undefined) {
+    next.removedRelayServers = routed.removedRelayServers.filter(
+      (item) => item.environmentId !== environmentId,
+    );
+  }
+
   switch (registration._tag) {
     case "RelayConnectionRegistration":
       return next;
@@ -187,14 +231,17 @@ export function registerConnectionInCatalog(
 export function routesWithoutConnect(
   targets: ReadonlyArray<PersistedConnectionTarget>,
   profileOf: (connectionId: string) => ConnectionProfile | undefined,
+  routeIds?: ReadonlyArray<string>,
 ): ReadonlyArray<PersistedConnectionTarget> {
-  const kept = routesAfterRemoving(
-    targets.map((target) => ({
-      target,
-      profile: Option.fromUndefinedOr(profileOf(routeKey(target))),
-    })),
-    RELAY_ROUTE_ID,
-  );
+  let kept: ReadonlyArray<ConnectionRoute> = targets.map((target) => ({
+    target,
+    profile: Option.fromUndefinedOr(profileOf(routeKey(target))),
+  }));
+  for (const target of targets) {
+    if (target._tag !== "RelayConnectionTarget") continue;
+    const id = connectionRouteId(target);
+    if (routeIds === undefined || routeIds.includes(id)) kept = routesAfterRemoving(kept, id);
+  }
   return targets.filter((target) => kept.some((route) => route.target === target));
 }
 
@@ -202,11 +249,36 @@ export function routesWithoutConnect(
 export function removeConnectionFromCatalog(
   document: ConnectionCatalogDocument,
   environmentId: EnvironmentId,
-  options?: { readonly preservePin?: boolean; readonly connectOnly?: boolean },
+  options?: {
+    readonly preservePin?: boolean;
+    readonly connectOnly?: boolean;
+    readonly routeIds?: ReadonlyArray<string>;
+  },
 ): ConnectionCatalogDocument {
+  const routes = savedRoutes(document, environmentId);
+  const relay = routes.find(({ target }) => target._tag === "RelayConnectionTarget")?.target;
+  const paired = routes.flatMap(({ profile }) => {
+    const value = Option.getOrNull(profile);
+    return value?._tag === "BearerConnectionProfile" && value.pairedRelayUrl !== undefined
+      ? [value.pairedRelayUrl]
+      : [];
+  });
+  const relayUrl = relay?._tag === "RelayConnectionTarget" ? relay.relayUrl : paired[0];
+  const owner =
+    relayUrl === undefined
+      ? {}
+      : {
+          removedRelayServers: replaceCatalogValue(
+            document.removedRelayServers ?? [],
+            (item) => item.environmentId,
+            { environmentId, relayUrl },
+          ),
+        };
   if (options?.connectOnly === true) {
-    const kept = routesWithoutConnect(catalogRoutes(document, environmentId), (connectionId) =>
-      document.profiles.find((profile) => profile.connectionId === connectionId),
+    const kept = routesWithoutConnect(
+      catalogRoutes(document, environmentId),
+      (connectionId) => document.profiles.find((profile) => profile.connectionId === connectionId),
+      options.routeIds,
     );
     const next = setRoutesInCatalog(document, environmentId, kept);
     if (kept.length > 0) return next;
@@ -214,6 +286,7 @@ export function removeConnectionFromCatalog(
     return {
       // Added again it is a new machine, neither switched off nor pinned.
       ...setConnectionPinnedInCatalog(switchedOn, environmentId, false),
+      ...owner,
       unlistedEnvironmentIds: [
         ...(next.unlistedEnvironmentIds ?? []).filter((id) => id !== environmentId),
         environmentId,
@@ -223,6 +296,7 @@ export function removeConnectionFromCatalog(
   const next = setRoutesInCatalog(document, environmentId, []);
   return {
     ...next,
+    ...owner,
     removedEnvironmentIds: [
       ...(next.removedEnvironmentIds ?? []).filter((id) => id !== environmentId),
       environmentId,
@@ -267,11 +341,72 @@ export function setConnectionEnabledInCatalog(
   };
 }
 
+function removedFromRelay(document: ConnectionCatalogDocument, relayUrl?: string | null) {
+  const owners = new Map(
+    document.removedRelayServers?.map(({ environmentId, relayUrl }) => [environmentId, relayUrl]),
+  );
+  return (id: EnvironmentId) => relayUrl === undefined || (owners.get(id) ?? null) === relayUrl;
+}
+
+export function unlistedConnectionsInCatalog(
+  document: ConnectionCatalogDocument,
+  relayUrl?: string | null,
+) {
+  return (document.unlistedEnvironmentIds ?? []).filter(removedFromRelay(document, relayUrl));
+}
+
 export function forgetRemovedConnectionsInCatalog(
   document: ConnectionCatalogDocument,
+  relayUrl?: string | null,
 ): ConnectionCatalogDocument {
-  const { removedEnvironmentIds: _removed, unlistedEnvironmentIds: _unlisted, ...rest } = document;
-  return rest;
+  const { removedEnvironmentIds, unlistedEnvironmentIds, removedRelayServers, ...rest } = document;
+  if (relayUrl === undefined) return rest;
+  const matches = removedFromRelay(document, relayUrl);
+  const removed = removedEnvironmentIds?.filter((id) => !matches(id));
+  const unlisted = unlistedEnvironmentIds?.filter((id) => !matches(id));
+  const servers = removedRelayServers?.filter((item) => item.relayUrl !== relayUrl);
+  return {
+    ...rest,
+    ...(removed?.length ? { removedEnvironmentIds: removed } : {}),
+    ...(unlisted?.length ? { unlistedEnvironmentIds: unlisted } : {}),
+    ...(servers?.length ? { removedRelayServers: servers } : {}),
+  };
+}
+
+export function signOutOfCatalog(document: ConnectionCatalogDocument, relayUrl?: string | null) {
+  let next = document;
+  const affected: Array<EnvironmentId> = [];
+  const candidates = new Set<EnvironmentId>();
+  for (const target of document.targets) {
+    if (target._tag === "RelayConnectionTarget") candidates.add(target.environmentId);
+  }
+  for (const profile of document.profiles) {
+    if (profile._tag === "BearerConnectionProfile" && profile.pairedOver === "t3-connect") {
+      candidates.add(profile.environmentId);
+    }
+  }
+  for (const id of candidates) {
+    const saved = savedRoutes(document, id);
+    const remaining = routesAfterSignOut(saved, relayUrl);
+    if (remaining.length === saved.length) continue;
+    affected.push(id);
+    next =
+      remaining.length === 0
+        ? removeConnectionFromCatalog(next, id)
+        : setRoutesInCatalog(
+            next,
+            id,
+            remaining.map(({ target }) => target as PersistedConnectionTarget),
+          );
+  }
+  return {
+    affected,
+    catalog: {
+      ...forgetRemovedConnectionsInCatalog(next, relayUrl),
+      relayGeneration: (document.relayGeneration ?? 0) + 1,
+      remoteDpopEvictions: [],
+    },
+  };
 }
 
 export function setConnectionPinnedInCatalog(
@@ -339,7 +474,9 @@ export function putRemoteDpopTokenInCatalog(
 ): ConnectionCatalogDocument {
   const registered = document.targets.some(
     (target) =>
-      target._tag === "RelayConnectionTarget" && target.environmentId === token.environmentId,
+      target._tag === "RelayConnectionTarget" &&
+      target.environmentId === token.environmentId &&
+      target.relayUrl === token.relayUrl,
   );
   if (!registered) {
     return document;

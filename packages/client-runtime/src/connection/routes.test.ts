@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SealedMachine } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import { mSource } from "gt-i18n";
@@ -13,6 +14,8 @@ import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
   canEditRouteAddress,
+  connectionHostname,
+  connectionPrivacyText,
   connectionRouteId,
   connectionRouteKind,
   connectionRouteLabelText,
@@ -23,6 +26,10 @@ import {
   isDirectUploadConnection,
   routeKeepsItsHost,
   routesAfterRemoving,
+  routesAfterSignOut,
+  relayForTarget,
+  savedSealedAddress,
+  sealedConnectionId,
   sendsTokenInClear,
   upsertRoute,
   usableRoutes,
@@ -30,7 +37,7 @@ import {
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 
-function direct(id: string, httpBaseUrl: string): ConnectionRoute {
+function direct(id: string, httpBaseUrl: string, sealed?: SealedMachine): ConnectionRoute {
   return {
     target: new BearerConnectionTarget({
       environmentId: ENVIRONMENT_ID,
@@ -44,6 +51,7 @@ function direct(id: string, httpBaseUrl: string): ConnectionRoute {
         label: "Desk",
         httpBaseUrl,
         wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+        ...(sealed === undefined ? {} : { sealed }),
       }),
     ),
   };
@@ -85,6 +93,56 @@ describe("connection routes", () => {
     expect(routeKeepsItsHost(LAN)).toBe(false);
     expect(routeKeepsItsHost(direct("http", "http://desk.example.com/"))).toBe(false);
     expect(routeKeepsItsHost(RELAY)).toBe(false);
+  });
+
+  it("calls only a connection that ends on the machine encrypted to it", () => {
+    const sealed = direct("sealed:environment-1:desk", "https://desk.sealed.invalid/");
+    expect(
+      [sealed, RELAY, PUBLIC, LAN, TAILNET].map((route) => connectionPrivacyText(route)),
+    ).toEqual([
+      "Encrypted to the machine",
+      "T3 Connect can read it",
+      "Encrypted to this address only",
+      "Not encrypted",
+      null,
+    ]);
+  });
+
+  it("binds routing trust to the sealed machine, independent of its direct addresses", () => {
+    const trust = (machine: SealedMachine) =>
+      pullRequestRoutingConnectionKey({
+        ...direct(
+          sealedConnectionId(ENVIRONMENT_ID, machine),
+          "https://direct.sealed.invalid/",
+          machine,
+        ),
+        enabled: true,
+      });
+    const machine = { hostname: "", key: "a".repeat(43), direct: ["192.168.1.10:7443"] };
+    const original = trust(machine);
+    expect(original).not.toBeNull();
+    expect(trust({ ...machine, direct: ["192.168.1.20:7443"] })).toBe(original);
+    expect(trust({ ...machine, key: "b".repeat(43) })).not.toBe(original);
+  });
+
+  it("uses the sealed catalog address only while the prepared connection is missing", () => {
+    const machine = { hostname: "", key: "a".repeat(43), direct: ["[fd00::1]:7443"] };
+    const saved = savedSealedAddress({
+      ...direct(
+        sealedConnectionId(ENVIRONMENT_ID, machine),
+        "https://direct.sealed.invalid/",
+        machine,
+      ),
+      enabled: true,
+    });
+    const httpBaseUrl = "http://127.0.0.1:43101/";
+    expect(connectionHostname(null, saved)).toBe("[fd00::1]");
+    expect(connectionHostname({ httpBaseUrl, sealedAddress: "192.168.1.25:7443" }, saved)).toBe(
+      "192.168.1.25",
+    );
+    expect(connectionHostname({ httpBaseUrl }, saved)).toBe("127.0.0.1");
+    expect(savedSealedAddress({ ...LAN, enabled: true })).toBeUndefined();
+    expect(savedSealedAddress(undefined)).toBeUndefined();
   });
 
   it("takes large uploads on direct loopback, LAN and Tailscale routes", () => {
@@ -164,6 +222,46 @@ describe("learned routes", () => {
       authorization: "t3-connect",
       wsBaseUrl: "ws://192.168.1.10:3773/",
     });
+  });
+
+  it("keeps the issuing server through a LAN move and a different server signing out", () => {
+    const relayUrl = "https://connect.example.test";
+    const custom = {
+      target: new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: "Desk", relayUrl }),
+      profile: Option.none(),
+    };
+    const first = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, [custom, RELAY]),
+      activeRoute: custom,
+      reported: [{ httpBaseUrl: "http://192.168.1.10:3773/" }],
+      allowInsecure: true,
+    })!;
+    expect(relayForTarget(first[0]!.target)).toEqual({ relayUrl });
+    const moved = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, first),
+      activeRoute: first[0]!,
+      reported: [{ httpBaseUrl: "http://10.0.0.42:3773/" }],
+      allowInsecure: true,
+    })!;
+    expect(relayForTarget(moved[0]!.target)).toEqual({ relayUrl });
+    expect(routesAfterSignOut(moved, null)).toEqual([moved[0], custom]);
+    expect(routesAfterSignOut(moved, relayUrl)).toEqual([RELAY]);
+    expect(routesAfterSignOut(moved)).toEqual([]);
+  });
+
+  it("relearns an unscoped address from a custom server before trying it", () => {
+    const relayUrl = "https://connect.example.test";
+    const custom = {
+      target: new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: "Desk", relayUrl }),
+      profile: Option.none(),
+    };
+    const report = { reported: [{ httpBaseUrl: "http://192.168.0.1:3773/" }], allowInsecure: true };
+    const legacy = mergeLearnedRoutes({ entry: relayOnly, activeRoute: RELAY, ...report })![0]!;
+    const entry = entryWithRoutes(relayOnly, [legacy, custom]);
+    expect(usableRoutes(entry)).toEqual([custom]);
+    const fresh = mergeLearnedRoutes({ entry, activeRoute: custom, ...report })!;
+    expect(fresh).toHaveLength(2);
+    expect(relayForTarget(fresh[0]!.target)).toEqual({ relayUrl });
   });
 
   it("replaces a learned LAN address when the server reports a new one", () => {

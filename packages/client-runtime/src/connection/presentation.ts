@@ -1,5 +1,6 @@
 import type { ServerConfig } from "@t3tools/contracts/server";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import { sealedMachineAddress } from "@t3tools/shared/remote";
 import * as Option from "effect/Option";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -241,7 +242,9 @@ export function connectionCatalogDisplayUrl(entry: ConnectionCatalogEntry): stri
       return null;
     case "BearerConnectionTarget":
       return Option.isSome(entry.profile) && entry.profile.value._tag === "BearerConnectionProfile"
-        ? entry.profile.value.httpBaseUrl
+        ? entry.profile.value.sealed === undefined
+          ? entry.profile.value.httpBaseUrl
+          : sealedMachineAddress(entry.profile.value.sealed)
         : null;
     case "SshConnectionTarget":
       return Option.isSome(entry.profile) && entry.profile.value._tag === "SshConnectionProfile"

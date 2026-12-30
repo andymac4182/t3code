@@ -12,6 +12,7 @@ export class RemoteDpopAccessToken extends Schema.Class<RemoteDpopAccessToken>(
 )({
   environmentId: EnvironmentId,
   accountId: Schema.optionalKey(Schema.String),
+  relayUrl: Schema.optionalKey(Schema.String),
   label: Schema.String,
   endpoint: RelayManagedEndpoint,
   accessToken: Schema.String,
@@ -26,7 +27,23 @@ export class RemoteDpopAccessTokenStore extends Context.Service<
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<RemoteDpopAccessToken>, ConnectionAttemptError>;
     readonly put: (token: RemoteDpopAccessToken) => Effect.Effect<void, ConnectionAttemptError>;
+    /** Only on a LAN cache miss. The save belongs to the relay state observed before exchange. */
+    readonly prepareLanMint?: (environmentId: EnvironmentId) => Effect.Effect<
+      {
+        readonly current: Option.Option<RemoteDpopAccessToken>;
+        readonly save: (
+          token: RemoteDpopAccessToken,
+        ) => Effect.Effect<boolean, ConnectionAttemptError>;
+      },
+      ConnectionAttemptError
+    >;
     readonly remove: (environmentId: EnvironmentId) => Effect.Effect<void, ConnectionAttemptError>;
+    /** Compare and mutate atomically across clients. On mismatch the next read sees the replacement. */
+    readonly rejectIfCurrent?: (
+      environmentId: EnvironmentId,
+      rejectedAccessToken: string,
+      action: "expire" | "remove",
+    ) => Effect.Effect<boolean, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/authorization/tokenStore/RemoteDpopAccessTokenStore") {}
 
