@@ -1440,6 +1440,11 @@ export function createServerEnvironmentAtoms<R, E>(
     tag: WS_METHODS.serverGetDatabaseStorage,
     idleTtlMs: 0,
   });
+  const setSealedAlerts = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:server:set-sealed-alerts",
+    tag: WS_METHODS.serverSetSealedAlerts,
+    concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+  });
   const reclaimDatabaseSpace = createEnvironmentRpcCommand(runtime, {
     label: "environment-data:server:reclaim-database-space",
     tag: WS_METHODS.serverReclaimDatabaseSpace,
@@ -1595,6 +1600,7 @@ export function createServerEnvironmentAtoms<R, E>(
     databaseStorage,
     databaseCompactionRecommendations,
     reclaimDatabaseSpace,
+    setSealedAlerts,
     storageCleanupReport: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:storage-cleanup-report",
       tag: WS_METHODS.serverGetStorageCleanupReport,
