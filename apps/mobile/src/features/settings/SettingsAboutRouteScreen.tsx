@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { storeReviewUrl } from "@t3tools/client-runtime/app-store";
-import { T, useGT } from "gt-react-native";
+import { resolveMarkedText } from "@t3tools/client-runtime/errors";
+import { managedConfigProblem } from "@t3tools/client-runtime/managed-app-config";
+import { connectServerHost } from "@t3tools/client-runtime/relay";
+import { T, useGT, useMessages } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import * as Application from "expo-application";
@@ -12,6 +15,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { launchManagedAppConfig } from "../../lib/managedAppConfig";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useDeadlinePassed } from "../../lib/clock";
 import { openStorePage, storePlatform, storeUpdateAtom } from "../app-store/storeUpdate";
@@ -38,9 +42,68 @@ export function SettingsAboutRouteScreen() {
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
+        <ManagedAppSection />
         <AppSettingsSection />
       </ScrollView>
     </SettingsScreen>
+  );
+}
+
+/** What the organization set, so an administrator can check it on the device. */
+function ManagedAppSection() {
+  const gt = useGT();
+  const m = useMessages();
+  const state = launchManagedAppConfig;
+  if (state.status === "none") return null;
+  const { organization, supportUrl } = state.status === "active" ? state.config : state;
+  return (
+    <SettingsSection
+      title={
+        organization === null
+          ? gt`Managed by your organization`
+          : gt`Managed by ${{ organization }}`
+      }
+    >
+      <View className="gap-2 p-4">
+        {state.status === "invalid" ? (
+          <Text className="text-sm text-danger-foreground">
+            {resolveMarkedText(managedConfigProblem(state), m)}
+          </Text>
+        ) : (
+          <>
+            {state.config.connectServerUrl === null ? null : (
+              <Text className="text-sm text-foreground-muted">
+                {gt`${{ product: "T3 Connect" }} server: ${{ host: connectServerHost({ url: state.config.connectServerUrl }) }}`}
+              </Text>
+            )}
+            <Text className="text-sm text-foreground-muted">
+              {state.config.allowPairing
+                ? gt`Direct pairing is allowed.`
+                : gt`Direct pairing is turned off.`}
+            </Text>
+            {state.config.connectServerUrl === null ? null : (
+              <Text className="text-sm text-foreground-muted">
+                {state.config.enrollmentToken === null
+                  ? gt`No device token.`
+                  : gt`A device token is set.`}
+              </Text>
+            )}
+            {state.ignored.length === 0 ? null : (
+              <Text className="text-sm text-danger-foreground">
+                {gt`Not known to this version: ${{ settings: state.ignored.join(", ") }}`}
+              </Text>
+            )}
+          </>
+        )}
+      </View>
+      {supportUrl === null ? null : (
+        <SettingsRow
+          icon="questionmark.circle.fill"
+          label={gt`Get help from your organization`}
+          onPress={() => void tryOpenExternalUrl(supportUrl)}
+        />
+      )}
+    </SettingsSection>
   );
 }
 

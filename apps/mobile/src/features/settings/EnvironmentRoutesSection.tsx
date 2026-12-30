@@ -24,6 +24,7 @@ import { HoldDragRow } from "../../components/ui/HoldDragRow";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListRow } from "../../components/ui/ListRow";
 import { environmentCatalog } from "../../connection/catalog";
+import { launchPairingDenial } from "../../lib/managedAppConfig";
 import { cn } from "../../lib/cn";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -145,7 +146,9 @@ export function EnvironmentRoutesSection(props: {
           </HoldDragRow>
         );
       })}
-      <ListActionRow icon="plus" label={gt`Add route`} onPress={props.onAdd} />
+      {launchPairingDenial === null ? (
+        <ListActionRow icon="plus" label={gt`Add route`} onPress={props.onAdd} />
+      ) : null}
     </SettingsSection>
   );
 }

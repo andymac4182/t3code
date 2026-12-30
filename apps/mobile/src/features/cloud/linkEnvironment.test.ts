@@ -32,6 +32,9 @@ vi.mock("expo-constants", () => ({
   },
 }));
 
+vi.mock("../../lib/managedAppConfig", () => ({ managedConnectServerUrl: undefined }));
+vi.mock("./connectServerRecord", () => ({ launchConnectServerRecords: [] }));
+
 vi.mock("expo-device", () => ({
   deviceType: 1,
   DeviceType: {

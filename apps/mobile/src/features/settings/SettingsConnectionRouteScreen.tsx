@@ -38,6 +38,7 @@ import { ListInputRow } from "../../components/ui/ListInputRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { environmentCatalog } from "../../connection/catalog";
+import { launchPairingDenial } from "../../lib/managedAppConfig";
 import { pairRouteDirectly } from "../../connection/onboarding";
 import { environmentPresentations } from "../../state/presentation";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -119,6 +120,7 @@ function Route(props: {
   };
   // A code is minted over the live session, on a host that can bind it to this device.
   const canPair =
+    launchPairingDenial === null &&
     isRelayLearnedRoute(route) &&
     access.route !== null &&
     signsInThroughConnect(access.route) &&

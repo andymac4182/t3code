@@ -3,6 +3,9 @@ import { relayClerkTokenOptions } from "@t3tools/shared/relayAuth";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
+import { managedConnectServerUrl } from "../../lib/managedAppConfig";
+import { launchConnectServerRecords } from "./connectServerRecord";
+
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
   "CloudPublicConfigMissingError",
   {
@@ -28,6 +31,8 @@ export interface CloudPublicConfig {
     readonly tracesToken: string | null;
   };
 }
+
+const NO_CLERK = { publishableKey: null, jwtTemplate: null };
 
 type UntrustedSection<T> = {
   readonly [Key in keyof T]?: unknown;
@@ -56,7 +61,7 @@ function normalizeSecureUrl(value: unknown): string | null {
   }
 }
 
-export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
+function resolveBuildConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   return {
     clerk: {
       publishableKey: trimNonEmpty(extra?.clerk?.publishableKey),
@@ -73,9 +78,30 @@ export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig
   } satisfies CloudPublicConfig;
 }
 
-export function hasCloudPublicConfig(): boolean {
-  const config = resolveCloudPublicConfig();
+/** The build's own hosted config (unless MDM locks the device to a single organization server). */
+export function resolveCloudPublicConfig(): CloudPublicConfig {
+  const buildConfig = resolveBuildConfig();
+  if (managedConnectServerUrl === undefined) {
+    return buildHasConnectServer() ? buildConfig : { ...buildConfig, clerk: NO_CLERK };
+  }
+  return {
+    clerk: NO_CLERK,
+    relay: {
+      url: launchConnectServerRecords === "unreadable" ? null : managedConnectServerUrl,
+    },
+    observability: { tracesUrl: null, tracesDataset: null, tracesToken: null },
+  };
+}
+
+/** Whether the build came with a server the user may use, so there is one to go back to. */
+function buildHasConnectServer(): boolean {
+  if (managedConnectServerUrl !== undefined) return false;
+  const config = resolveBuildConfig();
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
+}
+
+export function hasCloudPublicConfig(): boolean {
+  return launchConnectServerRecords !== "unreadable" && buildHasConnectServer();
 }
 
 type Configured<T> = {

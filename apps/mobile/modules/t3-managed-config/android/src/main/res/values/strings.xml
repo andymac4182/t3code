@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shown to administrators in a device management console, never in the app. -->
+<resources>
+  <string name="t3_managed_organization_title" translatable="false">Organization</string>
+  <string name="t3_managed_organization_description" translatable="false">Your organization\'s name, shown in the app. Required when any other setting is used.</string>
+  <string name="t3_managed_support_url_title" translatable="false">Support address</string>
+  <string name="t3_managed_support_url_description" translatable="false">An https address where people can get help.</string>
+  <string name="t3_managed_connect_server_url_title" translatable="false">T3 Connect server</string>
+  <string name="t3_managed_connect_server_url_description" translatable="false">The https address of your T3 Connect server. People can then use no other server.</string>
+  <string name="t3_managed_allow_pairing_title" translatable="false">Allow direct pairing</string>
+  <string name="t3_managed_allow_pairing_description" translatable="false">Turn off to reach machines only through T3 Connect. Machines that were paired directly stop connecting.</string>
+  <string name="t3_managed_enrollment_token_title" translatable="false">Device token</string>
+  <string name="t3_managed_enrollment_token_description" translatable="false">A one-time token from your T3 Connect server. Use a different one for each device.</string>
+</resources>

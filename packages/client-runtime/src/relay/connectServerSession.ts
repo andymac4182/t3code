@@ -248,7 +248,7 @@ export function encodeConnectServerRecords(
 }
 
 /** Change one server without reordering the other saved accounts. */
-function updateConnectServerRecord(
+export function updateConnectServerRecord(
   records: ReadonlyArray<ConnectServerRecord>,
   url: string,
   record: ConnectServerRecord | null,

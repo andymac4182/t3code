@@ -161,7 +161,7 @@ export function managedPairingDenial(state: ManagedAppConfigState): MarkedText |
   }
 }
 
-const managedConfigProblem = (
+export const managedConfigProblem = (
   state: Extract<ManagedAppConfigState, { readonly status: "invalid" }>,
 ): MarkedText => [
   msg("The settings your organization sent to this app are not valid. Contact your administrator."),
