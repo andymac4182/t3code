@@ -22,6 +22,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
 import * as EnvironmentSupervisor from "../src/connection/supervisor.ts";
 
 import {
@@ -293,6 +294,72 @@ describe("Spec: Command Permissions and Scope Enforcement", () => {
       );
     },
   );
+
+  it.effect("checks permissions across a slow sealed handoff and refuses missing grants", () => {
+    const origin = "http://127.0.0.1:5123";
+    const desk = Commands.host("sealed-grants", {
+      aliasOrigins: [origin],
+      dpopEnabled: true,
+      capabilities: {
+        repositoryIdentity: true,
+        connectionProbe: true,
+        accessTokenRenewal: true,
+        sessionKeyPairing: true,
+      },
+    });
+    return Story.make({ name: "sealed-permission-recovery", hosts: [desk] })(
+      Story.Onboarding.configureSealed({
+        httpBaseUrl: origin + "/",
+        wsBaseUrl: "ws://127.0.0.1:5123/",
+      }),
+      Story.Onboarding.pairSealed(desk, { anew: true }),
+      Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+      Story.do("lose a session read, then wait for the replacement route", (state) =>
+        Effect.gen(function* () {
+          const sessions = Context.get(
+            state.runtimeContext(),
+            EnvironmentSessions.EnvironmentSessions,
+          );
+          const host = state.host(desk);
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          let reads = 0;
+          host.setHttpHandler("/api/auth/session", () =>
+            Effect.gen(function* () {
+              reads += 1;
+              if (reads === 1) return new Response(null, { status: 502 });
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return Response.json({
+                authenticated: true,
+                auth: host.serverConfig.auth,
+                sessionMethod: "bearer-access-token",
+                role: "owner",
+                scopes: [AuthOrchestrationReadScope],
+              });
+            }),
+          );
+          const allowed = yield* sessions
+            .authorize(desk.environmentId, WS_METHODS.serverRefreshProviders)
+            .pipe(Effect.exit, Effect.forkChild);
+          const first = yield* Effect.raceFirst(
+            Deferred.await(started).pipe(Effect.as("retry")),
+            Fiber.await(allowed).pipe(Effect.as("finished")),
+          );
+          expect(first).toBe("retry");
+          yield* TestClock.adjust("12 seconds");
+          yield* Deferred.succeed(release, undefined);
+          expect(Exit.isSuccess(yield* Fiber.join(allowed))).toBe(true);
+          expect(reads).toBe(2);
+          const refused = yield* Effect.exit(
+            sessions.authorize(desk.environmentId, WS_METHODS.serverReclaimDatabaseSpace),
+          );
+          expect(Exit.isFailure(refused)).toBe(true);
+          expect(reads).toBe(2);
+        }),
+      ),
+    );
+  });
 
   it.effect(
     "single-flights concurrent EnvironmentSessions.authorize calls and invalidates cache on credential rotation",

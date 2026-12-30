@@ -767,8 +767,8 @@ export function pendingRouteOrder(
 }
 
 /** Whether a T3 Connect sign-out removes the whole environment. */
-export function removedWithRelay(entry: ConnectionCatalogEntry): boolean {
-  return routesAfterSignOut(connectionRoutes(entry)).length === 0;
+export function removedWithRelay(entry: ConnectionCatalogEntry, relayUrl?: string | null): boolean {
+  return routesAfterSignOut(connectionRoutes(entry), relayUrl).length === 0;
 }
 
 export function sshTargetKey(target: DesktopSshEnvironmentTarget): string {

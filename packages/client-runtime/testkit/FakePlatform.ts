@@ -144,6 +144,9 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
   const disabledEnvs = new Set<EnvironmentId>();
   const removedEnvs = new Set<EnvironmentId>();
   const unlistedEnvs = new Set<EnvironmentId>();
+  const removedRelays = new Map<EnvironmentId, string>();
+  const fromRelay = (relayUrl?: string | null) => (id: EnvironmentId) =>
+    relayUrl === undefined || (removedRelays.get(id) ?? null) === relayUrl;
   const pinnedEnvs = new Set<EnvironmentId>();
   const lastConnectedRoutes = new Map<EnvironmentId, string>();
   const lastConnectedRouteWaiters = new Set<() => void>();
@@ -220,7 +223,8 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
           }),
           listDisabled: Effect.sync(() => Array.from(disabledEnvs)),
           listRemoved: Effect.sync(() => Array.from(removedEnvs)),
-          listUnlisted: Effect.sync(() => Array.from(unlistedEnvs)),
+          listUnlisted: (relayUrl) =>
+            Effect.sync(() => Array.from(unlistedEnvs).filter(fromRelay(relayUrl))),
           listPinned: Effect.sync(() => Array.from(pinnedEnvs)),
           listLastConnectedRoutes: Effect.sync(
             () => new Map<EnvironmentId, string>(lastConnectedRoutes),
@@ -257,6 +261,7 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
               targetsByEnv.set(environmentId, [...routes]);
               removedEnvs.delete(environmentId);
               unlistedEnvs.delete(environmentId);
+              removedRelays.delete(environmentId);
               if ("profile" in registration && registration.profile !== undefined) {
                 profiles.set(registration.profile.connectionId, registration.profile);
               }
@@ -310,7 +315,11 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
             const prevRoutes = targetsByEnv.get(environmentId) ?? [];
             const kept =
               options?.connectOnly === true
-                ? routesWithoutConnect(prevRoutes, (connectionId) => profiles.get(connectionId))
+                ? routesWithoutConnect(
+                    prevRoutes,
+                    (connectionId) => profiles.get(connectionId),
+                    options.routeIds,
+                  )
                 : [];
             for (const prev of prevRoutes) {
               if (kept.includes(prev)) continue;
@@ -331,6 +340,8 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
             if (options?.preservePin !== true) {
               pinnedEnvs.delete(environmentId);
             }
+            const relay = prevRoutes.find((target) => target._tag === "RelayConnectionTarget");
+            if (relay?.relayUrl !== undefined) removedRelays.set(environmentId, relay.relayUrl);
             (options?.connectOnly === true ? unlistedEnvs : removedEnvs).add(environmentId);
           }),
           setEnabled: (environmentId, enabled) =>
@@ -338,10 +349,14 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
               if (enabled) disabledEnvs.delete(environmentId);
               else disabledEnvs.add(environmentId);
             }),
-          forgetRemoved: Effect.sync(() => {
-            removedEnvs.clear();
-            unlistedEnvs.clear();
-          }),
+          forgetRemoved: (relayUrl) =>
+            Effect.sync(() => {
+              for (const id of [...removedEnvs, ...unlistedEnvs].filter(fromRelay(relayUrl))) {
+                removedEnvs.delete(id);
+                unlistedEnvs.delete(id);
+                removedRelays.delete(id);
+              }
+            }),
           setPinned: (environmentId, pinned) =>
             Effect.sync(() => {
               if (pinned) pinnedEnvs.add(environmentId);

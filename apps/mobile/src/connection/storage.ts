@@ -3,6 +3,7 @@ import {
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   forgetRemovedConnectionsInCatalog,
+  unlistedConnectionsInCatalog,
   removeConnectionFromCatalog,
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
@@ -69,9 +70,11 @@ export const layer = Layer.effectContext(
         Effect.map((document) => document.removedEnvironmentIds ?? []),
         Effect.mapError((error) => targetPersistenceError("list-targets", error)),
       ),
-      listUnlisted: catalog.read.pipe(
-        Effect.map((document) => document.unlistedEnvironmentIds ?? []),
-        Effect.mapError((error) => targetPersistenceError("list-targets", error)),
+      listUnlisted: Effect.fn("Persistence.ConnectionTargetStore.listUnlisted")((relayUrl) =>
+        catalog.read.pipe(
+          Effect.map((document) => unlistedConnectionsInCatalog(document, relayUrl)),
+          Effect.mapError((error) => targetPersistenceError("list-targets", error)),
+        ),
       ),
       listPinned: catalog.read.pipe(
         Effect.map((document) => document.pinnedEnvironmentIds),
@@ -111,9 +114,12 @@ export const layer = Layer.effectContext(
               Effect.mapError((error) => targetPersistenceError("set-connection-enabled", error)),
             ),
       ),
-      forgetRemoved: catalog
-        .update(forgetRemovedConnectionsInCatalog)
-        .pipe(Effect.mapError((error) => targetPersistenceError("remove-connection", error))),
+      forgetRemoved: Effect.fn("Persistence.ConnectionRegistrationStore.forgetRemoved")(
+        (relayUrl) =>
+          catalog
+            .update((document) => forgetRemovedConnectionsInCatalog(document, relayUrl))
+            .pipe(Effect.mapError((error) => targetPersistenceError("remove-connection", error))),
+      ),
       setPinned: Effect.fn("Persistence.ConnectionRegistrationStore.setPinned")(
         (environmentId, pinned) =>
           catalog

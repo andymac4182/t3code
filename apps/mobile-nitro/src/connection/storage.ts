@@ -15,6 +15,7 @@ import {
   registerConnectionInCatalog,
   removeCatalogValue,
   forgetRemovedConnectionsInCatalog,
+  unlistedConnectionsInCatalog,
   removeConnectionFromCatalog,
   replaceCatalogValue,
   setConnectionEnabledInCatalog,
@@ -149,9 +150,11 @@ export const layer = Layer.effectContext(
         Effect.map((document) => document.removedEnvironmentIds ?? []),
         Effect.mapError(targetError("list-targets")),
       ),
-      listUnlisted: catalog.read.pipe(
-        Effect.map((document) => document.unlistedEnvironmentIds ?? []),
-        Effect.mapError(targetError("list-targets")),
+      listUnlisted: Effect.fn("Persistence.ConnectionTargetStore.listUnlisted")((relayUrl) =>
+        catalog.read.pipe(
+          Effect.map((document) => unlistedConnectionsInCatalog(document, relayUrl)),
+          Effect.mapError(targetError("list-targets")),
+        ),
       ),
       listPinned: catalog.read.pipe(
         Effect.map((document) => document.pinnedEnvironmentIds),
@@ -209,14 +212,20 @@ export const layer = Layer.effectContext(
             .update((document) => setConnectionEnabledInCatalog(document, environmentId, enabled))
             .pipe(Effect.mapError(targetError("set-connection-enabled"))),
       ),
-      forgetRemoved: catalog
-        .update((document) => ({
-          ...forgetRemovedConnectionsInCatalog(document),
-          outboxPairings: (document.outboxPairings ?? []).filter(
-            (pair) => !document.unlistedEnvironmentIds?.includes(pair.environmentId),
-          ),
-        }))
-        .pipe(Effect.mapError(targetError("remove-connection"))),
+      forgetRemoved: Effect.fn("Persistence.ConnectionRegistrationStore.forgetRemoved")(
+        (relayUrl) =>
+          catalog
+            .update((document) => {
+              const forgotten = new Set(unlistedConnectionsInCatalog(document, relayUrl));
+              return {
+                ...forgetRemovedConnectionsInCatalog(document, relayUrl),
+                outboxPairings: (document.outboxPairings ?? []).filter(
+                  (pair) => !forgotten.has(pair.environmentId),
+                ),
+              };
+            })
+            .pipe(Effect.mapError(targetError("remove-connection"))),
+      ),
       setPinned: Effect.fn("Persistence.ConnectionRegistrationStore.setPinned")(
         (environmentId, pinned) =>
           catalog

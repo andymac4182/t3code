@@ -275,6 +275,9 @@ export const sealedMachineAddress = (machine: SealedPairingLink["machine"]): str
 export const buildSealedPairingLink = (invite: string, pairingCode: string): string =>
   `${invite.trim()}#${new URLSearchParams([[PAIRING_TOKEN_PARAM, pairingCode]])}`;
 
+export const isSealedPairingLink = (value: string): boolean =>
+  value.trim().toLowerCase().startsWith("agentuplink-sealed-");
+
 export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;
   readonly host?: string;

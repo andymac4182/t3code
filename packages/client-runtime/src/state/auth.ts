@@ -7,6 +7,7 @@ import type {
   AuthCreatePairingCredentialInput,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
+  RemoveSealedDeviceInput,
 } from "@t3tools/contracts/auth";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
@@ -21,7 +22,11 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { ManagedRelayDpopSigner } from "../relay/managedRelay.ts";
 import { subscribe } from "../rpc/client.ts";
 import { executeConnectedEnvironmentHttpRequest } from "./environmentHttpAuth.ts";
-import { createEnvironmentCommand, createEnvironmentSubscriptionAtomFamily } from "./runtime.ts";
+import {
+  createEnvironmentCommand,
+  createEnvironmentQueryAtomFamily,
+  createEnvironmentSubscriptionAtomFamily,
+} from "./runtime.ts";
 
 const ACCESS_REQUEST_TIMEOUT_MS = 8_000;
 
@@ -186,6 +191,39 @@ export function createAuthEnvironmentAtoms<R, E>(
           url: (urls) => urls.revokeConnectDevice(),
           timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
           request: ({ client, headers }) => client.revokeConnectDevice({ headers, payload: input }),
+        }),
+    }),
+    createSealedLink: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-create-sealed-link",
+      execute: (_input: {}) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.createSealedLink(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) => client.createSealedLink({ headers }),
+        }),
+    }),
+    sealedDevices: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:auth-sealed-devices",
+      execute: (_input: null) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "GET",
+          url: (urls) => urls.sealedDevices(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) => client.sealedDevices({ headers }),
+        }),
+    }),
+    removeSealedDevice: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-remove-sealed-device",
+      execute: (input: RemoveSealedDeviceInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.removeSealedDevice(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) => client.removeSealedDevice({ headers, payload: input }),
         }),
     }),
     accessChanges: createEnvironmentSubscriptionAtomFamily(runtime, {

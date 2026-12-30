@@ -1,6 +1,22 @@
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
-import { describe, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SealedMachine } from "@t3tools/contracts/ipc";
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
+import * as Layer from "effect/Layer";
 
+import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+  BearerConnectionRegistration,
+} from "../src/connection/catalog.ts";
+import { BearerConnectionTarget } from "../src/connection/model.ts";
+import { sealedConnectionId } from "../src/connection/routes.ts";
+import type { MarkedText } from "../src/errors/translatable.ts";
+import { ClientCapabilities, Persistence } from "../src/platform/index.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Auth, Connection, Onboarding } = Story;
@@ -209,6 +225,53 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
       ...expectFallback(),
     );
   });
+
+  it.effect(
+    "uses only T3 Connect once the organization forbids direct pairing, also for saved machines",
+    () => {
+      let denial: MarkedText | null = null;
+      const paired = Story.Host.define("env-managed-paired", {
+        label: "Paired Mac",
+        httpBaseUrl: "https://paired.example.test",
+        dpopEnabled: true,
+      });
+      const connected = Story.Host.define("env-managed-relay", {
+        label: "Connect Studio",
+        httpBaseUrl: "https://connect.example.test",
+        dpopEnabled: true,
+      });
+      const unpaired = Story.Host.define("env-managed-new", {
+        label: "New Mac",
+        httpBaseUrl: "https://new.example.test",
+        dpopEnabled: true,
+      });
+
+      return Story.make({
+        name: "managed-app-forbids-direct-pairing",
+        initialCloudAccount: { accountId: "account-1" },
+        hosts: [paired, connected, unpaired],
+        extraLayer: Layer.sync(ClientCapabilities.DirectPairingDenial, () => denial),
+      })(
+        Story.Relay.linkHost(connected, { httpBaseUrl: "https://connect.example.test" }),
+        Story.Client.registerRelay(connected),
+        Story.Client.pair(paired, { pairingCode: "init-code" }),
+        Story.Client.awaitConnected(paired, { minGeneration: 1 }),
+
+        {
+          label: "the organization forbids direct pairing",
+          run: () => Effect.sync(() => void (denial = ["Not allowed."])),
+        },
+        Story.Client.restart(),
+        Story.Client.awaitConnected(connected, { minGeneration: 1 }),
+        Story.Client.awaitPhase(paired, "blocked"),
+        Onboarding.expectPairBlocked(unpaired, {
+          pairingCode: "unused-code",
+          reason: "permission",
+          expectZeroTokenExchanges: true,
+        }),
+      );
+    },
+  );
 
   it.effect(
     "rolls back mismatched SSH provision and connects after 4-minute slow prepare rotating bearer token",
@@ -494,4 +557,319 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
       );
     },
   );
+
+  it.effect(
+    "retires an admitted sealed link on identity, route, code and persistence failures",
+    () => {
+      const desk = Story.Host.define("desk", {
+        label: "Desk",
+        httpBaseUrl: "https://desk.example.test",
+        aliasOrigins: ["http://127.0.0.1:5123"],
+        dpopEnabled: true,
+        capabilities: { repositoryIdentity: true, connectionProbe: true, accessTokenRenewal: true },
+      });
+      const machine = { hostname: "desk.example.test", key: "k".repeat(43) };
+      const pairingUrl = `agentuplink-sealed-0://${machine.hostname}/${machine.key}.${"s".repeat(43)}#token=code`;
+      return Story.make({ name: "abandon-sealed-link", hosts: [desk] })(
+        Story.Client.pair(desk, { pairingCode: "ordinary" }),
+        Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+        Onboarding.configureSealed({
+          httpBaseUrl: "http://127.0.0.1:5123/",
+          wsBaseUrl: "ws://127.0.0.1:5123/",
+        }),
+        Story.do(
+          "reject an unknown route and a mismatched environment before spending the code",
+          (state) =>
+            Effect.gen(function* () {
+              const onboarding = state.onboarding();
+              expect((yield* Effect.flip(onboarding.registerPairing({ pairingUrl })))._tag).toBe(
+                "ConnectionBlockedError",
+              );
+              yield* Effect.flip(
+                onboarding.registerPairing({
+                  pairingUrl,
+                  expectedEnvironmentId: EnvironmentId.make("other"),
+                }),
+              );
+              expect(state.platform.sealed.closed).toEqual([machine, machine]);
+            }),
+        ),
+        Story.do(
+          "abandon the listener after a failed code, canceled exchange or failed save",
+          (state) =>
+            Effect.gen(function* () {
+              const host = state.host(desk);
+              const pair = state
+                .onboarding()
+                .registerPairing({ pairingUrl, expectedEnvironmentId: desk.environmentId });
+              host.setTokenExchangeBehavior({ status: 401, once: true });
+              expect((yield* Effect.flip(pair))._tag).toBe("ConnectionBlockedError");
+              const gate = yield* Deferred.make<void>();
+              const requests = yield* Queue.unbounded<number>();
+              host.setTokenExchangeBehavior({ gate, requests });
+              const pending = yield* pair.pipe(Effect.forkChild);
+              yield* Queue.take(requests);
+              yield* Fiber.interrupt(pending);
+              yield* Deferred.succeed(gate, undefined);
+              host.setTokenExchangeBehavior(null);
+              const failed = new Persistence.ConnectionPersistenceError({
+                operation: "register-connection",
+                message: "write failed",
+              });
+              state.storage.beforeRegister = () => Effect.fail(failed);
+              expect(yield* Effect.flip(pair)).toBe(failed);
+              state.storage.beforeRegister = undefined;
+              expect(state.platform.sealed.closed).toEqual([
+                machine,
+                machine,
+                machine,
+                machine,
+                machine,
+              ]);
+              expect(
+                state.storage.credentials.has(sealedConnectionId(desk.environmentId, machine)),
+              ).toBe(false);
+            }),
+        ),
+        Connection.expectEntry(desk, { enabled: true }),
+      );
+    },
+  );
+
+  it.effect("closes only the sealed machines retired by a relink or route removal", () => {
+    const desk = Story.Host.define("env-relink", {
+      label: "Desk",
+      httpBaseUrl: "http://127.0.0.1:5123",
+    });
+    const registration = (sealed: SealedMachine) => {
+      const address = {
+        environmentId: desk.environmentId,
+        label: "Desk",
+        connectionId: sealedConnectionId(desk.environmentId, sealed),
+      };
+      return new BearerConnectionRegistration({
+        target: new BearerConnectionTarget(address),
+        profile: new BearerConnectionProfile({
+          ...address,
+          httpBaseUrl: "https://desk.sealed.invalid/",
+          wsBaseUrl: "wss://desk.sealed.invalid/",
+          sealed,
+        }),
+        credential: new BearerConnectionCredential({ token: "fixture", sealedAppKey: "app" }),
+      });
+    };
+    const register = (machine: SealedMachine) =>
+      Story.Client.register("sealed route", registration(machine));
+    const original = { hostname: "desk.example.test", key: "a".repeat(43) };
+    const moved = { ...original, direct: ["192.168.1.25:7443"] };
+    const replacement = { ...original, key: "b".repeat(43) };
+    const other = { hostname: "other.example.test", key: "c".repeat(43) };
+    const expectClosed = (...machines: SealedMachine[]) =>
+      Story.do("check retired gateways", (state) => {
+        expect(state.platform.sealed.closed).toEqual(machines);
+      });
+    return Story.make({ name: "retire-sealed-routes", hosts: [desk] })(
+      Onboarding.configureSealed({
+        httpBaseUrl: "http://127.0.0.1:5123/",
+        wsBaseUrl: "ws://127.0.0.1:5123/",
+      }),
+      register(original),
+      register(moved),
+      expectClosed(),
+      Story.do("fail the replacement write", (state) =>
+        Effect.gen(function* () {
+          const failed = new Persistence.ConnectionPersistenceError({
+            operation: "register-connection",
+            message: "write failed",
+          });
+          state.storage.beforeRegister = () => Effect.fail(failed);
+          expect(yield* Effect.flip(state.registry().register(registration(replacement)))).toBe(
+            failed,
+          );
+          state.storage.beforeRegister = undefined;
+        }),
+      ),
+      expectClosed(),
+      register(replacement),
+      expectClosed(moved),
+      register(other),
+      Connection.removeRoute(desk, sealedConnectionId(desk.environmentId, replacement)),
+      expectClosed(moved, replacement),
+      Story.Client.remove(desk),
+      expectClosed(moved, replacement, other),
+    );
+  });
+
+  it.effect(
+    "connects and reconnects to a sealed machine whose socket takes 40 seconds to open",
+    () => {
+      const origin = "http://127.0.0.1:5123";
+      const desk = Story.Host.define("env-slow-sealed", {
+        label: "Slow sealed host",
+        httpBaseUrl: "https://desk.example.test",
+        aliasOrigins: [origin],
+        dpopEnabled: true,
+        capabilities: {
+          repositoryIdentity: true,
+          connectionProbe: true,
+          accessTokenRenewal: true,
+          sessionKeyPairing: true,
+        },
+      });
+
+      return Story.make({ name: "sealed-slow-socket-recovery", hosts: [desk] })(
+        Onboarding.configureSealed({
+          httpBaseUrl: origin + "/",
+          wsBaseUrl: "ws://127.0.0.1:5123/",
+        }),
+        Connection.setEndpoint(desk, { origin, socketOpenDelay: "40 seconds" }),
+        Onboarding.pairSealed(desk, { anew: true }),
+        Story.Client.awaitPhase(desk, "connecting"),
+        Story.do("await the first WebSocket dial", (state) => state.host(desk).awaitSocket(0)),
+        Story.advance("20 seconds"),
+        Connection.expectState(desk, { phase: "connecting", minAttempt: 1 }),
+        Story.advance("21 seconds"),
+        Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+        Connection.expectTransport(desk, { socketCount: 1 }),
+
+        Connection.setEndpoint(desk, { origin, suppressPong: true }),
+        Story.Network.wakeup("application-active-probe"),
+        Story.advance("20 seconds"),
+        Connection.expectState(desk, { phase: "connected", generation: 1 }),
+        Connection.setEndpoint(desk, { origin, suppressPong: false, httpDelay: "12 seconds" }),
+        Story.Host.dropSockets(desk, { code: 1012 }),
+        Story.Client.awaitPhase(desk, "backoff"),
+        Story.advance("2 seconds"),
+        Story.Client.awaitPhase(desk, "connecting"),
+        // Descriptor and WebSocket authorization run as separate HTTP requests.
+        Story.advance("13 seconds"),
+        Story.advance("13 seconds"),
+        Story.advance("13 seconds"),
+        Story.do("await the replacement WebSocket dial", (state) =>
+          state.host(desk).awaitSocket(1),
+        ),
+        Story.advance("41 seconds"),
+        Story.Client.awaitConnected(desk, { minGeneration: 2 }),
+        Connection.expectTransport(desk, { socketCount: 2 }),
+
+        // The connected settings APIs still cross the slow link behind the local gateway.
+        Connection.setEndpoint(desk, { origin, httpDelay: "0 millis" }),
+        Story.HttpAuth.respond(desk, "session", { kind: "gate-then-ok" }),
+        Story.HttpAuth.startFetch("slow-sealed-session", desk, "connected-session", {
+          timeoutMs: 8_000,
+        }),
+        Story.HttpAuth.awaitRequest(desk, "session", {
+          racePending: { name: "slow-sealed-session", expect: "sent" },
+        }),
+        Story.advance("12 seconds"),
+        Story.HttpAuth.releaseGate(desk, "session"),
+        Story.HttpAuth.awaitPending("slow-sealed-session"),
+        Story.HttpAuth.expectSuccess(Story.HttpAuth.SESSION),
+        Story.HttpAuth.expectLastCall({ requestCount: 1, abortedFlags: [false] }),
+
+        Story.HttpAuth.respond(desk, "session", { kind: "gate-then-ok" }),
+        Story.HttpAuth.startFetch("stuck-sealed-session", desk, "session", {
+          auth: "current-prepared",
+          timeoutMs: 8_000,
+        }),
+        Story.HttpAuth.awaitRequest(desk, "session"),
+        Story.advance("80 seconds"),
+        Story.HttpAuth.releaseGate(desk, "session"),
+        Story.HttpAuth.awaitPending("stuck-sealed-session"),
+        Story.HttpAuth.expectFailure({ _tag: "RemoteEnvironmentAuthTimeoutError" }),
+        Story.HttpAuth.expectLastCall({ requestCount: 1, abortedFlags: [true] }),
+
+        // A persistent gateway error is visible to the caller after one read retry.
+        Story.HttpAuth.respond(desk, "session", { kind: "status", status: 502, body: {} }),
+        Story.HttpAuth.fetch(desk, "connected-session"),
+        Story.HttpAuth.expectFailure({ _tag: "RemoteEnvironmentAuthUndeclaredStatusError" }),
+        Story.HttpAuth.expectLastCall({ requestCount: 2 }),
+        Story.HttpAuth.respond(desk, "pr-diff", { kind: "status", status: 502, body: {} }),
+        Story.HttpAuth.fetch(desk, "pr-diff", { auth: "current-prepared" }),
+        Story.HttpAuth.expectFailure({ _tag: "RemoteEnvironmentAuthUndeclaredStatusError" }),
+        Story.HttpAuth.expectLastCall({ requestCount: 1 }),
+      );
+    },
+  );
+
+  it.effect("leaves a sealed machine no way back to a connection that can be read", () => {
+    const desk = Story.Host.define("env-sealed", {
+      label: "Desk",
+      httpBaseUrl: "https://desk.example.test",
+      aliasOrigins: ["http://127.0.0.1:5123", "http://192.168.1.90:3773"],
+      dpopEnabled: true,
+      capabilities: {
+        repositoryIdentity: true,
+        connectionProbe: true,
+        accessTokenRenewal: true,
+        sessionKeyPairing: true,
+      },
+    });
+
+    return Story.make({
+      name: "sealed-machine-has-no-way-back",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [desk],
+    })(
+      // It was reached in the clear before.
+      Story.Relay.linkHost(desk, { httpBaseUrl: "https://desk.example.test" }),
+      Story.Client.registerRelay(desk),
+      Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+
+      Onboarding.configureSealed({
+        httpBaseUrl: "http://127.0.0.1:5123/",
+        wsBaseUrl: "ws://127.0.0.1:5123/",
+      }),
+      Onboarding.markTraffic(desk),
+      Onboarding.pairSealed(desk),
+      Onboarding.expectSealedOnly(desk),
+      Story.Client.awaitConnected(desk, { minGeneration: 1 }),
+      Onboarding.expectOnlySealedTraffic(desk, { from: "http://127.0.0.1:5123" }),
+
+      Story.Client.setEnabled(desk, false),
+      Story.do("suspend the sealed listener while keeping the saved key", (state) => {
+        expect(state.platform.sealed.closed).toEqual([state.platform.sealed.opened[0]?.machine]);
+        expect([...state.storage.credentials.values()]).toMatchObject([
+          { sealedAppKey: "app-key-1" },
+        ]);
+      }),
+      Story.Client.setEnabled(desk, true),
+      Story.Client.awaitConnected(desk, { minGeneration: 2 }),
+      Story.do("open the saved key again without consuming a link", (state) => {
+        expect(state.platform.sealed.opened.at(-1)).toEqual({
+          machine: state.platform.sealed.opened[0]?.machine,
+          appKey: "app-key-1",
+        });
+      }),
+
+      // Whatever is offered to it since, it stays.
+      Connection.pushDiscovery(desk, {
+        directEndpoints: [{ httpBaseUrl: "http://192.168.1.90:3773", kind: "lan" }],
+      }),
+      Story.settle(12),
+      Onboarding.expectSealedOnly(desk),
+      Onboarding.expectPairBlocked(desk, {
+        pairingCode: "plain-code",
+        expectedEnvironmentId: desk.environmentId,
+        reason: "configuration",
+      }),
+      Onboarding.expectRelayRefused(desk),
+      Onboarding.expectSealedOnly(desk),
+
+      // A new link from the same machine lets a removed device in again, without "Add route".
+      Onboarding.pairSealed(desk, { anew: true }),
+      Onboarding.expectSealedOnly(desk),
+
+      // Another key stands in its place, also after a restart: it stops, and says so.
+      Onboarding.configureSealed({ failure: "wrong-key" }),
+      Onboarding.markTraffic(desk),
+      Story.Client.restart(),
+      Story.Client.awaitPhase(
+        desk,
+        "blocked",
+        ({ lastFailure }) => lastFailure?.message.includes("key has changed") === true,
+      ),
+      Onboarding.expectOnlySealedTraffic(desk, { from: null }),
+    );
+  });
 });

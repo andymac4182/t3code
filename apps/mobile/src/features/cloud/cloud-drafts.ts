@@ -35,13 +35,19 @@ export class CloudDraftArchiveError extends Schema.TaggedError<CloudDraftArchive
 
 export const removeCloudEnvironments = createRuntimeCommand(connectionAtomRuntime, {
   label: "cloud:preserve-drafts-and-remove-environments",
-  execute: Effect.fn("removeCloudEnvironments")(function* (accountId: string | null) {
+  execute: Effect.fn("removeCloudEnvironments")(function* (
+    input: string | null | { readonly accountId: string | null; readonly relayUrl?: string | null },
+  ) {
+    const accountId = typeof input === "object" && input !== null ? input.accountId : input;
+    const relayUrl = typeof input === "object" && input !== null ? input.relayUrl : undefined;
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const entries = yield* SubscriptionRef.get(registry.entries);
-    const unlisted = yield* registry.unlisted;
+    const unlisted = yield* registry.unlisted();
     const environmentIds = new Set([
-      ...[...entries.values()].filter(removedWithRelay).map((entry) => entry.target.environmentId),
-      ...unlisted,
+      ...[...entries.values()]
+        .filter((entry) => removedWithRelay(entry, relayUrl))
+        .map((entry) => entry.target.environmentId),
+      ...(relayUrl === undefined ? unlisted : yield* registry.unlisted(relayUrl)),
     ]);
     // Backup failure must retain local file owners so a later sign-in can retry.
     yield* Effect.tryPromise({
@@ -55,6 +61,6 @@ export const removeCloudEnvironments = createRuntimeCommand(connectionAtomRuntim
           cause,
         }),
     });
-    yield* registry.removeRelayEnvironments();
+    yield* registry.removeRelayEnvironments(relayUrl);
   }),
 });
