@@ -18,6 +18,7 @@ import { RefreshControl } from "../../components/ui/RefreshControl";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { environmentCatalog } from "../../connection/catalog";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { CloudMachinesSection } from "../connection/CloudMachinesSection";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
@@ -178,6 +179,7 @@ export function SettingsEnvironmentsRouteScreen() {
               )}
             </SettingsSection>
           )}
+          <CloudMachinesSection />
           {catalog.entries.size < 2 ? null : (
             <SettingsSection
               title={gt({ context: "section of settings for every machine" })`All environments`}

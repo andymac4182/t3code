@@ -8,10 +8,18 @@ import { ThreadScreenBinding, ThreadScreenHost } from "./ThreadScreenHost";
 const screen = vi.hoisted(() => ({
   renders: 0,
   props: null as null | Record<string, unknown>,
+  touch: () => {},
+  uses: [] as string[],
 }));
 
 vi.mock("react-native", () => ({
-  View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  View: (props: { children: ReactNode; onTouchStartCapture: () => void }) => {
+    screen.touch = props.onTouchStartCapture;
+    return <div>{props.children}</div>;
+  },
+}));
+vi.mock("../../state/cloudMachineUse", () => ({
+  noteEnvironmentUse: (environmentId: string) => screen.uses.push(environmentId),
 }));
 vi.mock("../../components/ui/ScreenContent", () => ({
   ScreenContent: ({ children }: { children: ReactNode }) => children,
@@ -28,6 +36,7 @@ function Controller(props: {
   readonly title: string;
   readonly feed: ReadonlyArray<string>;
   readonly onSendMessage: () => string;
+  readonly onChangeDraftMessage?: (text: string) => void;
   readonly threadId?: string;
 }) {
   return (
@@ -37,6 +46,7 @@ function Controller(props: {
         selectedThread: { environmentId: "env", id: props.threadId ?? "a" },
         selectedThreadFeed: props.feed,
         onSendMessage: props.onSendMessage,
+        onChangeDraftMessage: props.onChangeDraftMessage,
       } as unknown as ThreadDetailScreenProps)}
     />
   );
@@ -100,5 +110,31 @@ describe("ThreadScreenHost", () => {
     expect(sendOnA()).toBe("from a");
     const sendOnB = screen.props!.onSendMessage as () => string;
     expect(sendOnB()).toBe("from b");
+  });
+
+  it("counts touches and typing as a use of the thread's machine", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+    const root = createRoot(document.createElement("div"));
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    const typed: string[] = [];
+    act(() =>
+      root.render(
+        <ThreadScreenHost>
+          <Controller
+            title="t"
+            feed={[]}
+            onSendMessage={() => ""}
+            onChangeDraftMessage={(text) => typed.push(text)}
+          />
+        </ThreadScreenHost>,
+      ),
+    );
+    screen.uses = [];
+    screen.touch();
+    expect(screen.uses).toEqual(["env"]);
+    (screen.props!.onChangeDraftMessage as (text: string) => void)("hello");
+    expect(screen.uses).toEqual(["env", "env"]);
+    expect(typed).toEqual(["hello"]);
   });
 });

@@ -9,6 +9,7 @@ import {
 import { View } from "react-native";
 
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { noteEnvironmentUse } from "../../state/cloudMachineUse";
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
 
 type ThreadScreenContent =
@@ -114,16 +115,30 @@ const ThreadScreenContext = createContext<ReturnType<typeof createThreadScreenSt
 function ThreadScreenOutlet() {
   const store = useContext(ThreadScreenContext)!;
   const content = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  if (content === null) return null;
-  const screenProps = "props" in content ? content.props : null;
-  const fallback = "fallback" in content ? content.fallback : null;
+  const screenProps = content !== null && "props" in content ? content.props : null;
+  const fallback = content !== null && "fallback" in content ? content.fallback : null;
+  const environmentId = screenProps?.selectedThread.environmentId;
+  const changeDraft = screenProps?.onChangeDraftMessage;
+  const used = () => {
+    if (environmentId !== undefined) noteEnvironmentUse(environmentId);
+  };
+  // Typing on the system keyboard is no touch in the app.
+  const changeDraftInUse = (text: string) => {
+    used();
+    changeDraft?.(text);
+  };
+  // Apart from the header, so that a new header leaves the screen as it is.
+  const screen =
+    screenProps === null ? (
+      fallback
+    ) : (
+      <ThreadDetailScreen {...screenProps} onChangeDraftMessage={changeDraftInUse} />
+    );
   return (
-    <>
-      {content.header}
-      <ScreenContent surface="canvas">
-        {screenProps === null ? fallback : <ThreadDetailScreen {...screenProps} />}
-      </ScreenContent>
-    </>
+    <View className="flex-1 bg-screen android:bg-header" onTouchStartCapture={used}>
+      {content?.header}
+      {content === null ? null : <ScreenContent surface="canvas">{screen}</ScreenContent>}
+    </View>
   );
 }
 
@@ -134,9 +149,7 @@ export function ThreadScreenHost({ children }: { readonly children: ReactNode })
   return (
     <ThreadScreenContext.Provider value={store}>
       {children}
-      <View className="flex-1 bg-screen android:bg-header">
-        <ThreadScreenOutlet />
-      </View>
+      <ThreadScreenOutlet />
     </ThreadScreenContext.Provider>
   );
 }
