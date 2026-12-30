@@ -14,15 +14,21 @@ import {
 } from "../layout/workspace/WorkspaceTabsContext";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { useAuth, useUser } from "@clerk/expo";
 import { useNavigationState } from "@react-navigation/native";
 import { use, type ComponentProps } from "react";
 import { Platform, View } from "react-native";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
+import { connectServerHost } from "@t3tools/client-runtime/relay";
 import { deriveProjectGroupLabel } from "@t3tools/client-runtime/state/project-grouping";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { hasCloudPublicConfig } from "../cloud/publicConfig";
+import {
+  useCloudAccount,
+  useCloudAccountEmail,
+  useConnectServerSessions,
+} from "../cloud/cloudAccount";
+import { buildHasConnectServer, hasCloudPublicConfig } from "../cloud/publicConfig";
+import { managedConnectServerUrl } from "../../lib/managedAppConfig";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsRow } from "./components/SettingsRow";
@@ -36,7 +42,11 @@ import { hiddenSettingsVisible } from "@t3tools/client-runtime/hidden-settings";
 import { filterSettingsSections, type SettingsSearchRow } from "./settings-search";
 import { usePaneRole } from "../../components/ui/Pane";
 import { msg, useGT, useMessages } from "gt-react-native";
-import { openAccount } from "../layout/account-presentation";
+import {
+  openAccount,
+  openCustomServerAccount,
+  openOwnServerSignIn,
+} from "../layout/account-presentation";
 
 export function SettingsRouteScreen() {
   const list = useSettingsListPlacement();
@@ -120,26 +130,64 @@ interface SettingsListSection {
 
 function ConfiguredSettingsRouteScreen() {
   const gt = useGT();
-  const { isLoaded, isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
-  const { user } = useUser();
+  const { isLoaded, isSignedIn } = useCloudAccount();
+  const email = useCloudAccountEmail();
+  const customSessions = useConnectServerSessions();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const accountLabel = !isLoaded
     ? gt`Checking`
     : !isSignedIn
       ? gt`Sign in`
-      : (user?.primaryEmailAddress?.emailAddress ?? gt`Signed in`);
+      : (email ?? gt`Signed in`);
+
+  const customServerRows: SettingsListRow[] = customSessions.map((session) => {
+    const account = session.getAccount();
+    return {
+      id: `connect-server:${session.server.url}`,
+      icon: "server.rack",
+      label: connectServerHost(session.server),
+      value: account ? (account.email ?? gt`Signed in`) : gt`Sign in`,
+      valuePosition: "below" as const,
+      onPress: () => openCustomServerAccount(session.server.url),
+    };
+  });
 
   return (
     <SettingsList
       connections={[
-        {
-          id: "account",
-          icon: "person.crop.circle",
-          label: gt`T3 Account`,
-          value: accountLabel,
-          disabled: !isLoaded,
-          onPress: openAccount,
-        },
+        ...(buildHasConnectServer()
+          ? [
+              {
+                id: "account",
+                icon: "person.crop.circle" as const,
+                label: gt`T3 Account`,
+                value: accountLabel,
+                disabled: !isLoaded,
+                onPress: openAccount,
+              },
+            ]
+          : []),
+        ...customServerRows,
+        ...(managedConnectServerUrl === undefined
+          ? [
+              {
+                id: "add-connect-server",
+                icon: "server.rack" as const,
+                label: gt`Use your own server`,
+                onPress: () => openOwnServerSignIn(),
+              },
+            ]
+          : customServerRows.length === 0
+            ? [
+                {
+                  id: "account",
+                  icon: "server.rack" as const,
+                  label: gt`Use your own server`,
+                  value: gt`Sign in`,
+                  onPress: () => openOwnServerSignIn(),
+                },
+              ]
+            : []),
         environmentsRow(gt`Environments`, Object.keys(savedConnectionsById).length),
         accessRow(gt`Sharing & access`, Object.keys(savedConnectionsById).length),
         {

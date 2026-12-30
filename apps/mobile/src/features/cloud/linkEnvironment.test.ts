@@ -144,12 +144,13 @@ const linkedSupervisor = Effect.gen(function* () {
   });
 });
 
-const linkPreparedEnvironment = (liveActivitiesEnabled: boolean) =>
+const linkPreparedEnvironment = (liveActivitiesEnabled: boolean, relayUrl?: string) =>
   Effect.flatMap(linkedSupervisor, (supervisor) =>
     withCloudServices(
       linkEnvironmentToCloudWithPreference({
         clerkToken: "clerk-token",
         liveActivitiesEnabled,
+        ...(relayUrl ? { relayUrl } : {}),
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor)),
     ),
   );
@@ -262,55 +263,67 @@ describe("mobile cloud link environment client", () => {
     }),
   );
 
-  it.effect("preserves disabled Live Activity preferences when linking an environment", () =>
-    Effect.gen(function* () {
-      const bodies: Array<unknown> = [];
-      const fetchMock = vi.fn((url: string | URL, init?: RequestInit) => {
-        if (init?.body) {
-          bodies.push(JSON.parse(requestBodyText(init.body)));
-        }
-        if (String(url).endsWith("/v1/client/environment-link-challenges")) {
-          return Promise.resolve(Response.json(validLinkChallengeResponse()));
-        }
-        if (String(url).endsWith("/api/connect/link-proof")) {
-          return Promise.resolve(Response.json(validLinkProof()));
-        }
-        if (String(url).endsWith("/v1/client/environment-links")) {
-          return Promise.resolve(Response.json(validLinkResponse()));
-        }
-        if (String(url).endsWith("/api/connect/preferences")) {
-          return Promise.resolve(Response.json(linkStateResponse()));
-        }
-        return Promise.resolve(
-          Response.json({ ok: true, endpointRuntimeStatus: { status: "configured" } }),
-        );
-      });
-      vi.stubGlobal("fetch", fetchMock);
+  it.effect.each([undefined, "https://custom.example.test"])(
+    "links through the selected server (%s) with the saved Live Activity preference",
+    (relayUrl) =>
+      Effect.gen(function* () {
+        const issuer = relayUrl ?? "https://relay.example.test";
+        const bodies: Array<unknown> = [];
+        const fetchMock = vi.fn((url: string | URL, init?: RequestInit) => {
+          if (init?.body) {
+            bodies.push(JSON.parse(requestBodyText(init.body)));
+          }
+          if (String(url).endsWith("/v1/client/environment-link-challenges")) {
+            return Promise.resolve(Response.json(validLinkChallengeResponse()));
+          }
+          if (String(url).endsWith("/api/connect/link-proof")) {
+            return Promise.resolve(Response.json(validLinkProof()));
+          }
+          if (String(url).endsWith("/v1/client/environment-links")) {
+            return Promise.resolve(Response.json({ ...validLinkResponse(), relayIssuer: issuer }));
+          }
+          if (String(url).endsWith("/api/connect/preferences")) {
+            return Promise.resolve(Response.json(linkStateResponse()));
+          }
+          return Promise.resolve(
+            Response.json({ ok: true, endpointRuntimeStatus: { status: "configured" } }),
+          );
+        });
+        vi.stubGlobal("fetch", fetchMock);
 
-      yield* linkPreparedEnvironment(false);
+        yield* linkPreparedEnvironment(false, relayUrl);
 
-      expect(bodies[0]).toEqual({ publishAgentActivity: true });
-      expect(bodies[2]).toMatchObject({
-        endpoint: {
-          httpBaseUrl: "https://desktop.example.test/",
-          wsBaseUrl: "wss://desktop.example.test/ws",
-          providerKind: "manual",
-        },
-        origin: {
-          localHttpHost: "127.0.0.1",
-          localHttpPort: 443,
-        },
-      });
-      expect(bodies[3]).toMatchObject({
-        deviceId: "device-1",
-        notificationsEnabled: true,
-        liveActivitiesEnabled: false,
-        managedTunnelsEnabled: false,
-      });
-      expect(bodies[4]).toMatchObject({
-        cloudUserId: "user_123",
-        environmentCredential: "environment-credential",
-      });
-    }),
+        const destinations = fetchMock.mock.calls
+          .map(([url]) => new URL(String(url)))
+          .filter((url) => url.pathname.startsWith("/v1/client/"))
+          .map((url) => url.origin);
+        expect(destinations).toEqual([issuer, issuer]);
+
+        expect(bodies[0]).toEqual({ publishAgentActivity: true });
+        expect(bodies[2]).toMatchObject({
+          relayIssuer: issuer,
+          endpoint: {
+            httpBaseUrl: "https://desktop.example.test/",
+            wsBaseUrl: "wss://desktop.example.test/ws",
+            providerKind: "manual",
+          },
+          origin: {
+            localHttpHost: "127.0.0.1",
+            localHttpPort: 443,
+          },
+        });
+        expect(bodies[3]).toMatchObject({
+          deviceId: "device-1",
+          notificationsEnabled: true,
+          liveActivitiesEnabled: false,
+          managedTunnelsEnabled: false,
+        });
+        expect(bodies[4]).toMatchObject({
+          relayUrl: issuer,
+          relayIssuer: issuer,
+          cloudUserId: "user_123",
+          environmentCredential: "environment-credential",
+        });
+      }),
   );
 });

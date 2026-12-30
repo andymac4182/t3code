@@ -235,11 +235,18 @@ export async function connectRelayEnvironment(
   environmentId: EnvironmentId,
   label: string,
 ): Promise<void> {
+  const relayUrl = appAtomRegistry
+    .get(relayEnvironmentDiscovery.stateValueAtom)
+    .environments.get(environmentId)?.relayUrl;
   const result = await runAtomCommand(
     appAtomRegistry,
     environmentCatalog.register,
     new RelayConnectionRegistration({
-      target: new RelayConnectionTarget({ environmentId, label }),
+      target: new RelayConnectionTarget({
+        environmentId,
+        label,
+        ...(relayUrl !== undefined ? { relayUrl } : {}),
+      }),
     }),
   );
   if (result._tag !== "Success") throw squashAtomCommandFailure(result);

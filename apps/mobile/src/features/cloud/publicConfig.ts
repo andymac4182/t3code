@@ -99,14 +99,18 @@ export function buildRelayUrl(): string | null {
 }
 
 /** Whether the build came with a server the user may use, so there is one to go back to. */
-function buildHasConnectServer(): boolean {
+export function buildHasConnectServer(): boolean {
   if (managedConnectServerUrl !== undefined) return false;
   const config = resolveBuildConfig();
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
 }
 
+/**
+ * Whether an account can sign in. Every build offers that, because the user can name a server.
+ * Only a launch before the first unlock cannot, while it does not know which server is in use.
+ */
 export function hasCloudPublicConfig(): boolean {
-  return launchConnectServerRecords !== "unreadable" && buildHasConnectServer();
+  return launchConnectServerRecords !== "unreadable";
 }
 
 type Configured<T> = {

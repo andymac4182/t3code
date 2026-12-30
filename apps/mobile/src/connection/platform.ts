@@ -4,7 +4,13 @@ import {
   ConnectionTransientError,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  findManagedRelaySessionForRelay,
+  managedRelayAccountChanges,
+  type ManagedRelaySession,
+  managedRelaySessionAtom,
+  managedRelaySessionsAtom,
+} from "@t3tools/client-runtime/relay";
 import * as Clock from "effect/Clock";
 import { translatableDetail } from "@t3tools/client-runtime/errors";
 import { msg } from "gt-react-native";
@@ -19,6 +25,8 @@ import * as Network from "expo-network";
 import { AppState } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
+import { launchPairingDenial } from "../lib/managedAppConfig";
+import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
 import * as Runtime from "../lib/runtime";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
@@ -73,6 +81,33 @@ const layerWakeups = Wakeups.layer({
 const layerCapabilities = Layer.effectContext(
   Effect.gen(function* () {
     const storage = yield* MobileStorage.MobileStorage;
+    const readSessionToken = Effect.fn("mobile.connectionPlatform.cloudSession.readToken")(
+      function* (session: ManagedRelaySession) {
+        const token = yield* session.readClerkToken().pipe(
+          Effect.mapError(
+            (error) =>
+              new ConnectionTransientError({
+                reason: "network",
+                detail: error.message,
+              }),
+          ),
+        );
+        if (token === null) {
+          return yield* new ConnectionBlockedError({
+            reason: "authentication",
+            ...translatableDetail(msg`The ${{ product: "T3 Connect" }} session is unavailable.`),
+          });
+        }
+        return token;
+      },
+    );
+    const toSessionHandle = (
+      session: ManagedRelaySession,
+    ): ClientCapabilities.CloudSessionHandle => ({
+      identity: session,
+      clerkToken: readSessionToken(session),
+      signIn: session.signIn,
+    });
     return Context.make(
       ClientCapabilities.CloudSession,
       ClientCapabilities.CloudSession.of({
@@ -92,23 +127,28 @@ const layerCapabilities = Layer.effectContext(
               ),
             });
           }
-          const token = yield* session.readClerkToken().pipe(
-            Effect.mapError(
-              (error) =>
-                new ConnectionTransientError({
-                  reason: "network",
-                  detail: error.message,
-                }),
-            ),
-          );
-          if (token === null) {
-            return yield* new ConnectionBlockedError({
-              reason: "authentication",
-              ...translatableDetail(msg`The ${{ product: "T3 Connect" }} session is unavailable.`),
-            });
-          }
-          return token;
+          return yield* readSessionToken(session);
         }),
+        sessions: Effect.sync(() => {
+          const sessions = appAtomRegistry.get(managedRelaySessionsAtom);
+          if (sessions.length > 0) return sessions.map(toSessionHandle);
+          const primary = appAtomRegistry.get(managedRelaySessionAtom);
+          return primary ? [toSessionHandle(primary)] : [];
+        }),
+        forRelay: Effect.fn("ClientCapabilities.CloudSession.forRelay")((relayUrl) =>
+          Effect.sync(() =>
+            Option.map(
+              Option.fromNullishOr(
+                findManagedRelaySessionForRelay(
+                  appAtomRegistry,
+                  relayUrl,
+                  resolveCloudPublicConfig().relay.url,
+                ),
+              ),
+              toSessionHandle,
+            ),
+          ),
+        ),
       }),
     ).pipe(
       Context.add(
@@ -117,6 +157,7 @@ const layerCapabilities = Layer.effectContext(
           bearerToken: Effect.succeedNone,
         }),
       ),
+      Context.add(ClientCapabilities.DirectPairingDenial, launchPairingDenial),
       Context.add(ClientCapabilities.AnalyticsDevice, {
         id: storage.loadOrCreateAnalyticsDeviceId.pipe(Effect.option),
       }),

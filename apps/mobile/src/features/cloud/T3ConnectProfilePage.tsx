@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { Discovery } from "@t3tools/client-runtime/relay";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
@@ -7,7 +9,10 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import type { MenuAction } from "@react-native-menu/menu";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
+import {
+  isManagedTunnelProvider,
+  type RelayClientEnvironmentRecord,
+} from "@t3tools/contracts/relay";
 import { type ReactNode, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { RefreshControl } from "../../components/ui/RefreshControl";
@@ -41,7 +46,7 @@ function endpointLabel(
   environment: RelayClientEnvironmentRecord,
   resolve: MessageResolver,
 ): string {
-  return environment.endpoint.providerKind === "cloudflare_tunnel"
+  return isManagedTunnelProvider(environment.endpoint.providerKind)
     ? resolve(msg("Managed tunnel"))
     : resolve(msg("Activity publishing only"));
 }
@@ -64,11 +69,11 @@ function confirmDeregister(
   });
 }
 
-export function T3ConnectProfilePage() {
+export function T3ConnectProfilePage(props?: { readonly accountId?: string | null }) {
   const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
-  const environmentsState = useManagedRelayEnvironments();
+  const environmentsState = useManagedRelayEnvironments(props?.accountId);
   const hostRequests = useManagedRelayHostRequests();
   const deregisterEnvironment = useAtomCommand(deregisterManagedRelayEnvironmentCommand, {
     reportFailure: false,
@@ -147,10 +152,16 @@ Trace ID: ${{ traceId }}`
     removedEnvironments.accountId === environmentsState.accountId
       ? removedEnvironments.linkedAtById
       : new Map<EnvironmentId, string>();
-  const environments = (environmentsState.data ?? []).filter(
-    (environment) =>
-      removedEnvironmentLinkedAt.get(environment.environmentId) !== environment.linkedAt,
-  );
+  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
+  const environments = (environmentsState.data ?? [])
+    .filter(
+      (environment) =>
+        removedEnvironmentLinkedAt.get(environment.environmentId) !== environment.linkedAt,
+    )
+    .map((environment) => ({
+      ...environment,
+      label: Discovery.currentEnvironmentLabel(discovery, environment),
+    }));
   const isInitialLoad =
     !environmentsState.accountId || (environmentsState.data === null && !environmentsState.error);
   const errorTraceId = environmentsState.errorTraceId;

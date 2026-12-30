@@ -1,27 +1,43 @@
 import { ClerkProvider, getClerkInstance } from "@clerk/expo";
 import { resourceCache } from "@clerk/expo/resource-cache";
 import { tokenCache } from "@clerk/expo/token-cache";
+import { reloadAppAsync } from "expo";
 import type { ReactNode } from "react";
 
-import { cloudAccountService, deactivateCloudRelayAccount } from "./cloudAccountService";
-import { resolveCloudPublicConfig } from "./publicConfig";
+import { whenProtectedDataAvailable } from "../../lib/protectedData";
+import {
+  attachConnectServerSessions,
+  clerkAccountSession,
+  cloudAccountService,
+  deactivateCloudRelayAccount,
+} from "./cloudAccountService";
+import { connectServerRegistry } from "./connectServerSession";
+import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig";
 
 const cloudConfig = resolveCloudPublicConfig();
-// Build-time constant: null when this build has no cloud config.
 const publishableKey = cloudConfig.relay.url ? cloudConfig.clerk.publishableKey : null;
 
-if (publishableKey) {
-  // The same native singleton ClerkProvider renders with, so the service
-  // observes it for the app's lifetime without a React subscription. Clerk
-  // reads the resource cache only when this creates the singleton; without
-  // it, a launch load that fails offline is never retried.
-  cloudAccountService.attach(
-    getClerkInstance({ publishableKey, __experimental_resourceCache: resourceCache }),
-  );
+if (!hasCloudPublicConfig()) {
+  // The device has not been unlocked since it started, so this launch could not read which server
+  // is in use. Start again once it can.
+  void whenProtectedDataAvailable().then(() => reloadAppAsync("Device unlocked"));
 } else {
-  // Without cloud config no account can ever activate, so drop anything a
-  // previous build with cloud enabled left registered.
-  deactivateCloudRelayAccount();
+  // Attach all saved custom servers (and listen for live additions/removals).
+  attachConnectServerSessions(connectServerRegistry);
+  if (publishableKey) {
+    // The same native singleton ClerkProvider renders with, so the service
+    // observes it for the app's lifetime without a React subscription. Clerk
+    // reads the resource cache only when this creates the singleton; without
+    // it, a launch load that fails offline is never retried.
+    cloudAccountService.attach(
+      clerkAccountSession(
+        getClerkInstance({ publishableKey, __experimental_resourceCache: resourceCache }),
+      ),
+    );
+  } else {
+    // Without hosted cloud config no hosted account can ever activate.
+    deactivateCloudRelayAccount(undefined);
+  }
 }
 
 export function CloudAuthProvider(props: { readonly children: ReactNode }) {

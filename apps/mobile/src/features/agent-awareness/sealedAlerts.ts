@@ -33,7 +33,7 @@ const AddressJson = Schema.fromJsonString(SealedAlertsAddress);
 const decodeAddress = Schema.decodeOption(AddressJson);
 const encodeAddress = Schema.encodeSync(AddressJson);
 
-const sealedAlertsStatusAtom = Atom.make<SealedAlertsStatus>("off").pipe(
+export const sealedAlertsStatusAtom = Atom.make<SealedAlertsStatus>("off").pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:sealed-alerts-status"),
 );
@@ -41,6 +41,11 @@ const sealedAlertsStatusAtom = Atom.make<SealedAlertsStatus>("off").pipe(
 interface Owner {
   readonly accountId: string;
   readonly relayUrl: string;
+}
+
+/** Whether a server that cannot push by itself can still have alerts delivered to this app. */
+export function canReceiveSealedAlerts(gateway: string | undefined): boolean {
+  return gateway !== undefined && gateway === buildRelayUrl() && sealedAlertsNative !== null;
 }
 
 const storage = MobileSecureStorage.MobileSecureStorage;

@@ -73,6 +73,7 @@ import {
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 import { imageMimeType } from "@t3tools/shared/image";
+import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { videoMimeType } from "@t3tools/shared/video";
 import { DraftComposerAttachmentSchema } from "../lib/composer-image-schema";
@@ -642,6 +643,7 @@ const PersistedComposerDraftsSchema = Schema.Struct({
   stickyModelSelection: Schema.optional(Schema.Unknown),
   modelOptionMemory: Schema.optional(Schema.Unknown),
   cloudAccountId: Schema.optional(Schema.String),
+  cloudAccountsByRelay: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   signedOutDrafts: Schema.optional(
     Schema.Record(
       Schema.String,
@@ -728,7 +730,9 @@ interface SignedOutDrafts {
 }
 
 interface ComposerCloudDraftState {
+  /** Keep the hosted owner in its original slot for older clients. */
   readonly accountId: string | null;
+  readonly accountsByRelay?: Readonly<Record<string, string>>;
   readonly signedOut: Record<string, SignedOutDrafts>;
 }
 
@@ -942,6 +946,20 @@ function decodeSignedOutDrafts(
   };
 }
 
+function readDraftOwners(
+  accountId: string | undefined,
+  accountsByRelay: Record<string, string> = {},
+) {
+  // Earlier builds could write a custom server's origin#subject into the hosted slot.
+  const separator = accountId?.indexOf("#") ?? -1;
+  if (accountId && separator > 0) {
+    const relayUrl = normalizeSecureRelayUrl(accountId.slice(0, separator));
+    if (relayUrl)
+      return { accountId: null, accountsByRelay: { [relayUrl]: accountId, ...accountsByRelay } };
+  }
+  return { accountId: accountId ?? null, accountsByRelay };
+}
+
 export function decodePersistedComposerState(value: unknown): {
   readonly drafts: Record<string, ComposerDraft>;
   readonly unreadableDrafts: ReadonlyArray<UnreadableSavedDraft>;
@@ -982,7 +1000,7 @@ export function decodePersistedComposerState(value: unknown): {
       (): ModelOptionMemory => ({}),
     ),
     cloudDrafts: {
-      accountId: parsed.cloudAccountId ?? null,
+      ...readDraftOwners(parsed.cloudAccountId, parsed.cloudAccountsByRelay),
       signedOut: Object.fromEntries(
         Object.entries(parsed.signedOutDrafts ?? {}).map(([id, saved]) => [
           id,
@@ -1050,6 +1068,9 @@ async function writePersistedComposerState(
         ? { modelOptionMemory: appAtomRegistry.get(modelOptionMemoryAtom) }
         : {}),
       ...(cloudDrafts.accountId ? { cloudAccountId: cloudDrafts.accountId } : {}),
+      ...(cloudDrafts.accountsByRelay && Object.keys(cloudDrafts.accountsByRelay).length > 0
+        ? { cloudAccountsByRelay: cloudDrafts.accountsByRelay }
+        : {}),
       ...(Object.keys(cloudDrafts.signedOut).length > 0
         ? {
             signedOutDrafts: Object.fromEntries(
@@ -1406,22 +1427,39 @@ export async function waitForComposerDraftsLoaded(): Promise<void> {
   }
 }
 
-export async function getComposerCloudAccountId(): Promise<string | null> {
+function draftOwner(cloud: ComposerCloudDraftState, relayUrl: string | null) {
+  return relayUrl === null ? cloud.accountId : (cloud.accountsByRelay?.[relayUrl] ?? null);
+}
+
+function withDraftOwner(
+  cloud: ComposerCloudDraftState,
+  accountId: string,
+  relayUrl: string | null,
+) {
+  return relayUrl === null
+    ? { ...cloud, accountId }
+    : { ...cloud, accountsByRelay: { ...cloud.accountsByRelay, [relayUrl]: accountId } };
+}
+
+export async function getComposerCloudAccountId(
+  relayUrl: string | null = null,
+): Promise<string | null> {
   await waitForComposerDraftsLoaded();
-  return appAtomRegistry.get(composerCloudDraftsAtom).accountId;
+  return draftOwner(appAtomRegistry.get(composerCloudDraftsAtom), relayUrl);
 }
 
 export async function archiveCloudComposerDrafts(
   accountId: string | null,
   environmentIds: ReadonlySet<EnvironmentId>,
   knownEnvironmentIds: Iterable<EnvironmentId>,
+  relayUrl: string | null = null,
 ): Promise<void> {
   await waitForComposerDraftsLoaded();
   if (!(await threadOutboxManager.load()))
     throw new Error((await getMessages())(msg("Could not preserve queued messages.")));
   await flushThreadOutbox();
   const cloud = appAtomRegistry.get(composerCloudDraftsAtom);
-  const owner = accountId ?? cloud.accountId;
+  const owner = accountId ?? draftOwner(cloud, relayUrl);
   if (owner === null) return;
   const queued = Object.values(
     appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom),
@@ -1455,7 +1493,7 @@ export async function archiveCloudComposerDrafts(
   appAtomRegistry.set(composerDraftsAtom, remaining);
   appAtomRegistry.set(composerCloudDraftsAtom, {
     // Retain the owner through removal so cold-start cleanup can retry before another account activates.
-    accountId: owner,
+    ...withDraftOwner(cloud, owner, relayUrl),
     signedOut: {
       ...cloud.signedOut,
       [owner]: {
@@ -1564,10 +1602,12 @@ export async function removeDeliveredCloudQueuedMessage(
   }
 }
 
-export async function restoreCloudComposerDrafts(accountId: string): Promise<void> {
+export async function restoreCloudComposerDrafts(
+  accountId: string,
+  relayUrl: string | null = null,
+): Promise<void> {
   await waitForComposerDraftsLoaded();
-  const cloud = appAtomRegistry.get(composerCloudDraftsAtom);
-  const saved = cloud.signedOut[accountId];
+  const saved = appAtomRegistry.get(composerCloudDraftsAtom).signedOut[accountId];
   if (saved) {
     if (!(await threadOutboxManager.load()))
       throw new Error((await getMessages())(msg("Could not restore queued messages.")));
@@ -1588,6 +1628,8 @@ export async function restoreCloudComposerDrafts(accountId: string): Promise<voi
       return restored;
     });
   }
+  // Another server may have restored or archived its account while the outbox loaded.
+  const cloud = appAtomRegistry.get(composerCloudDraftsAtom);
   const signedOut = { ...cloud.signedOut };
   delete signedOut[accountId];
   if (saved?.unreadableDrafts?.length) {
@@ -1601,7 +1643,10 @@ export async function restoreCloudComposerDrafts(accountId: string): Promise<voi
       unreadableQueuedMessages: saved.unreadableQueuedMessages,
     };
   }
-  appAtomRegistry.set(composerCloudDraftsAtom, { accountId, signedOut });
+  appAtomRegistry.set(composerCloudDraftsAtom, {
+    ...withDraftOwner(cloud, accountId, relayUrl),
+    signedOut,
+  });
   schedulePersistComposerState();
   await flushComposerDrafts();
 }

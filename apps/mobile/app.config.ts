@@ -1,6 +1,7 @@
 import type { ExpoConfig } from "expo/config";
 
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
+import { CONNECT_MOBILE_SIGN_IN_SCHEME } from "../../packages/shared/src/connectAuth.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 type AppVariant = "development" | "preview" | "production";
@@ -267,7 +268,7 @@ const config: ExpoConfig = {
   name: variant.appName,
   slug: "t3-code",
   platforms: ["ios", "android"],
-  scheme: variant.scheme,
+  scheme: [variant.scheme, CONNECT_MOBILE_SIGN_IN_SCHEME],
   version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.6.3",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
@@ -351,6 +352,12 @@ const config: ExpoConfig = {
         action: "VIEW",
         autoVerify: true,
         data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
+        category: ["BROWSABLE", "DEFAULT"],
+      },
+      // iOS hands the answer to the sign-in session itself and registers no scheme.
+      {
+        action: "VIEW",
+        data: [{ scheme: CONNECT_MOBILE_SIGN_IN_SCHEME }],
         category: ["BROWSABLE", "DEFAULT"],
       },
     ],

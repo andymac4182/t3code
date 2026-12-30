@@ -53,7 +53,12 @@ export const removeCloudEnvironments = createRuntimeCommand(connectionAtomRuntim
     yield* Effect.tryPromise({
       // Resolve draft owners against every environment, not just the removed ones.
       try: () =>
-        archiveCloudComposerDrafts(accountId, environmentIds, [...entries.keys(), ...unlisted]),
+        archiveCloudComposerDrafts(
+          accountId,
+          environmentIds,
+          [...entries.keys(), ...unlisted],
+          relayUrl,
+        ),
       catch: (cause) =>
         new CloudDraftArchiveError({
           environmentCount: environmentIds.size,

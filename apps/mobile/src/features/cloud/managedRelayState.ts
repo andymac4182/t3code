@@ -18,7 +18,7 @@ import * as Runtime from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 
-const managedRelayAtomRuntime = Atom.runtime(Runtime.layer);
+export const managedRelayAtomRuntime = Atom.runtime(Runtime.layer);
 
 const managedRelayQueryManager = createManagedRelayQueryManager(managedRelayAtomRuntime, {
   onHostLinked: (registry) =>
@@ -44,9 +44,10 @@ const EMPTY_ENVIRONMENTS_ATOM = Atom.make(
   AsyncResult.success<ReadonlyArray<RelayClientEnvironmentRecord>>([]),
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:mobile:environments:null"));
 
-export function useManagedRelayEnvironments() {
+export function useManagedRelayEnvironments(accountIdOverride?: string | null) {
   const session = useAtomValue(managedRelaySessionAtom);
-  const accountId = session?.accountId ?? null;
+  const accountId =
+    accountIdOverride !== undefined ? accountIdOverride : (session?.accountId ?? null);
   const atom = accountId
     ? managedRelayQueryManager.environmentsAtom(accountId)
     : EMPTY_ENVIRONMENTS_ATOM;
@@ -85,8 +86,9 @@ const EMPTY_HOST_REQUESTS_ATOM = Atom.make(
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:mobile:host-requests:null"));
 
 /** Pending and approved machine requests. Polls while a component reads it. */
-export function useManagedRelayHostRequests() {
-  const accountId = useAtomValue(managedRelaySessionAtom)?.accountId ?? null;
+export function useManagedRelayHostRequests(accountIdOverride?: string | null) {
+  const primaryAccountId = useAtomValue(managedRelaySessionAtom)?.accountId ?? null;
+  const accountId = accountIdOverride !== undefined ? accountIdOverride : primaryAccountId;
   const atom = accountId
     ? managedRelayQueryManager.hostRequestsAtom(accountId)
     : EMPTY_HOST_REQUESTS_ATOM;

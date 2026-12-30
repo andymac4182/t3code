@@ -1,10 +1,9 @@
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage, resolveMarkedText } from "@t3tools/client-runtime/errors";
 import { useMessages, T, useGT } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
 import { ListRow } from "../../components/ui/ListRow";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
-import { useAuth } from "@clerk/expo";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Haptics from "expo-haptics";
 import {
@@ -28,6 +27,7 @@ import { FrostedCutout } from "../../components/ui/FrostedCutout";
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { useCloudAccount } from "../cloud/cloudAccount";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { CloudEnvironmentRows } from "./CloudEnvironmentRows";
 import {
@@ -37,6 +37,7 @@ import {
 } from "./devAutoConnect";
 import { linkedEnvironmentPrefillAtom } from "./linkedEnvironmentPrefill";
 import { splitEnvironmentSections } from "./environmentSections";
+import { launchPairingDenial } from "../../lib/managedAppConfig";
 import { leaveSettingsPage } from "../settings/settings-navigation";
 import { workspaceHasColumns } from "../layout/workspace/workspace-selection-store";
 import { openAccount } from "../layout/account-presentation";
@@ -77,7 +78,7 @@ type PairingFormProps = {
 };
 
 function CloudPairingForm(props: PairingFormProps) {
-  const { isLoaded, isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
+  const { isLoaded, isSignedIn } = useCloudAccount();
   return (
     <PairingForm
       {...props}
@@ -132,7 +133,8 @@ function PairingForm({
 
   const headerIconColor = useUniwindTheme()["--color-icon"];
 
-  const connectDisabled = connecting || hostInput.trim().length === 0;
+  const connectDisabled =
+    launchPairingDenial !== null || connecting || hostInput.trim().length === 0;
 
   const clearError = () => {
     setSubmitError(null);
@@ -287,56 +289,64 @@ function PairingForm({
       >
         <View collapsable={false} className="gap-6.5">
           {signInFirst ? signIn : null}
-          <PairingScanCard
-            compact={signInFirst}
-            cameraActive={cameraActive}
-            onScan={handleQrScan}
-            onScanPress={() => void handleScanPress()}
-          />
+          {launchPairingDenial === null ? (
+            <>
+              <PairingScanCard
+                compact={signInFirst}
+                cameraActive={cameraActive}
+                onScan={handleQrScan}
+                onScanPress={() => void handleScanPress()}
+              />
 
-          <View collapsable={false} className="gap-2">
-            <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
-              {gt`Or enter the address and code`}
+              <View collapsable={false} className="gap-2">
+                <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
+                  {gt`Or enter the address and code`}
+                </Text>
+                <View
+                  collapsable={false}
+                  className={cn(
+                    "overflow-hidden rounded-[26px] border-continuous border bg-grouped-card",
+                    pairingConnectionError ? "border-danger-foreground" : "border-transparent",
+                  )}
+                >
+                  <PairingInputRow
+                    label={gt`Address`}
+                    keyboardType="url"
+                    placeholder="192.168.1.100:3773"
+                    value={hostInput}
+                    onChangeText={handleHostChange}
+                  />
+                  <View className="ml-4 border-t border-border-subtle" />
+                  <PairingInputRow
+                    label={gt({ context: "pairing code field" })`Code`}
+                    placeholder={gt`Pairing code`}
+                    returnKeyType="go"
+                    value={codeInput}
+                    onChangeText={handleCodeChange}
+                    onSubmitEditing={() => {
+                      if (!connectDisabled) void handleSubmit();
+                    }}
+                  />
+                </View>
+                <Text
+                  accessibilityLiveRegion="polite"
+                  className={cn(
+                    "px-4 text-sm leading-normal",
+                    pairingConnectionError ? "text-danger-foreground" : "text-foreground-muted",
+                  )}
+                >
+                  {pairingConnectionError ??
+                    (linked
+                      ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
+                      : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
+                </Text>
+              </View>
+            </>
+          ) : (
+            <Text className="px-4 text-sm leading-normal text-foreground-muted">
+              {resolveMarkedText(launchPairingDenial, m)}
             </Text>
-            <View
-              collapsable={false}
-              className={cn(
-                "overflow-hidden rounded-[26px] border-continuous border bg-grouped-card",
-                pairingConnectionError ? "border-danger-foreground" : "border-transparent",
-              )}
-            >
-              <PairingInputRow
-                label={gt`Address`}
-                keyboardType="url"
-                placeholder="192.168.1.100:3773"
-                value={hostInput}
-                onChangeText={handleHostChange}
-              />
-              <View className="ml-4 border-t border-border-subtle" />
-              <PairingInputRow
-                label={gt({ context: "pairing code field" })`Code`}
-                placeholder={gt`Pairing code`}
-                returnKeyType="go"
-                value={codeInput}
-                onChangeText={handleCodeChange}
-                onSubmitEditing={() => {
-                  if (!connectDisabled) void handleSubmit();
-                }}
-              />
-            </View>
-            <Text
-              accessibilityLiveRegion="polite"
-              className={cn(
-                "px-4 text-sm leading-normal",
-                pairingConnectionError ? "text-danger-foreground" : "text-foreground-muted",
-              )}
-            >
-              {pairingConnectionError ??
-                (linked
-                  ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
-                  : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
-            </Text>
-          </View>
+          )}
 
           {account === "signed-in" && !addsRoute ? <T3ConnectSection /> : null}
           {!signInFirst ? signIn : null}

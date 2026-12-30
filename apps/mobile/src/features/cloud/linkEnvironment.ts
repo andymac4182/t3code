@@ -26,10 +26,6 @@ import { type M, getMessages, msg } from "gt-react-native";
 import * as MobileStorage from "../../persistence/mobile-storage";
 import { resolveCloudPublicConfig } from "./publicConfig";
 
-function readRelayUrl(): string | null {
-  return resolveCloudPublicConfig().relay.url;
-}
-
 export class CloudEnvironmentLinkError extends Schema.TaggedError<CloudEnvironmentLinkError>()(
   "CloudEnvironmentLinkError",
   {
@@ -123,8 +119,11 @@ function findEnvironmentCloudApiError(cause: unknown): { readonly message: strin
   return "cause" in cause ? findEnvironmentCloudApiError(cause.cause) : null;
 }
 
-function requireRelayUrl(m: M): Effect.Effect<string, CloudEnvironmentLinkError> {
-  const relayUrl = readRelayUrl();
+function requireRelayUrl(
+  m: M,
+  customUrl?: string,
+): Effect.Effect<string, CloudEnvironmentLinkError> {
+  const relayUrl = customUrl ?? resolveCloudPublicConfig().relay.url;
   return relayUrl
     ? Effect.succeed(relayUrl)
     : Effect.fail(
@@ -221,7 +220,11 @@ const CLOUD_LINK_REQUEST_TIMEOUT_MS = 60_000;
 /** Links the supervised environment, signing its requests with this device's own credential. */
 export const linkEnvironmentToCloudWithPreference = Effect.fn(
   "linkEnvironment.linkEnvironmentToCloudWithPreference",
-)(function* (input: { readonly clerkToken: string; readonly liveActivitiesEnabled: boolean }) {
+)(function* (input: {
+  readonly clerkToken: string;
+  readonly liveActivitiesEnabled: boolean;
+  readonly relayUrl?: string;
+}) {
   const m = yield* Effect.promise(() => getMessages());
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const prepared = yield* SubscriptionRef.get(supervisor.prepared);
@@ -235,7 +238,7 @@ export const linkEnvironmentToCloudWithPreference = Effect.fn(
     target._tag === "PrimaryConnectionTarget"
       ? target.wsBaseUrl
       : httpBaseUrl.replace(/^http/, "ws");
-  const relayUrl = yield* requireRelayUrl(m);
+  const relayUrl = yield* requireRelayUrl(m, input.relayUrl);
   // Publishing is a host-local setting, so enable it before committing a link a retry would skip.
   yield* executeConnectedEnvironmentHttpRequest({
     group: "connect",
@@ -251,7 +254,10 @@ export const linkEnvironmentToCloudWithPreference = Effect.fn(
       ),
     ),
   );
-  const relayClient = yield* ManagedRelay.ManagedRelayClient;
+  const relayClient = yield* ManagedRelay.resolveManagedRelayClient(
+    yield* ManagedRelay.ManagedRelayClient,
+    relayUrl,
+  );
   const storage = yield* MobileStorage.MobileStorage;
   const deviceId = yield* storage.loadOrCreateAgentAwarenessDeviceId.pipe(
     Effect.mapError(

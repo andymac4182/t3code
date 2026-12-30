@@ -1102,6 +1102,68 @@ describe("mobile composer drafts", () => {
     expect(getComposerDraftSnapshot(key).attachments).toHaveLength(2);
   });
 
+  it("moves a legacy custom owner out of the hosted slot before cleanup", async () => {
+    const url = "https://work.example.test:8443";
+    const owner = url + "#sam";
+    composerDraftFileMocks.setDocument({ schemaVersion: 1, drafts: {}, cloudAccountId: owner });
+    expect(await getComposerCloudAccountId()).toBeNull();
+    expect(await getComposerCloudAccountId(url)).toBe(owner);
+    await restoreCloudComposerDrafts("hosted");
+    resetComposerDraftsLoadState();
+    expect(await getComposerCloudAccountId(url)).toBe(owner);
+    expect(await getComposerCloudAccountId()).toBe("hosted");
+  });
+
+  it("restores each server's drafts on concurrent sign-in without changing the hosted owner", async () => {
+    const load = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
+    onTestFinished(() => load.mockRestore());
+    const first = "https://first.example.test";
+    const second = "https://second.example.test";
+    const firstOwner = first + "#sam";
+    const secondOwner = second + "#sam";
+    const one = EnvironmentId.make("home");
+    const two = EnvironmentId.make("work");
+    const home = `${one}:thread`;
+    const work = `${two}:thread`;
+    const restart = async () => {
+      appAtomRegistry.set(composerDraftsAtom, {});
+      appAtomRegistry.set(composerCloudDraftsAtom, { accountId: null, signedOut: {} });
+      resetComposerDraftsLoadState();
+      await waitForComposerDraftsLoaded();
+    };
+    await restoreCloudComposerDrafts("hosted");
+    await Promise.all([
+      restoreCloudComposerDrafts(firstOwner, first),
+      restoreCloudComposerDrafts(secondOwner, second),
+    ]);
+    setComposerDraftText(home, "At home");
+    setComposerDraftText(work, "At work");
+    await flushComposerDrafts();
+    await restart();
+    expect(await getComposerCloudAccountId()).toBe("hosted");
+    expect(await getComposerCloudAccountId(first)).toBe(firstOwner);
+    expect(await getComposerCloudAccountId(second)).toBe(secondOwner);
+
+    // Both sessions expired while the app was closed. Each server has to
+    // recover its previous owner from disk before a new account signs in.
+    await archiveCloudComposerDrafts(null, new Set([one]), [one, two], first);
+    expect(getComposerDraftSnapshot(work).text).toBe("At work");
+    await archiveCloudComposerDrafts(null, new Set([two]), [one, two], second);
+    await restart();
+    await restoreCloudComposerDrafts(first + "#alex", first);
+    expect(getComposerDraftSnapshot(home).text).toBe("");
+    expect(getComposerDraftSnapshot(work).text).toBe("");
+    await Promise.all([
+      restoreCloudComposerDrafts(firstOwner, first),
+      restoreCloudComposerDrafts(secondOwner, second),
+    ]);
+    await restart();
+    expect(getComposerDraftSnapshot(home).text).toBe("At home");
+    expect(getComposerDraftSnapshot(work).text).toBe("At work");
+    expect(await getComposerCloudAccountId()).toBe("hosted");
+    expect(appAtomRegistry.get(composerCloudDraftsAtom).signedOut).toEqual({});
+  });
+
   it.each(["file", "image"] as const)(
     "keeps signed-out %s attachments through cleanup and restart, and restores only the owning account",
     async (type) => {

@@ -84,12 +84,12 @@ export function alert(...[title, message, buttons, options]: Parameters<typeof A
   submitRequest({ kind: "alert", request: { title, message, buttons, options } });
 }
 
-export function choose(title: string, choices: readonly AlertButton[]): void {
+export function choose(title: string, choices: readonly AlertButton[], message?: string): void {
   submitRequest({
     kind: "alert",
     request: {
       title,
-      message: undefined,
+      message,
       choiceList: true,
       buttons: [...choices],
       options: { cancelable: true },
