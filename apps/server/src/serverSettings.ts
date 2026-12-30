@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import type { McpServerName, McpServerProjectOverride } from "@t3tools/contracts/agentTools";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
@@ -65,7 +66,12 @@ import {
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
-import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
+import {
+  acquireSettingsFileLock,
+  sameSettingsEntry,
+  SettingsFileLockError,
+} from "./settingsFileLock.ts";
+import { watchDirectoryPath } from "./watchDirectoryReplacements.ts";
 import {
   readSecretFieldValues,
   sourceControlHostSecretName,
@@ -1177,8 +1183,44 @@ function foldLegacyProjectSettings(
   };
 }
 
+const isSettingsFileLockError = Schema.is(SettingsFileLockError);
+const isServerSettingsError = Schema.is(ServerSettingsError);
+const isWriteConflict = (cause: unknown) =>
+  isSettingsFileLockError(cause) && cause.reason !== "failed";
+
+class SettingsWriteConflict extends ServerSettingsError {
+  override get message() {
+    return isSettingsFileLockError(this.cause) ? this.cause.message : super.message;
+  }
+}
+
+class SettingsRollbackPending extends ServerSettingsError {
+  override get message() {
+    return `Could not undo the save to ${this.settingsPath}. Restore the original data and secrets folders to their previous paths and retry. If recovery still fails, stop the server and restore both folders from the same backup.`;
+  }
+}
+
+const undoFileName = ".settings-undo";
+const undoRow = Schema.fromJsonString(
+  Schema.Struct({
+    revision: Schema.String,
+    // An interrupted settings save can never own another server service's files.
+    secretName: Schema.String.check(
+      Schema.isPattern(
+        /^(?:provider-env|provider-config|source-control|mcp|usage-limit-source|text-generator|device-host|simlock-device-host|voice-cloud)-[\w-]+$/,
+      ),
+    ),
+    previous: Schema.NullOr(Schema.Uint8ArrayFromBase64),
+    staged: Schema.NullOr(Schema.Uint8ArrayFromBase64),
+  }),
+);
+const encodeUndo = Schema.encodeEffect(undoRow);
+const decodeUndo = Schema.decodeUnknownEffect(undoRow);
+const entryId = (info: FileSystem.File.Info) => `${info.dev}:${info.ino.valueOrUndefined}`;
+
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const config = yield* ServerConfig.ServerConfig;
+  const { settingsPath } = config;
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -1205,77 +1247,348 @@ const make = Effect.gen(function* () {
   const emitChange = (settings: ServerSettings) =>
     PubSub.publish(changesPubSub, settings).pipe(Effect.asVoid);
 
-  const readConfigExists = fs.exists(settingsPath).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "check-exists",
-          cause,
-        }),
-    ),
-  );
-
-  const readRawConfig = fs.readFileString(settingsPath).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "read-file",
-          cause,
-        }),
-    ),
-  );
-
-  // The file before this write, parsed; only read when policy defaults need it.
-  const readStoredSettings = Effect.gen(function* () {
-    if (!(yield* readConfigExists)) return undefined;
-    const parsed = decodeSettingsFileJsonExit(yield* readRawConfig);
-    return Exit.isSuccess(parsed) ? parsed.value : undefined;
-  });
-
-  const writeSettingsAtomically = Effect.fnUntraced(
-    function* (
-      settings: ServerSettings,
-      skippedProviderInstances: SkippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES,
-    ) {
-      const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
-      const sparseSettings =
-        managed.keepStored === undefined
-          ? stripped
-          : managed.keepStored(stripped, settings, yield* readStoredSettings, (key) =>
-              ATOMIC_SETTINGS_KEYS.has(key),
-            );
-      const sparseSettingsJson =
-        skippedProviderInstances.ids.length === 0
-          ? yield* encodeServerSettingsJson(sparseSettings)
-          : yield* encodeUnknownJson(
-              restoreSkippedProviderInstances(
-                yield* encodeSparseServerSettings(sparseSettings),
-                skippedProviderInstances,
-              ),
-            );
-
-      return yield* writeFileStringAtomically({
-        filePath: settingsPath,
-        contents: `${sparseSettingsJson}\n`,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, pathService),
+  const writeFailure = (cause: unknown) => {
+    if (isServerSettingsError(cause)) return cause;
+    const fields = { settingsPath, operation: "write-file" as const, cause };
+    return isWriteConflict(cause)
+      ? new SettingsWriteConflict(fields)
+      : new ServerSettingsError(fields);
+  };
+  // Pin one store for the whole write, including migrations and undo. A repointed
+  // userdata link must reject the commit but still let us restore the original tree.
+  const pinSecrets = Effect.gen(function* () {
+    const configured = secretStore.directory;
+    if (configured === undefined) {
+      const fixed = { store: secretStore, checkOriginal: Effect.void };
+      return { ...fixed, checkCurrent: Effect.void, rollbackStore: Effect.succeed(fixed) };
+    }
+    const directory = yield* fs.realPath(configured);
+    const original = yield* fs.lstat(directory);
+    const parent = pathService.dirname(directory);
+    const parentInfo = yield* fs.lstat(parent);
+    const changed = () => new SettingsFileLockError({ settingsPath, reason: "changed" });
+    const check = (entry: string) =>
+      fs.stat(entry).pipe(
+        Effect.filterOrFail(
+          (current) => original.type === "Directory" && sameSettingsEntry(original, current),
+          changed,
+        ),
+        Effect.asVoid,
       );
-    },
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "write-file",
-          cause,
-        }),
-    ),
+    const storeAt = (entry: string) =>
+      entry === configured
+        ? Effect.succeed(secretStore)
+        : ServerSecretStore.make.pipe(
+            Effect.provideService(ServerConfig.ServerConfig, { ...config, secretsDir: entry }),
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, pathService),
+            Effect.provide(NodeCrypto.layer),
+          );
+    const pinned = { store: yield* storeAt(directory), checkOriginal: check(directory) };
+    const rollbackStore = yield* Effect.cached(
+      Effect.gen(function* () {
+        if (yield* Effect.isSuccess(pinned.checkOriginal)) return pinned;
+        // A restore can rename userdata or its secrets directory while a save is staged.
+        // Only inspect direct children of the app folder and the verified original parent.
+        const base = yield* fs.realPath(config.baseDir);
+        const matches = (entry: string, info: FileSystem.File.Info) =>
+          fs.lstat(entry).pipe(
+            Effect.map((current) => sameSettingsEntry(info, current)),
+            Effect.orElseSucceed(() => false),
+          );
+        const find = Effect.fnUntraced(function* (root: string, info: FileSystem.File.Info) {
+          for (const name of yield* fs.readDirectory(root)) {
+            const entry = pathService.join(root, name);
+            if (yield* matches(entry, info)) return entry;
+          }
+          return yield* changed();
+        });
+        if (pathService.dirname(parent) !== base) return yield* changed();
+        const owner = (yield* matches(parent, parentInfo)) ? parent : yield* find(base, parentInfo);
+        const restored = yield* find(owner, original);
+        yield* check(restored);
+        return { store: yield* storeAt(restored), checkOriginal: check(restored) };
+      }),
+    );
+    return { ...pinned, checkCurrent: check(configured), rollbackStore };
+  });
+  type PinnedSecrets = Effect.Success<typeof pinSecrets>;
+  type SecretTarget = Pick<PinnedSecrets, "store" | "checkOriginal">;
+  const recoveryError = () =>
+    new SettingsRollbackPending({ settingsPath, operation: "write-file" });
+  // Either direction of a rename requires a directory unique to this store. A
+  // replacement between the last check and the syscall cannot receive the edit.
+  const withSecretTemp = <A, E>(
+    session: PinnedSecrets,
+    target: SecretTarget,
+    use: (temporary: string) => Effect.Effect<A, E>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const directory = target.store.directory;
+        if (directory === undefined) return yield* recoveryError();
+        yield* target.checkOriginal;
+        return yield* fs.makeTempDirectory({ directory, prefix: ".settings-" });
+      }),
+      (scratch) =>
+        target.checkOriginal.pipe(Effect.andThen(use(pathService.join(scratch, "value.tmp")))),
+      (scratch) =>
+        Effect.gen(function* () {
+          const owner = (yield* Effect.isSuccess(target.checkOriginal))
+            ? target
+            : yield* session.rollbackStore;
+          yield* owner.checkOriginal;
+          if (owner.store.directory !== undefined) {
+            const path = pathService.join(owner.store.directory, pathService.basename(scratch));
+            yield* fs.remove(pathService.join(path, "value.tmp"), { force: true });
+            yield* fs.remove(path);
+          }
+        }).pipe(Effect.ignore),
+    );
+  const pendingUndo: Array<{ session: PinnedSecrets; write: StagedSecret }> = [];
+  const reportIncompleteUndo = (cause: ServerSettingsError) =>
+    pendingUndo.length === 0
+      ? cause
+      : new SettingsRollbackPending({ settingsPath, operation: "write-file", cause });
+  const guardPath = pathService.join(config.stateDir, ".settings-rollback");
+  const guardTemp = fs.makeTempFileScoped({ directory: config.stateDir, prefix: ".rollback-" });
+  const lookup = (path: string) =>
+    fs.lstat(path).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+  const undoInfo = Effect.gen(function* () {
+    if (secretStore.directory === undefined) return;
+    const info = yield* lookup(pathService.join(secretStore.directory, undoFileName));
+    const guard = yield* lookup(guardPath);
+    return info === undefined && guard === undefined ? undefined : { info, guard };
+  }).pipe(Effect.mapError(recoveryError));
+  // A successful document replacement has a new identity even if the only edit
+  // was to a redacted value and the two JSON documents are byte-for-byte equal.
+  const documentRevision = (document: string) =>
+    lookup(document).pipe(Effect.map((info) => (info === undefined ? "missing" : entryId(info))));
+  const undoHeader = (directory: string, info: FileSystem.File.Info) =>
+    fs
+      .lstat(directory)
+      .pipe(Effect.map((folder) => `t3-settings-undo-v1:${entryId(folder)}:${entryId(info)}`));
+  const retireUndo = Effect.fnUntraced(function* (
+    session: PinnedSecrets,
+    target: SecretTarget,
+    info: FileSystem.File.Info,
+  ) {
+    const directory = target.store.directory;
+    if (directory === undefined) return yield* recoveryError();
+    const path = pathService.join(directory, undoFileName);
+    yield* withSecretTemp(session, target, (temporary) =>
+      Effect.gen(function* () {
+        if (!sameSettingsEntry(info, yield* fs.lstat(path))) return yield* recoveryError();
+        yield* fs.rename(path, temporary);
+      }),
+    );
+  });
+  const recoverUndo = Effect.fnUntraced(function* (
+    session: PinnedSecrets,
+    locked: Effect.Success<ReturnType<typeof acquireSettingsFileLock>>,
+    { info, guard }: NonNullable<Effect.Success<typeof undoInfo>>,
+  ) {
+    const directory = session.store.directory;
+    if (directory === undefined || info?.type !== "File") return yield* recoveryError();
+    yield* session.checkOriginal;
+    const header = yield* undoHeader(directory, info);
+    if (
+      guard &&
+      (guard.type !== "File" ||
+        guard.size > 128n ||
+        (yield* fs.readFileString(guardPath)) !== header)
+    ) {
+      return yield* recoveryError();
+    }
+    const contents = yield* fs.readFileString(pathService.join(directory, undoFileName));
+    const lines = contents.split("\n");
+    if (lines.shift() !== header || lines.pop() !== "") return yield* recoveryError();
+    const edits = yield* Effect.forEach(lines.slice(lines.lastIndexOf("committed") + 1), (line) =>
+      decodeUndo(line),
+    );
+    const revision = yield* documentRevision(locked.targetPath);
+    if (edits.some((edit) => edit.revision !== revision)) return yield* recoveryError();
+    for (const edit of edits.toReversed()) {
+      yield* session.checkCurrent;
+      yield* restoreSecret(session, session, {
+        secretName: edit.secretName,
+        previousValue: Option.fromNullishOr(edit.previous),
+        stagedValue: edit.staged ?? undefined,
+      });
+    }
+    if (guard) {
+      const temporary = yield* guardTemp;
+      yield* locked.assertTarget;
+      if (!sameSettingsEntry(guard, yield* fs.lstat(guardPath))) return yield* recoveryError();
+      yield* fs.rename(guardPath, temporary);
+    }
+    yield* retireUndo(session, session, info);
+  });
+  const lockFile = Effect.gen(function* () {
+    // Acquiring a lock can create a missing userdata directory.
+    const pending = pendingUndo[0];
+    if (pending) yield* pending.session.checkCurrent;
+    const locked = yield* acquireSettingsFileLock(settingsPath);
+    let pinned: PinnedSecrets | undefined;
+    const secrets = yield* Effect.cached(
+      pinSecrets.pipe(
+        Effect.tap(() => locked.assertTarget),
+        Effect.tap((session) =>
+          Effect.sync(() => {
+            pinned = session;
+          }),
+        ),
+        Effect.mapError(writeFailure),
+      ),
+    );
+    const info = yield* undoInfo;
+    if (info !== undefined) {
+      yield* recoverUndo(yield* secrets, locked, info).pipe(
+        Effect.uninterruptible,
+        Effect.mapError(recoveryError),
+      );
+    } else if (pending && secretStore.directory === undefined) {
+      yield* Effect.forEach(
+        pendingUndo,
+        ({ session, write }) => restoreSecret(session, session, write),
+        { discard: true },
+      ).pipe(Effect.uninterruptible);
+    }
+    pendingUndo.length = 0;
+    const scope = yield* Scope.Scope;
+    let journal: { file: FileSystem.File; info: FileSystem.File.Info; header: string } | undefined;
+    yield* Effect.addFinalizer(() => {
+      if (!journal || !pinned) return Effect.void;
+      const { info, header } = journal;
+      // A detached secrets folder takes the undo log with it. Only its identity
+      // belongs beside the settings, so a restart waits for the same folder.
+      if (pendingUndo.length > 0) {
+        return Effect.gen(function* () {
+          const temporary = yield* guardTemp;
+          const file = yield* fs.open(temporary, { flag: "w", mode: 0o600 });
+          yield* file.writeAll(textEncoder.encode(header));
+          yield* file.sync;
+          yield* locked.assertTarget;
+          yield* fs.link(temporary, guardPath);
+        }).pipe(Effect.scoped, Effect.ignore({ log: true }));
+      }
+      const session = pinned;
+      return session.rollbackStore.pipe(
+        Effect.flatMap((owner) => retireUndo(session, owner, info)),
+        Effect.ignore,
+      );
+    });
+    const recordUndo = Effect.fnUntraced(function* (session: PinnedSecrets, write: StagedSecret) {
+      const directory = session.store.directory;
+      if (directory === undefined) return;
+      yield* session.checkOriginal;
+      if (journal === undefined) {
+        journal = yield* withSecretTemp(session, session, (temporary) =>
+          Effect.gen(function* () {
+            const file = yield* fs
+              .open(temporary, { flag: "wx", mode: 0o600 })
+              .pipe(Scope.provide(scope));
+            const info = yield* file.stat;
+            const header = yield* undoHeader(directory, info);
+            yield* file.writeAll(textEncoder.encode(header + "\n"));
+            yield* fs.link(temporary, pathService.join(directory, undoFileName));
+            return { file, info, header };
+          }),
+        );
+      }
+      yield* session.checkOriginal;
+      const row = yield* encodeUndo({
+        revision: yield* documentRevision(locked.targetPath),
+        secretName: write.secretName,
+        previous: Option.getOrNull(write.previousValue),
+        staged: write.stagedValue ?? null,
+      }).pipe(Effect.mapError(recoveryError));
+      yield* journal.file.writeAll(textEncoder.encode(row + "\n"));
+      yield* journal.file.sync;
+      if (
+        !sameSettingsEntry(journal.info, yield* fs.lstat(pathService.join(directory, undoFileName)))
+      ) {
+        return yield* recoveryError();
+      }
+    });
+    return {
+      targetPath: locked.targetPath,
+      secrets,
+      recordUndo,
+      // A migration and a user edit may commit separately under the same lock.
+      committed: Effect.suspend(() =>
+        journal === undefined
+          ? Effect.void
+          : journal.file
+              .writeAll(textEncoder.encode("committed\n"))
+              .pipe(Effect.andThen(journal.file.sync), Effect.ignore),
+      ),
+      get store() {
+        return pinned?.store ?? secretStore;
+      },
+      assertUnchanged: (raw: string | undefined) =>
+        (pinned?.checkCurrent ?? Effect.void).pipe(Effect.andThen(locked.assertUnchanged(raw))),
+    };
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, pathService),
+    Effect.mapError(writeFailure),
   );
+  type SettingsLock = Effect.Success<typeof lockFile>;
+
+  const writeSettingsAtomically = Effect.fnUntraced(function* (
+    locked: SettingsLock,
+    raw: string | undefined,
+    settings: ServerSettings,
+    skippedProviderInstances: SkippedProviderInstances,
+  ) {
+    const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
+    const stored =
+      managed.keepStored && raw !== undefined ? decodeSettingsFileJsonExit(raw) : undefined;
+    const sparseSettings =
+      managed.keepStored === undefined
+        ? stripped
+        : managed.keepStored(
+            stripped,
+            settings,
+            stored && Exit.isSuccess(stored) ? stored.value : undefined,
+            (key) => ATOMIC_SETTINGS_KEYS.has(key),
+          );
+    const sparseSettingsJson =
+      skippedProviderInstances.ids.length === 0
+        ? yield* encodeServerSettingsJson(sparseSettings)
+        : yield* encodeUnknownJson(
+            restoreSkippedProviderInstances(
+              yield* encodeSparseServerSettings(sparseSettings),
+              skippedProviderInstances,
+            ),
+          );
+    const contents = `${sparseSettingsJson}\n`;
+    yield* writeFileStringAtomically({
+      filePath: locked.targetPath,
+      contents,
+      beforeRename: locked.assertUnchanged(raw),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, pathService),
+    );
+    yield* locked.committed;
+    return contents;
+  }, Effect.mapError(writeFailure));
 
   const moveInlineSettingsSecrets = Effect.fn("serverSettings.moveInlineSettingsSecrets")(
-    function* (settings: ServerSettings) {
+    function* (
+      settings: ServerSettings,
+      lockForMigration: Effect.Effect<SettingsLock, ServerSettingsError, Scope.Scope>,
+      stage: (
+        changes: ReadonlyArray<SecretChange>,
+      ) => Effect.Effect<void, ServerSettingsError, Scope.Scope>,
+    ) {
       const pending: SettingsSecret[] = [];
       mapSettingsSecrets(settings, (secret) => {
         if (secret.kind === "field" && !secret.redacted && secret.value.length > 0) {
@@ -1283,18 +1596,24 @@ const make = Effect.gen(function* () {
         }
         return secret;
       });
+      if (pending.length > 0) yield* lockForMigration;
       const moved = new Set<string>();
       for (const secret of pending) {
-        const stored = yield* secretStore
-          .set(secret.secretName, textEncoder.encode(secret.value))
-          .pipe(
-            Effect.as(true),
-            Effect.catch(() =>
+        const stored = yield* stage([
+          { kind: "write", secretName: secret.secretName, value: textEncoder.encode(secret.value) },
+        ]).pipe(
+          Effect.as(true),
+          Effect.catchIf(
+            (error) =>
+              pendingUndo.length === 0 &&
+              error.operation !== "write-file" &&
+              !isWriteConflict(error.cause),
+            () =>
               Effect.logWarning("failed to move a settings secret into the secret store").pipe(
                 Effect.as(false),
               ),
-            ),
-          );
+          ),
+        );
         if (stored) moved.add(secret.secretName);
       }
       const withMoved =
@@ -1303,13 +1622,24 @@ const make = Effect.gen(function* () {
           : mapSettingsSecrets(settings, (secret) =>
               moved.has(secret.secretName) ? { value: "", redacted: true } : secret,
             );
-      // MCP values written into the file stay as written: T3 Code never rewrites a value it was given.
-      // A redacted value with nothing stored (a server renamed by hand) shows as empty, so the
-      // file stops claiming a secret the server can't send. A failed read counts as stored.
+      // Losing the userdata link also looks like a missing value. Only retire a reference
+      // after confirming the miss in the locked store. A failed read still counts as stored.
       const stored = new Set<string>();
       for (const secretName of mcpServerSecretNames(withMoved)) {
-        const value = yield* secretStore.get(secretName).pipe(Effect.option);
-        if (Option.isNone(value) || Option.isSome(value.value)) stored.add(secretName);
+        const missing = (store: ServerSecretStore.ServerSecretStore["Service"]) =>
+          store.get(secretName).pipe(
+            Effect.map(Option.isNone),
+            Effect.orElseSucceed(() => false),
+          );
+        if (yield* missing(secretStore)) {
+          const locked = yield* lockForMigration;
+          const { store, checkOriginal } = yield* locked.secrets;
+          if (yield* missing(store)) {
+            yield* checkOriginal.pipe(Effect.mapError(writeFailure));
+            continue;
+          }
+        }
+        stored.add(secretName);
       }
       const checked = forgetMissingMcpServerSecrets(withMoved, stored);
       if (checked.missing.length > 0) {
@@ -1321,15 +1651,38 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const loadSettingsFromDisk = Effect.gen(function* () {
+  const readSettingsFile = fs.readFileString(settingsPath).pipe(
+    Effect.map((raw) => ({ ...decodeSettingsFile(raw, managed), raw })),
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.undefined,
+    ),
+    Effect.mapError(
+      (cause) => new ServerSettingsError({ settingsPath, operation: "read-file", cause }),
+    ),
+  );
+  const loadSettingsFromDisk = Effect.fnUntraced(function* (existing?: SettingsLock) {
+    const held =
+      existing ?? (pendingUndo.length > 0 || (yield* undoInfo) ? yield* lockFile : undefined);
     let settings = managed.defaults;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();
     let skippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES;
 
-    if (yield* readConfigExists) {
-      const file = decodeSettingsFile(yield* readRawConfig, managed);
+    const file = yield* readSettingsFile;
+    // Cache fills usually only read. If a migration needs to write, claim and verify its snapshot
+    // before changing secrets or replacing the file. A user edit already holds the same lock.
+    const lockForMigration = held
+      ? Effect.succeed(held)
+      : yield* Effect.cached(
+          lockFile.pipe(
+            Effect.tap((locked) =>
+              locked.assertUnchanged(file?.raw).pipe(Effect.mapError(writeFailure)),
+            ),
+          ),
+        );
+    if (file !== undefined) {
       if (file.legacy !== undefined) {
         legacyProviders = file.legacy.providers;
         legacySourceControl = { bitbucket: file.legacy.bitbucket, github: file.legacy.github };
@@ -1421,48 +1774,78 @@ const make = Effect.gen(function* () {
     const folded = settingsFileTrusted
       ? foldLegacyProjectSettings(loaded, legacyProjectRows)
       : loaded;
-    // Remove retired keys only after copying secrets and writing the new file; failures retry on next load.
-    const legacySecretsCopied = yield* Effect.forEach(
-      settingsFileTrusted
-        ? migrateLegacySourceControlSettings(folded, legacySourceControl).secretMoves
-        : [],
-      (move) =>
-        secretStore.get(move.from).pipe(
-          Effect.flatMap((secret) =>
-            Option.isNone(secret) ? Effect.void : secretStore.set(move.to, secret.value),
-          ),
-          Effect.as(true),
-          Effect.catch(() =>
-            Effect.logWarning("failed to copy a source control secret to its new name", {
-              secretName: move.to,
-            }).pipe(Effect.as(false)),
+    // Register undo after taking the file lock. A rejected migration restores the previous
+    // values before releasing the lock or retrying a redacted document.
+    let committed = false;
+    const stage = (changes: ReadonlyArray<SecretChange>) =>
+      lockForMigration.pipe(
+        Effect.flatMap((locked) =>
+          Effect.acquireRelease(applySettingsSecretChanges(locked, changes), (rollback) =>
+            committed ? Effect.void : rollback,
           ),
         ),
-    ).pipe(Effect.map((copied) => copied.every(Boolean)));
-    const hasLegacySourceControl =
+        Effect.asVoid,
+      );
+
+    // Remove retired keys only after copying secrets and writing the new file; failures retry on next load.
+    const sourceControlMigration =
       settingsFileTrusted &&
-      legacySecretsCopied &&
-      (legacySourceControl.bitbucket !== undefined || legacySourceControl.github !== undefined);
-    const sourceControlMigration = hasLegacySourceControl
-      ? migrateLegacySourceControlSettings(folded, legacySourceControl)
-      : { settings: folded, secretMoves: [] };
+      (legacySourceControl.bitbucket !== undefined || legacySourceControl.github !== undefined)
+        ? migrateLegacySourceControlSettings(folded, legacySourceControl)
+        : undefined;
+    if (sourceControlMigration && sourceControlMigration.secretMoves.length > 0) {
+      yield* stage(
+        sourceControlMigration.secretMoves.map(({ from, to }) => ({
+          kind: "copy",
+          secretName: to,
+          from,
+        })),
+      );
+    }
     const migrated = settingsFileTrusted
-      ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
+      ? yield* moveInlineSettingsSecrets(
+          sourceControlMigration?.settings ?? folded,
+          lockForMigration,
+          stage,
+        )
       : folded;
+    let raw = file?.raw;
     if (
       migrated !== loaded ||
       (settingsFileTrusted && legacyProviders !== undefined) ||
-      hasLegacySourceControl
+      sourceControlMigration !== undefined
     ) {
-      yield* writeSettingsAtomically(migrated, skippedProviderInstances);
-      for (const move of sourceControlMigration.secretMoves) {
-        yield* secretStore.remove(move.from).pipe(Effect.ignore);
+      const locked = yield* lockForMigration;
+      raw = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const contents = yield* writeSettingsAtomically(
+            locked,
+            raw,
+            migrated,
+            skippedProviderInstances,
+          );
+          committed = true;
+          return contents;
+        }),
+      );
+      for (const move of sourceControlMigration?.secretMoves ?? []) {
+        const session = yield* locked.secrets;
+        yield* mutateSecret(session, session, move.from, undefined).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, parseFailure, skippedProviderInstances };
+    return { snapshot: { settings: migrated, parseFailure, skippedProviderInstances }, raw };
   });
 
-  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
+  const readForCache = loadSettingsFromDisk().pipe(
+    Effect.map(({ snapshot }) => snapshot),
+    Effect.scoped,
+    Effect.mapError(reportIncompleteUndo),
+    Effect.retry({
+      times: 1,
+      while: (error) => isSettingsFileLockError(error.cause) && error.cause.reason === "changed",
+    }),
+  );
+  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => readForCache, {
     capacity: 1,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
   });
@@ -1475,7 +1858,10 @@ const make = Effect.gen(function* () {
   );
 
   const materializeSettingsSecrets = Effect.fn("serverSettings.materializeSettingsSecrets")(
-    function* (settings: ServerSettings): Effect.fn.Return<ServerSettings, ServerSettingsError> {
+    function* (
+      settings: ServerSettings,
+      store: ServerSecretStore.ServerSecretStore["Service"] = secretStore,
+    ): Effect.fn.Return<ServerSettings, ServerSettingsError> {
       const storedSecrets = new Map<string, string>();
       const pending = new Map<string, SettingsSecret>();
       mapSettingsSecrets(settings, (secret) => {
@@ -1483,7 +1869,7 @@ const make = Effect.gen(function* () {
         return secret;
       });
       for (const secret of pending.values()) {
-        const value = yield* secretStore.get(secret.secretName).pipe(
+        const value = yield* store.get(secret.secretName).pipe(
           Effect.mapError(
             (cause) =>
               new ServerSettingsError({
@@ -1502,7 +1888,7 @@ const make = Effect.gen(function* () {
       }
       const mcpSecrets = new Map<string, string>();
       for (const secretName of mcpServerSecretNames(settings)) {
-        const value = yield* secretStore
+        const value = yield* store
           .get(secretName)
           .pipe(
             Effect.mapError(
@@ -1561,7 +1947,7 @@ const make = Effect.gen(function* () {
     readonly environmentVariable?: string;
   } & (
     | { readonly kind: "write"; readonly value: Uint8Array }
-    // A renamed MCP server or variable: the value moves to the new name.
+    // A renamed MCP variable or a redacted legacy field.
     | { readonly kind: "copy"; readonly from: string }
     | { readonly kind: "remove"; readonly operation: "remove-secret" | "remove-stale-secret" }
   );
@@ -1661,83 +2047,141 @@ const make = Effect.gen(function* () {
       return { settings: mcp.settings, changes: kept };
     });
 
+  type StagedSecret = {
+    readonly secretName: string;
+    readonly previousValue: Option.Option<Uint8Array>;
+    readonly stagedValue: Uint8Array | undefined;
+    readonly providerInstanceId?: string;
+    readonly environmentVariable?: string;
+  };
+  const mutateSecret = Effect.fnUntraced(function* (
+    session: PinnedSecrets,
+    target: SecretTarget,
+    name: string,
+    value: Uint8Array | undefined,
+  ) {
+    const { store, checkOriginal } = target;
+    const directory = store.directory;
+    if (directory === undefined) {
+      return yield* value === undefined ? store.remove(name) : store.set(name, value);
+    }
+    const file = pathService.join(directory, yield* ServerSecretStore.secretFileName(name));
+    yield* withSecretTemp(session, target, (temporary) =>
+      Effect.gen(function* () {
+        if (value === undefined) return yield* fs.rename(file, temporary);
+        yield* fs.writeFile(temporary, value, { flag: "wx", mode: 0o600 });
+        yield* fs.chmod(temporary, 0o600);
+        yield* checkOriginal;
+        yield* fs.rename(temporary, file);
+      }),
+    );
+    yield* checkOriginal;
+  });
+  const readAnchoredSecret = Effect.fnUntraced(function* (target: SecretTarget, name: string) {
+    const first = yield* target.store.get(name);
+    yield* target.checkOriginal;
+    if (Option.isSome(first) || target.store.directory === undefined) return first;
+    const second = yield* target.store.get(name);
+    yield* target.checkOriginal;
+    return second;
+  });
+  // An edit may have landed even before the first attempt to undo the save.
+  const restoreSecret = Effect.fnUntraced(function* (
+    session: PinnedSecrets,
+    target: SecretTarget,
+    write: StagedSecret,
+  ) {
+    yield* target.checkOriginal;
+    const current = yield* readAnchoredSecret(target, write.secretName);
+    const unchanged = Option.isSome(current)
+      ? write.stagedValue !== undefined && Buffer.compare(current.value, write.stagedValue) === 0
+      : write.stagedValue === undefined;
+    if (unchanged) {
+      yield* mutateSecret(
+        session,
+        target,
+        write.secretName,
+        Option.getOrUndefined(write.previousValue),
+      );
+    }
+  });
   const rollbackSettingsSecretWrites = (
-    writes: ReadonlyArray<{
-      readonly secretName: string;
-      readonly previousValue: Option.Option<Uint8Array>;
-      readonly providerInstanceId?: string;
-      readonly environmentVariable?: string;
-    }>,
+    session: PinnedSecrets,
+    writes: ReadonlyArray<StagedSecret>,
   ) =>
     Effect.forEach(
       writes.toReversed(),
       (write) =>
-        (Option.isSome(write.previousValue)
-          ? secretStore.set(write.secretName, write.previousValue.value)
-          : secretStore.remove(write.secretName)
-        ).pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning("failed to roll back settings secret", {
+        session.rollbackStore.pipe(
+          Effect.flatMap((target) => restoreSecret(session, target, write)),
+          Effect.catch((cause) => {
+            pendingUndo.push({ session, write });
+            return Effect.logWarning("failed to roll back settings secret", {
               providerInstanceId: write.providerInstanceId,
               environmentVariable: write.environmentVariable,
               cause,
-            }),
-          ),
+            });
+          }),
         ),
       { discard: true },
     );
 
-  const applySettingsSecretChanges = (changes: ReadonlyArray<SecretChange>) => {
-    const applied: Array<{
-      readonly secretName: string;
-      readonly previousValue: Option.Option<Uint8Array>;
-      readonly providerInstanceId?: string;
-      readonly environmentVariable?: string;
-    }> = [];
-    const rollback = Effect.suspend(() => rollbackSettingsSecretWrites(applied));
-    const readSecret = (change: SecretChange, secretName: string) =>
-      secretStore.get(secretName).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ServerSettingsError({
-              settingsPath,
-              operation: "read-secret",
-              providerInstanceId: change.providerInstanceId,
-              environmentVariable: change.environmentVariable,
-              cause,
-            }),
-        ),
+  const applySettingsSecretChanges = (locked: SettingsLock, changes: ReadonlyArray<SecretChange>) =>
+    changes.length === 0
+      ? Effect.succeed(Effect.void)
+      : locked.secrets.pipe(
+          Effect.flatMap((session) => applySecretBatch(locked, session, changes)),
+        );
+
+  const applySecretBatch = Effect.fn("applySecretBatch")((
+    locked: SettingsLock,
+    session: PinnedSecrets,
+    changes: ReadonlyArray<SecretChange>,
+  ) => {
+    const { store, checkOriginal } = session;
+    const applied: StagedSecret[] = [];
+    const rollback = Effect.suspend(() => rollbackSettingsSecretWrites(session, applied));
+    const readError = (change: SecretChange) => (cause: unknown) =>
+      isWriteConflict(cause) || isServerSettingsError(cause)
+        ? writeFailure(cause)
+        : new ServerSettingsError({
+            settingsPath,
+            operation: "read-secret",
+            providerInstanceId: change.providerInstanceId,
+            environmentVariable: change.environmentVariable,
+            cause,
+          });
+    // Resolve the whole batch before its first mutation. A missing source might
+    // only be a directory in transit, and a rename may also remove the old name.
+    const resolveCopy = Effect.fnUntraced(function* (change: SecretChange) {
+      if (change.kind !== "copy") return change;
+      const value = yield* Effect.fromOption(
+        yield* store.get(change.from).pipe(Effect.mapError(readError(change))),
+        () => new ServerSettingsError({ settingsPath, operation: "read-secret" }),
       );
-    const apply = (copied: ReadonlyMap<string, Option.Option<Uint8Array>>) =>
+      return { kind: "write", secretName: change.secretName, value } as const;
+    });
+    const apply = (resolved: ReadonlyArray<Exclude<SecretChange, { kind: "copy" }>>) =>
       Effect.forEach(
-        changes,
+        resolved,
         (change) =>
           Effect.gen(function* () {
-            let value: Uint8Array | undefined;
-            if (change.kind === "write") value = change.value;
-            if (change.kind === "copy") {
-              const source = copied.get(change.secretName) ?? Option.none();
-              // With nothing to copy, the target is removed: its value belongs to the replaced config.
-              if (Option.isSome(source)) value = source.value;
-            }
-            const previousValue = yield* readSecret(change, change.secretName);
-            // A store operation may mutate before reporting an error (for example chmod after rename).
-            applied.push({ ...change, previousValue });
-            yield* (
-              value !== undefined
-                ? secretStore.set(change.secretName, value)
-                : secretStore.remove(change.secretName)
-            ).pipe(
+            const value = change.kind === "write" ? change.value : undefined;
+            const previousValue = yield* readAnchoredSecret(session, change.secretName).pipe(
+              Effect.mapError(readError(change)),
+            );
+            yield* checkOriginal.pipe(Effect.mapError(writeFailure));
+            if (value === undefined && Option.isNone(previousValue)) return;
+            // A store operation may mutate before reporting an error.
+            const write = { ...change, previousValue, stagedValue: value };
+            yield* locked.recordUndo(session, write).pipe(Effect.mapError(writeFailure));
+            applied.push(write);
+            yield* mutateSecret(session, session, change.secretName, value).pipe(
               Effect.mapError(
                 (cause) =>
                   new ServerSettingsError({
                     settingsPath,
-                    operation:
-                      change.kind === "remove"
-                        ? change.operation
-                        : value === undefined
-                          ? "remove-secret"
-                          : "write-secret",
+                    operation: change.kind === "remove" ? change.operation : "write-secret",
                     providerInstanceId: change.providerInstanceId,
                     environmentVariable: change.environmentVariable,
                     cause,
@@ -1747,20 +2191,12 @@ const make = Effect.gen(function* () {
           }),
         { discard: true },
       );
-    // Every copy reads its source before anything is written or removed, so a
-    // rename that swaps two names, or drops the old one, still moves both values.
-    return Effect.forEach(
-      changes.filter((change) => change.kind === "copy"),
-      (change) =>
-        readSecret(change, change.from).pipe(
-          Effect.map((source) => [change.secretName, source] as const),
-        ),
-    ).pipe(
-      Effect.flatMap((sources) => apply(new Map(sources))),
+    return Effect.forEach(changes, resolveCopy).pipe(
+      Effect.flatMap(apply),
       Effect.tapError(() => rollback),
       Effect.as(rollback),
     );
-  };
+  });
 
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
@@ -1769,7 +2205,13 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const { settings: current, parseFailure, skippedProviderInstances } = yield* reloadSettings;
+        const locked = yield* lockFile;
+        // A cache fill can itself be waiting to migrate. Read directly under this lock.
+        const { snapshot, raw } = yield* loadSettingsFromDisk(locked).pipe(
+          Effect.tapError(() => Cache.invalidate(settingsCache, cacheKey)),
+        );
+        yield* Cache.set(settingsCache, cacheKey, snapshot);
+        const { settings: current, parseFailure, skippedProviderInstances } = snapshot;
         if (Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1828,14 +2270,19 @@ const make = Effect.gen(function* () {
         const resolved = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
             yield* bumpSecretWriteGeneration;
-            const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
-            const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
+            const rollbackSecretChanges = yield* applySettingsSecretChanges(
+              locked,
+              persisted.changes,
+            );
+            const materializedExit = yield* Effect.exit(
+              materializeSettingsSecrets(next, locked.store),
+            );
             if (Exit.isFailure(materializedExit)) {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(materializedExit.cause);
             }
             const writeExit = yield* Effect.exit(
-              writeSettingsAtomically(next, skippedProviderInstances),
+              writeSettingsAtomically(locked, raw, next, skippedProviderInstances),
             );
             if (Exit.isFailure(writeExit)) {
               yield* rollbackSecretChanges;
@@ -1852,7 +2299,15 @@ const make = Effect.gen(function* () {
         );
         yield* emitChange(resolved);
         return resolved;
-      }),
+      }).pipe(
+        Effect.scoped,
+        Effect.mapError(reportIncompleteUndo),
+        Effect.tapError((error) =>
+          pendingUndo.length > 0 || isWriteConflict(error.cause)
+            ? Cache.invalidate(settingsCache, cacheKey)
+            : Effect.void,
+        ),
+      ),
     );
 
   const withSettingsSnapshot: ServerSettingsService["Service"]["withSettingsSnapshot"] = (use) =>
@@ -1894,26 +2349,31 @@ const make = Effect.gen(function* () {
     );
   };
 
-  // A directory watch follows the directory's inode, so when the target's
-  // directory is renamed away and another takes its path, watch the new one.
-  const watchLinkTargetChanges = (linkTargetPath: string, ready: Deferred.Deferred<void>) =>
-    watchDirectoryReplacements(
-      (parentReady) => watchFileChanges(pathService.dirname(linkTargetPath), parentReady),
-      Stream.unwrap(
-        Effect.gen(function* () {
-          const registered = yield* Deferred.make<void>();
-          return Stream.merge(
-            watchFileChanges(linkTargetPath, registered).pipe(Stream.ignoreCause({ log: true })),
-            // Startup reloads once ready. Later watches trigger their own reload.
-            Stream.fromEffect(
-              Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
-            ).pipe(
-              Stream.filter((completedStartup) => !completedStartup),
-              Stream.as(undefined),
-            ),
-          );
-        }),
-      ),
+  const watchRegisteredFile = (filePath: string, ready: Deferred.Deferred<void>) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const registered = yield* Deferred.make<void>();
+        return Stream.merge(
+          watchFileChanges(filePath, registered).pipe(Stream.ignoreCause({ log: true })),
+          // Startup reloads once ready. Later watches trigger their own reload.
+          Stream.fromEffect(
+            Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
+          ).pipe(
+            Stream.filter((completedStartup) => !completedStartup),
+            Stream.as(undefined),
+          ),
+        );
+      }),
+    );
+
+  const watchSettingsFile = (filePath: string, ready: Deferred.Deferred<void>) =>
+    watchDirectoryPath(
+      pathService.dirname(filePath),
+      watchRegisteredFile(filePath, ready),
+      Effect.succeed(false),
+    ).pipe(
+      Stream.provideService(FileSystem.FileSystem, fs),
+      Stream.provideService(Path.Path, pathService),
     );
 
   const startWatcher = Effect.gen(function* () {
@@ -1950,13 +2410,10 @@ const make = Effect.gen(function* () {
     const settingsReady = yield* Deferred.make<void>();
     const linkTargetReady = yield* Deferred.make<void>();
     yield* Effect.gen(function* () {
-      const [settingsEvents, resolveEvents] = yield* watchFileChanges(
+      const [settingsEvents, resolveEvents] = yield* watchSettingsFile(
         settingsPath,
         settingsReady,
-      ).pipe(
-        Stream.ignoreCause({ log: true }),
-        Stream.broadcastN({ n: 2, capacity: 1, strategy: "sliding" }),
-      );
+      ).pipe(Stream.broadcastN({ n: 2, capacity: 1, strategy: "sliding" }));
       // Buffer settings path changes while resolving the first target.
       const linkTargetEvents = Stream.fromEffect(
         Deferred.await(settingsReady).pipe(Effect.andThen(watchLinkTarget)),
@@ -1967,7 +2424,7 @@ const make = Effect.gen(function* () {
           Option.match({
             onNone: () =>
               Stream.fromEffect(Deferred.succeed(linkTargetReady, undefined)).pipe(Stream.drain),
-            onSome: (linkTargetPath) => watchLinkTargetChanges(linkTargetPath, linkTargetReady),
+            onSome: (linkTargetPath) => watchSettingsFile(linkTargetPath, linkTargetReady),
           }),
         ),
       );
